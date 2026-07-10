@@ -1,0 +1,17 @@
+Xianyu Shopping Assistant
+Copyright 2026 YRMDLG
+
+This product is licensed under the Apache License, Version 2.0.
+
+The design and implementation research references the following projects at
+fixed revisions. Their source code is not bundled wholesale. Any source code
+adapted in later changes must retain the applicable upstream notices.
+
+- fancyboi999/goofish-cli, Apache-2.0
+  Revision: dd65adff42b31aaa6271069445d9d798dd3f61bd
+- Usagi-org/ai-goofish-monitor, MIT
+  Revision: 125614626f122606a7b3441aca65a59f4d5b039f
+
+“闲鱼”, “Xianyu”, “Goofish”, and related marks belong to their respective
+owners. This project is an unofficial personal research tool and is not
+affiliated with or endorsed by the platform operator.

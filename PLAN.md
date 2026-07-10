@@ -48,18 +48,18 @@
 | 完成时间 | 2026-07-11 04:23:10 |
 | 备注 | 首次检查发现官方安装器注册了项目解释器，已增加精确清理和验证；`.runtime` 仅为本地开发运行态，不提交 |
 
-### Action 0.3: 固定许可证与调研记录 [⭕]
+### Action 0.3: 固定许可证与调研记录 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 0.2 |
 | 描述 | 添加 Apache-2.0、第三方声明和调研记录，固定所有参考提交、许可证、已知风险及排除理由 |
 | 涉及文件 | `LICENSE` `NOTICE` `docs/RESEARCH.md` |
 | 验证命令 | `.runtime\python.exe -c "from pathlib import Path; t=Path('docs/RESEARCH.md').read_text('utf-8'); assert all(x in t for x in ['dd65adff42b31aaa6271069445d9d798dd3f61bd','125614626f122606a7b3441aca65a59f4d5b039f','c2e8b05b1a73ce9902b34c547565bebb879adc5b','#488','#491']); assert Path('LICENSE').exists() and Path('NOTICE').exists()"` |
 | 验证预期 | 固定提交、许可证、安全问题和排除决策均可离线审计 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
+| 完成时间 | 2026-07-11 04:26:56 |
 | 备注 | Usagi 仅参考数据管线，不复制其 Web 服务和规避逻辑 |
 
 ### Action 0.4: 记录上游原始基线 [⭕]
