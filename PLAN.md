@@ -109,19 +109,19 @@
 | 完成时间 | 2026-07-11 04:45:35 |
 | 备注 | 首次验证因系统校验器按 GBK 读取 UTF-8 中文而失败，已显式启用 PYTHONUTF8；完整工作流在 Action 4.2 前向验证 |
 
-### Action 1.3: 建立 OpenAPI 工具契约 [⭕]
+### Action 1.3: 建立 OpenAPI 工具契约 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.2 |
 | 描述 | 定义 12 个任务型只读工具、分页、任务状态和统一错误结构，生成 MCP manifest |
 | 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `tests/contract/test_openapi_contract.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_openapi_contract.py -q` |
 | 验证预期 | 工具名唯一、schema 严格、无任意 URL/路径/秘密字段，清单与 OpenAPI 完全一致 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | Breaking change 必须新增工具 ID，不原地改名 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 04:58:21 |
+| 备注 | 首次验证因测试辅助函数的 list 分支位置错误而无法收集，已修正；生成器校验为 12 tools、0 errors、0 warnings，并补回严格 additionalProperties；Breaking change 必须新增工具 ID，不原地改名 |
 
 ### Action 1.4: 实现公共类型、错误与白名单 Registry [⭕]
 

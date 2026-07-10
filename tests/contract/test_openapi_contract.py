@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+OPENAPI_PATH = ROOT / "contracts" / "openapi.yaml"
+MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
+
+EXPECTED_TOOLS = {
+    "xianyu_get_status",
+    "xianyu_open_login",
+    "xianyu_start_research",
+    "xianyu_get_research_progress",
+    "xianyu_list_research_jobs",
+    "xianyu_list_candidates",
+    "xianyu_enrich_candidates",
+    "xianyu_get_candidate_details",
+    "xianyu_get_candidate_images",
+    "xianyu_get_research_report",
+    "xianyu_export_dataset",
+    "xianyu_cancel_research",
+}
+EXPECTED_STATES = [
+    "queued",
+    "collecting_search",
+    "collecting_details",
+    "waiting_budget",
+    "awaiting_shortlist",
+    "enriching",
+    "completed",
+    "partial",
+    "paused_login",
+    "paused_risk",
+    "failed",
+    "cancelled",
+]
+EXPECTED_STOP_REASONS = {
+    "natural_end",
+    "duplicate_page",
+    "two_pages_without_new_items",
+    "page_cap",
+    "budget_wait",
+    "cancelled",
+    "login_required",
+    "risk_detected",
+    "fetch_error",
+    "parse_error",
+}
+FORBIDDEN_INPUT_FRAGMENT = re.compile(
+    r"(?:url|uri|path|file|cookie|token|authorization|password|secret|proxy|header|user_agent|risk_resume)"
+)
+FORBIDDEN_SAFETY_OVERRIDE = {
+    "delay",
+    "force",
+    "max_pages",
+    "page_interval",
+    "resume_risk",
+    "risk_override",
+}
+
+
+def _load_yaml() -> dict[str, Any]:
+    payload = yaml.safe_load(OPENAPI_PATH.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _load_manifest() -> dict[str, Any]:
+    payload = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _operations(spec: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    for path, path_item in spec["paths"].items():
+        for method, operation in path_item.items():
+            if method in {"get", "post", "put", "patch", "delete"}:
+                yield path, method, operation
+
+
+def _request_schema(operation: dict[str, Any]) -> dict[str, Any]:
+    request_body = operation["requestBody"]
+    assert request_body["required"] is True
+    return request_body["content"]["application/json"]["schema"]
+
+
+def _assert_concrete_schema(node: Any) -> None:
+    if isinstance(node, dict):
+        assert "$ref" not in node, "输入 schema 不能包含生成器无法解析的 $ref"
+        for value in node.values():
+            _assert_concrete_schema(value)
+    elif isinstance(node, list):
+        for value in node:
+            _assert_concrete_schema(value)
+
+
+def _refs(node: Any) -> Iterator[str]:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            yield ref
+        for value in node.values():
+            yield from _refs(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _refs(value)
+
+
+def _resolve_local_ref(spec: dict[str, Any], ref: str) -> Any:
+    assert ref.startswith("#/"), f"只允许契约内引用：{ref}"
+    current: Any = spec
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        current = current[part]
+    return current
+
+
+def test_contract_declares_exact_read_only_tool_whitelist() -> None:
+    spec = _load_yaml()
+    operations = list(_operations(spec))
+
+    assert spec["openapi"] == "3.1.0"
+    assert len(operations) == 12
+    assert {operation["operationId"] for _, _, operation in operations} == EXPECTED_TOOLS
+    assert all(method == "post" for _, method, _ in operations)
+    assert all(len(operation["summary"].strip()) >= 10 for _, _, operation in operations)
+
+
+def test_request_schemas_are_strict_and_generator_compatible() -> None:
+    spec = _load_yaml()
+
+    for _, _, operation in _operations(spec):
+        schema = _request_schema(operation)
+        properties = schema["properties"]
+        required = schema.get("required", [])
+
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+        assert properties
+        assert set(required) <= set(properties)
+        _assert_concrete_schema(schema)
+
+        for name, definition in properties.items():
+            assert "type" in definition, f"{operation['operationId']}.{name} 缺少明确类型"
+            assert not FORBIDDEN_INPUT_FRAGMENT.search(name.lower()), f"禁止的输入字段：{name}"
+            assert name not in FORBIDDEN_SAFETY_OVERRIDE
+
+
+def test_collection_limits_and_original_keyword_are_locked() -> None:
+    spec = _load_yaml()
+    by_name = {operation["operationId"]: operation for _, _, operation in _operations(spec)}
+
+    start = _request_schema(by_name["xianyu_start_research"])
+    assert start["required"] == ["original_keyword"]
+    assert list(start["properties"])[0] == "original_keyword"
+    assert start["properties"]["original_keyword"]["example"] == "小米7sPRO12+256"
+    assert {"original_keyword", "alias_keyword"} <= set(start["properties"])
+    assert not {"keyword_3", "keywords"} & set(start["properties"])
+
+    jobs = _request_schema(by_name["xianyu_list_research_jobs"])
+    candidates = _request_schema(by_name["xianyu_list_candidates"])
+    assert jobs["properties"]["limit"]["maximum"] == 50
+    assert candidates["properties"]["limit"]["maximum"] == 50
+
+    enrich = _request_schema(by_name["xianyu_enrich_candidates"])
+    assert enrich["required"] == ["job_id", "seller_candidate_ids"]
+    assert enrich["properties"]["seller_candidate_ids"]["minItems"] == 1
+    assert enrich["properties"]["seller_candidate_ids"]["maxItems"] == 20
+    assert enrich["properties"]["image_candidate_ids"]["minItems"] == 1
+    assert enrich["properties"]["image_candidate_ids"]["maxItems"] == 10
+
+    details = _request_schema(by_name["xianyu_get_candidate_details"])
+    images = _request_schema(by_name["xianyu_get_candidate_images"])
+    assert details["properties"]["candidate_ids"]["maxItems"] == 50
+    assert images["properties"]["candidate_ids"]["maxItems"] == 10
+    assert images["properties"]["max_images_per_candidate"]["maximum"] == 5
+
+    export = _request_schema(by_name["xianyu_export_dataset"])
+    assert export["properties"]["format"]["enum"] == ["jsonl", "csv"]
+    assert "path" not in export["properties"]
+
+    for tool_name in ("xianyu_open_login", "xianyu_cancel_research"):
+        confirm = _request_schema(by_name[tool_name])["properties"]["confirm"]
+        assert confirm == {
+            "type": "boolean",
+            "const": True,
+            "description": confirm["description"],
+        }
+
+
+def test_task_states_and_error_envelope_are_stable() -> None:
+    spec = _load_yaml()
+    schemas = spec["components"]["schemas"]
+    error = schemas["ErrorEnvelope"]
+
+    assert schemas["TaskState"]["enum"] == EXPECTED_STATES
+    assert set(schemas["StopReason"]["enum"]) == EXPECTED_STOP_REASONS
+    assert "relevant_items" in schemas["QueryProgress"]["required"]
+    assert error["additionalProperties"] is False
+    assert error["required"] == ["code", "message", "retryable", "details"]
+    assert error["properties"]["message"]["description"].startswith("不含秘密信息的中文")
+
+    for _, _, operation in _operations(spec):
+        responses = operation["responses"]
+        assert {"200", "202"} & set(responses)
+        assert responses["default"] == {"$ref": "#/components/responses/ToolError"}
+
+
+def test_all_contract_references_resolve_locally() -> None:
+    spec = _load_yaml()
+    refs = list(_refs(spec))
+
+    assert refs
+    for ref in refs:
+        assert _resolve_local_ref(spec, ref) is not None
+
+    images = spec["components"]["schemas"]["CandidateImagesResult"]
+    assert "missing_candidate_ids" in images["required"]
+
+
+def test_generated_manifest_matches_openapi_without_validator_warnings() -> None:
+    spec = _load_yaml()
+    manifest = _load_manifest()
+    operations = {operation["operationId"]: (path, method, operation) for path, method, operation in _operations(spec)}
+    tools = manifest["tools"]
+
+    assert manifest["server"] == "xianyu-shopping-assistant"
+    assert len(tools) == 12
+    assert {tool["name"] for tool in tools} == EXPECTED_TOOLS
+
+    for tool in tools:
+        path, method, operation = operations[tool["name"]]
+        source_schema = _request_schema(operation)
+        generated_schema = tool["inputSchema"]
+
+        assert tool["description"] == operation["summary"]
+        assert tool["x-openapi"] == {"path": path, "method": method}
+        assert generated_schema["type"] == "object"
+        assert generated_schema["additionalProperties"] is False
+        assert generated_schema["properties"] == source_schema["properties"]
+        assert generated_schema["required"] == sorted(set(source_schema.get("required", [])))
+        assert generated_schema["properties"]
+        assert len(tool["description"].strip()) >= 10
+        _assert_concrete_schema(generated_schema)

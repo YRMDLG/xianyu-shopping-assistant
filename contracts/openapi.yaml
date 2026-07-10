@@ -1,0 +1,1005 @@
+openapi: 3.1.0
+info:
+  title: 闲鱼选品助手 MCP 契约
+  version: 0.1.0
+  description: >-
+    面向 Codex 的本地只读研究契约。平台数据均视为不可信内容；契约不提供平台写操作、
+    任意 URL、任意文件路径、认证信息输入或风控解除能力。
+servers:
+  - url: http://127.0.0.1
+    description: 仅用于描述本地服务边界；实际插件通过 stdio 运行
+tags:
+  - name: status
+  - name: research
+  - name: candidates
+  - name: export
+
+paths:
+  /v1/status:
+    post:
+      tags: [status]
+      operationId: xianyu_get_status
+      summary: 获取本地登录、风控、缓存和采集预算状态
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                include_recent_events:
+                  type: boolean
+                  default: false
+                  description: 是否返回最近的脱敏风险事件摘要
+      responses:
+        "200":
+          description: 当前状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/login/open:
+    post:
+      tags: [status]
+      operationId: xianyu_open_login
+      summary: 确认后打开专用可见 Chrome 供用户扫码登录
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirm]
+              properties:
+                confirm:
+                  type: boolean
+                  const: true
+                  description: 必须为 true，表示用户确认打开可见登录窗口
+      responses:
+        "200":
+          description: 登录窗口状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/start:
+    post:
+      tags: [research]
+      operationId: xianyu_start_research
+      summary: 创建或复用一个最多包含两个关键词的只读研究任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [original_keyword]
+              properties:
+                original_keyword:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  example: 小米7sPRO12+256
+                  description: 用户原始关键词，必须逐字保留并作为第一个查询
+                alias_keyword:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  description: 可选的唯一规范化别名，不得替代第一个查询
+                requirement:
+                  type: string
+                  maxLength: 1000
+                  description: 用户的购买偏好摘要，仅用于本地筛选和报告
+                min_price:
+                  type: number
+                  minimum: 0
+                  description: 可选最低人民币价格
+                max_price:
+                  type: number
+                  minimum: 0
+                  description: 可选最高人民币价格，必须不小于最低价格
+                region:
+                  type: string
+                  maxLength: 80
+                  description: 可选地区筛选文本
+                condition_terms:
+                  type: array
+                  maxItems: 10
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 40
+                  description: 最多 10 个成色或使用状态偏好词
+                include_terms:
+                  type: array
+                  maxItems: 20
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 40
+                  description: 最多 20 个需要优先保留的词
+                exclude_terms:
+                  type: array
+                  maxItems: 30
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 40
+                  description: 最多 30 个明确排除词
+      responses:
+        "202":
+          description: 新建或复用后的任务进度
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResearchProgress"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/progress:
+    post:
+      tags: [research]
+      operationId: xianyu_get_research_progress
+      summary: 获取持久研究任务的阶段、覆盖和采集计数
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+      responses:
+        "200":
+          description: 任务进度
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResearchProgress"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/jobs:
+    post:
+      tags: [research]
+      operationId: xianyu_list_research_jobs
+      summary: 分页列出本地已有研究任务且不访问平台
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                cursor:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  pattern: "^[A-Za-z0-9_-]{1,512}$"
+                  description: 服务端生成的不透明稳定分页游标
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+                  default: 20
+                  description: 本页最多返回 50 个任务
+                states:
+                  type: array
+                  maxItems: 12
+                  uniqueItems: true
+                  items:
+                    type: string
+                    enum:
+                      - queued
+                      - collecting_search
+                      - collecting_details
+                      - waiting_budget
+                      - awaiting_shortlist
+                      - enriching
+                      - completed
+                      - partial
+                      - paused_login
+                      - paused_risk
+                      - failed
+                      - cancelled
+                  description: 可选任务状态过滤集合
+      responses:
+        "200":
+          description: 研究任务分页
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResearchJobPage"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/candidates:
+    post:
+      tags: [candidates]
+      operationId: xianyu_list_candidates
+      summary: 按稳定游标分页读取完整紧凑候选数据集
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                cursor:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  pattern: "^[A-Za-z0-9_-]{1,512}$"
+                  description: 服务端生成的不透明稳定分页游标
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+                  default: 50
+                  description: 本页最多返回 50 个候选，不限制数据集总量
+                relevance:
+                  type: string
+                  enum: [all, relevant, uncertain, excluded]
+                  default: all
+                  description: 按本地可解释相关性分类过滤
+                order_by:
+                  type: string
+                  enum: [stable, score_desc, price_asc, price_desc]
+                  default: stable
+                  description: 使用固定允许值控制本地排序
+      responses:
+        "200":
+          description: 候选分页
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidatePage"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/enrich:
+    post:
+      tags: [candidates]
+      operationId: xianyu_enrich_candidates
+      summary: 为受限短名单补充公开卖家画像和已缓存图片证据
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, seller_candidate_ids]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                seller_candidate_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                    pattern: "^[A-Za-z0-9_-]{1,128}$"
+                  description: 最多 20 个需要补充公开卖家首屏画像的候选
+                image_candidate_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                    pattern: "^[A-Za-z0-9_-]{1,128}$"
+                  description: 最多 10 个需要准备图片证据的候选
+      responses:
+        "202":
+          description: 进入补充证据阶段后的任务进度
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResearchProgress"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/candidate-details:
+    post:
+      tags: [candidates]
+      operationId: xianyu_get_candidate_details
+      summary: 批量读取指定任务中已缓存的候选详情
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, candidate_ids]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                candidate_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                    pattern: "^[A-Za-z0-9_-]{1,128}$"
+                  description: 当前任务中的 1 至 50 个候选 ID
+      responses:
+        "200":
+          description: 已缓存候选详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidateDetailsResult"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/candidate-images:
+    post:
+      tags: [candidates]
+      operationId: xianyu_get_candidate_images
+      summary: 读取短名单候选已经校验和净化的缓存图片
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, candidate_ids]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                candidate_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                    pattern: "^[A-Za-z0-9_-]{1,128}$"
+                  description: 已完成图片补充的 1 至 10 个候选 ID
+                max_images_per_candidate:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                  default: 5
+                  description: 每个候选最多读取 5 张净化图片
+      responses:
+        "200":
+          description: 图片证据元数据；MCP 运行时同时返回对应图片内容
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CandidateImagesResult"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/report:
+    post:
+      tags: [research]
+      operationId: xianyu_get_research_report
+      summary: 获取市场统计、覆盖结论、失败计数和透明评分报告
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                include_top_candidates:
+                  type: boolean
+                  default: true
+                  description: 是否附带本地评分最高的紧凑候选摘要
+      responses:
+        "200":
+          description: 当前研究报告
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResearchReport"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/export:
+    post:
+      tags: [export]
+      operationId: xianyu_export_dataset
+      summary: 将完整研究数据导出到固定目录并返回校验信息
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, format]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                format:
+                  type: string
+                  enum: [jsonl, csv]
+                  description: 仅允许 UTF-8 JSONL 或防公式注入 CSV
+                include_excluded:
+                  type: boolean
+                  default: true
+                  description: 是否包含被初筛明确排除的原始列表项
+      responses:
+        "200":
+          description: 固定导出目录中的文件信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportResult"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/cancel:
+    post:
+      tags: [research]
+      operationId: xianyu_cancel_research
+      summary: 确认后取消本地研究任务且不产生平台访问
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id, confirm]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                confirm:
+                  type: boolean
+                  const: true
+                  description: 必须为 true，表示确认取消该本地任务
+      responses:
+        "200":
+          description: 取消后的任务进度
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResearchProgress"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+components:
+  responses:
+    ToolError:
+      description: 统一工具错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+
+  schemas:
+    JobId:
+      type: string
+      pattern: "^[0-9a-f]{32}$"
+      description: 本地生成的研究任务 ID
+    CandidateId:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: "^[A-Za-z0-9_-]{1,128}$"
+      description: 当前任务中已发现的候选 ID
+    Cursor:
+      type: string
+      minLength: 1
+      maxLength: 512
+      pattern: "^[A-Za-z0-9_-]{1,512}$"
+      description: 服务端生成的不透明稳定分页游标
+
+    TaskState:
+      type: string
+      enum:
+        - queued
+        - collecting_search
+        - collecting_details
+        - waiting_budget
+        - awaiting_shortlist
+        - enriching
+        - completed
+        - partial
+        - paused_login
+        - paused_risk
+        - failed
+        - cancelled
+
+    StopReason:
+      type: string
+      enum:
+        - natural_end
+        - duplicate_page
+        - two_pages_without_new_items
+        - page_cap
+        - budget_wait
+        - cancelled
+        - login_required
+        - risk_detected
+        - fetch_error
+        - parse_error
+
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [code, message, retryable, details]
+      properties:
+        code:
+          type: string
+          minLength: 1
+          description: 稳定的机器可读错误码
+        message:
+          type: string
+          minLength: 1
+          description: 不含秘密信息的中文错误提示
+        retryable:
+          type: boolean
+          description: 仅表示调用方稍后重试是否安全，不允许绕过风险暂停
+        details:
+          type: object
+          additionalProperties: true
+          description: 最小化、脱敏的结构化诊断字段
+
+    BudgetWindow:
+      type: object
+      additionalProperties: false
+      required: [used, limit, resets_at]
+      properties:
+        used:
+          type: integer
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 0
+        resets_at:
+          type: [string, "null"]
+          format: date-time
+
+    StatusResponse:
+      type: object
+      additionalProperties: false
+      required: [login_state, risk_paused, cache_ttl_seconds, budgets, active_job_count]
+      properties:
+        login_state:
+          type: string
+          enum: [unknown, logged_out, login_required, logged_in]
+        risk_paused:
+          type: boolean
+        risk_reason:
+          type: [string, "null"]
+        cache_ttl_seconds:
+          type: integer
+          minimum: 0
+        budgets:
+          type: object
+          additionalProperties: false
+          required: [search_2h, search_daily, detail_2h, detail_daily, seller_2h]
+          properties:
+            search_2h: {$ref: "#/components/schemas/BudgetWindow"}
+            search_daily: {$ref: "#/components/schemas/BudgetWindow"}
+            detail_2h: {$ref: "#/components/schemas/BudgetWindow"}
+            detail_daily: {$ref: "#/components/schemas/BudgetWindow"}
+            seller_2h: {$ref: "#/components/schemas/BudgetWindow"}
+        active_job_count:
+          type: integer
+          minimum: 0
+        recent_events:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+
+    LoginResponse:
+      type: object
+      additionalProperties: false
+      required: [opened, login_state, message]
+      properties:
+        opened: {type: boolean}
+        login_state:
+          type: string
+          enum: [login_required, waiting_scan, logged_in]
+        message: {type: string}
+
+    QueryProgress:
+      type: object
+      additionalProperties: false
+      required: [keyword, position, pages, raw_items, unique_items, relevant_items, stop_reason, coverage]
+      properties:
+        keyword: {type: string}
+        position:
+          type: integer
+          minimum: 1
+          maximum: 2
+        pages:
+          type: integer
+          minimum: 0
+        raw_items:
+          type: integer
+          minimum: 0
+        unique_items:
+          type: integer
+          minimum: 0
+        relevant_items:
+          type: integer
+          minimum: 0
+        stop_reason:
+          oneOf:
+            - {$ref: "#/components/schemas/StopReason"}
+            - {type: "null"}
+        coverage:
+          type: string
+          enum: [not_started, collecting, complete, partial]
+
+    ResearchCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - raw_items
+        - unique_items
+        - relevant_items
+        - uncertain_items
+        - excluded_items
+        - details_attempted
+        - details_succeeded
+        - sellers_attempted
+        - sellers_succeeded
+      properties:
+        raw_items: {type: integer, minimum: 0}
+        unique_items: {type: integer, minimum: 0}
+        relevant_items: {type: integer, minimum: 0}
+        uncertain_items: {type: integer, minimum: 0}
+        excluded_items: {type: integer, minimum: 0}
+        details_attempted: {type: integer, minimum: 0}
+        details_succeeded: {type: integer, minimum: 0}
+        sellers_attempted: {type: integer, minimum: 0}
+        sellers_succeeded: {type: integer, minimum: 0}
+
+    ResearchProgress:
+      type: object
+      additionalProperties: false
+      required: [job_id, state, cache_reused, created_at, updated_at, queries, counts]
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        state: {$ref: "#/components/schemas/TaskState"}
+        cache_reused:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        resume_at:
+          type: [string, "null"]
+          format: date-time
+        pause_reason:
+          type: [string, "null"]
+        coverage_conclusion:
+          type: [string, "null"]
+        queries:
+          type: array
+          minItems: 1
+          maxItems: 2
+          items:
+            $ref: "#/components/schemas/QueryProgress"
+        counts:
+          $ref: "#/components/schemas/ResearchCounts"
+
+    ResearchJobPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor, has_more]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/ResearchProgress"
+        next_cursor:
+          type: [string, "null"]
+        has_more:
+          type: boolean
+
+    EvidenceValue:
+      type: object
+      additionalProperties: false
+      required: [value, source]
+      properties:
+        value: {}
+        source:
+          type: string
+          enum: [list, detail, seller, derived]
+
+    CandidateSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - candidate_id
+        - item_id
+        - title
+        - price
+        - relevance
+        - detail_status
+        - score
+        - risk_labels
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        item_id: {type: string}
+        title: {type: string}
+        price: {type: number, minimum: 0}
+        item_url:
+          type: [string, "null"]
+          format: uri
+          description: 从已采集商品记录生成的平台公开链接
+        region: {type: [string, "null"]}
+        condition: {type: [string, "null"]}
+        relevance:
+          type: string
+          enum: [relevant, uncertain, excluded]
+        exclusion_reason: {type: [string, "null"]}
+        detail_status:
+          type: string
+          enum: [pending, succeeded, failed, not_applicable]
+        score: {type: number}
+        price_percentile: {type: [number, "null"], minimum: 0, maximum: 1}
+        description_completeness: {type: [number, "null"], minimum: 0, maximum: 1}
+        seller_signal: {type: [number, "null"]}
+        risk_labels:
+          type: array
+          uniqueItems: true
+          items: {type: string}
+        evidence:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/EvidenceValue"
+
+    CandidatePage:
+      type: object
+      additionalProperties: false
+      required: [job_id, items, next_cursor, has_more, total]
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/CandidateSummary"
+        next_cursor:
+          type: [string, "null"]
+        has_more:
+          type: boolean
+        total:
+          type: integer
+          minimum: 0
+
+    SellerSnapshot:
+      type: object
+      additionalProperties: false
+      required: [seller_id, collected_at, public_metrics]
+      properties:
+        seller_id: {type: string}
+        display_name: {type: [string, "null"]}
+        collected_at: {type: string, format: date-time}
+        public_metrics:
+          type: object
+          additionalProperties:
+            oneOf:
+              - {type: string}
+              - {type: number}
+              - {type: boolean}
+
+    CandidateDetail:
+      type: object
+      additionalProperties: false
+      required: [candidate_id, item_id, title, price, description, collected_at, images]
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        item_id: {type: string}
+        title: {type: string}
+        price: {type: number, minimum: 0}
+        original_price: {type: [number, "null"], minimum: 0}
+        description: {type: string}
+        condition: {type: [string, "null"]}
+        published_at: {type: [string, "null"], format: date-time}
+        collected_at: {type: string, format: date-time}
+        interaction_metrics:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 0
+        seller:
+          oneOf:
+            - {$ref: "#/components/schemas/SellerSnapshot"}
+            - {type: "null"}
+        images:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImageEvidence"
+
+    CandidateDetailsResult:
+      type: object
+      additionalProperties: false
+      required: [job_id, items, missing_candidate_ids]
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/CandidateDetail"
+        missing_candidate_ids:
+          type: array
+          maxItems: 50
+          items: {$ref: "#/components/schemas/CandidateId"}
+
+    ImageEvidence:
+      type: object
+      additionalProperties: false
+      required: [image_id, position, status]
+      properties:
+        image_id: {type: string}
+        position: {type: integer, minimum: 1}
+        status:
+          type: string
+          enum: [metadata_only, cached, rejected, failed]
+        mime_type:
+          type: [string, "null"]
+          enum: [image/jpeg, image/png, image/webp, null]
+        byte_size: {type: [integer, "null"], minimum: 0, maximum: 5242880}
+        width: {type: [integer, "null"], minimum: 1, maximum: 1600}
+        height: {type: [integer, "null"], minimum: 1, maximum: 1600}
+        sha256:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{64}$"
+        rejection_reason: {type: [string, "null"]}
+
+    CandidateImageGroup:
+      type: object
+      additionalProperties: false
+      required: [candidate_id, images]
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        images:
+          type: array
+          maxItems: 5
+          items: {$ref: "#/components/schemas/ImageEvidence"}
+
+    CandidateImagesResult:
+      type: object
+      additionalProperties: false
+      required: [job_id, candidates, missing_candidate_ids]
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        candidates:
+          type: array
+          maxItems: 10
+          items: {$ref: "#/components/schemas/CandidateImageGroup"}
+        missing_candidate_ids:
+          type: array
+          maxItems: 10
+          items: {$ref: "#/components/schemas/CandidateId"}
+
+    PriceStatistics:
+      type: object
+      additionalProperties: false
+      required: [sample_size, minimum, q1, median, q3, maximum]
+      properties:
+        sample_size: {type: integer, minimum: 0}
+        minimum: {type: [number, "null"], minimum: 0}
+        q1: {type: [number, "null"], minimum: 0}
+        median: {type: [number, "null"], minimum: 0}
+        q3: {type: [number, "null"], minimum: 0}
+        maximum: {type: [number, "null"], minimum: 0}
+
+    ResearchReport:
+      type: object
+      additionalProperties: false
+      required:
+        - job_id
+        - state
+        - collected_from
+        - collected_to
+        - cache_reused
+        - coverage_conclusion
+        - queries
+        - counts
+        - detail_success_rate
+        - seller_success_rate
+        - price_statistics
+        - top_candidates
+        - warnings
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        state: {$ref: "#/components/schemas/TaskState"}
+        collected_from: {type: string, format: date-time}
+        collected_to: {type: string, format: date-time}
+        cache_reused: {type: boolean}
+        coverage_conclusion: {type: string}
+        queries:
+          type: array
+          minItems: 1
+          maxItems: 2
+          items: {$ref: "#/components/schemas/QueryProgress"}
+        counts: {$ref: "#/components/schemas/ResearchCounts"}
+        detail_success_rate: {type: number, minimum: 0, maximum: 1}
+        seller_success_rate: {type: number, minimum: 0, maximum: 1}
+        price_statistics: {$ref: "#/components/schemas/PriceStatistics"}
+        top_candidates:
+          type: array
+          maxItems: 20
+          items: {$ref: "#/components/schemas/CandidateSummary"}
+        warnings:
+          type: array
+          items: {type: string}
+
+    ExportResult:
+      type: object
+      additionalProperties: false
+      required: [job_id, format, record_count, path, sha256]
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        format:
+          type: string
+          enum: [jsonl, csv]
+        record_count:
+          type: integer
+          minimum: 0
+        path:
+          type: string
+          description: 服务端固定导出目录中的绝对路径
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
