@@ -1,0 +1,628 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from time import sleep
+from typing import Final
+
+LATEST_SCHEMA_VERSION: Final = 1
+
+
+class StorageError(RuntimeError):
+    """表示数据库配置或迁移无法安全完成。"""
+
+
+@dataclass(frozen=True, slots=True)
+class Migration:
+    """一个按版本顺序执行的不可变数据库迁移。"""
+
+    version: int
+    name: str
+    statements: tuple[str, ...]
+
+
+_MIGRATIONS: Final = (
+    Migration(
+        version=1,
+        name="initial_research_schema",
+        statements=(
+            """
+            CREATE TABLE research_job (
+                job_id TEXT PRIMARY KEY CHECK (length(job_id) = 32),
+                normalized_request_hash TEXT NOT NULL CHECK (length(normalized_request_hash) = 64),
+                original_keyword TEXT NOT NULL CHECK (length(trim(original_keyword)) > 0),
+                requirement_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(requirement_json)),
+                state TEXT NOT NULL CHECK (state IN (
+                    'queued', 'collecting_search', 'collecting_details', 'waiting_budget',
+                    'awaiting_shortlist', 'enriching', 'completed', 'partial',
+                    'paused_login', 'paused_risk', 'failed', 'cancelled'
+                )),
+                coverage_state TEXT NOT NULL DEFAULT 'not_started'
+                    CHECK (coverage_state IN ('not_started', 'collecting', 'complete', 'partial')),
+                cache_reused INTEGER NOT NULL DEFAULT 0 CHECK (cache_reused IN (0, 1)),
+                cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                resume_at TEXT,
+                pause_reason TEXT,
+                coverage_conclusion TEXT
+            ) STRICT
+            """,
+            """
+            CREATE INDEX research_job_cache_lookup
+            ON research_job(normalized_request_hash, created_at DESC)
+            """,
+            """
+            CREATE INDEX research_job_stable_page
+            ON research_job(created_at DESC, job_id DESC)
+            """,
+            """
+            CREATE INDEX research_job_active_state
+            ON research_job(state, updated_at)
+            WHERE state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+            """,
+            """
+            CREATE TABLE query_variant (
+                query_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position BETWEEN 1 AND 2),
+                keyword TEXT NOT NULL CHECK (length(trim(keyword)) > 0),
+                state TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (state IN ('pending', 'collecting', 'completed', 'partial')),
+                coverage_state TEXT NOT NULL DEFAULT 'not_started'
+                    CHECK (coverage_state IN ('not_started', 'collecting', 'complete', 'partial')),
+                page_count INTEGER NOT NULL DEFAULT 0 CHECK (page_count >= 0),
+                raw_item_count INTEGER NOT NULL DEFAULT 0 CHECK (raw_item_count >= 0),
+                unique_item_count INTEGER NOT NULL DEFAULT 0 CHECK (unique_item_count >= 0),
+                relevant_item_count INTEGER NOT NULL DEFAULT 0 CHECK (relevant_item_count >= 0),
+                stop_reason TEXT CHECK (stop_reason IS NULL OR stop_reason IN (
+                    'natural_end', 'duplicate_page', 'two_pages_without_new_items', 'page_cap',
+                    'budget_wait', 'cancelled', 'login_required', 'risk_detected',
+                    'fetch_error', 'parse_error'
+                )),
+                started_at TEXT,
+                finished_at TEXT,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                UNIQUE (job_id, position),
+                UNIQUE (job_id, keyword),
+                UNIQUE (query_id, job_id)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX query_variant_job_state
+            ON query_variant(job_id, state, position)
+            """,
+            """
+            CREATE TABLE search_page (
+                page_id INTEGER PRIMARY KEY,
+                query_id INTEGER NOT NULL,
+                page_number INTEGER NOT NULL CHECK (page_number BETWEEN 1 AND 200),
+                cursor_in TEXT,
+                cursor_out TEXT,
+                content_fingerprint TEXT NOT NULL CHECK (length(content_fingerprint) = 64),
+                raw_item_count INTEGER NOT NULL CHECK (raw_item_count >= 0),
+                new_item_count INTEGER NOT NULL CHECK (new_item_count >= 0),
+                platform_item_count INTEGER CHECK (platform_item_count IS NULL OR platform_item_count >= 0),
+                source TEXT NOT NULL CHECK (source IN ('network_response', 'dom_fallback')),
+                parsed_snapshot_json TEXT NOT NULL CHECK (json_valid(parsed_snapshot_json)),
+                fetched_at TEXT NOT NULL,
+                FOREIGN KEY (query_id) REFERENCES query_variant(query_id) ON DELETE CASCADE,
+                UNIQUE (query_id, page_number),
+                UNIQUE (page_id, query_id)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX search_page_fingerprint
+            ON search_page(query_id, content_fingerprint)
+            """,
+            """
+            CREATE TABLE catalog_item (
+                item_id TEXT PRIMARY KEY CHECK (length(item_id) BETWEEN 1 AND 128),
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            ) STRICT
+            """,
+            """
+            CREATE TABLE item_snapshot (
+                snapshot_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                query_id INTEGER NOT NULL,
+                page_id INTEGER NOT NULL,
+                item_id TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                list_position INTEGER NOT NULL CHECK (list_position >= 1),
+                title TEXT NOT NULL,
+                price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+                original_price_cents INTEGER CHECK (original_price_cents IS NULL OR original_price_cents >= 0),
+                region TEXT,
+                thumbnail_url TEXT,
+                content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+                list_snapshot_json TEXT NOT NULL CHECK (json_valid(list_snapshot_json)),
+                FOREIGN KEY (query_id, job_id) REFERENCES query_variant(query_id, job_id) ON DELETE CASCADE,
+                FOREIGN KEY (page_id, query_id) REFERENCES search_page(page_id, query_id) ON DELETE CASCADE,
+                FOREIGN KEY (item_id) REFERENCES catalog_item(item_id) ON DELETE RESTRICT,
+                UNIQUE (page_id, list_position)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX item_snapshot_item_time
+            ON item_snapshot(item_id, captured_at DESC)
+            """,
+            """
+            CREATE INDEX item_snapshot_page_position
+            ON item_snapshot(page_id, list_position)
+            """,
+            """
+            CREATE TABLE query_item (
+                query_id INTEGER NOT NULL,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                first_page_id INTEGER NOT NULL,
+                first_position INTEGER NOT NULL CHECK (first_position >= 1),
+                discovered_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (query_id, item_id),
+                FOREIGN KEY (query_id, job_id) REFERENCES query_variant(query_id, job_id) ON DELETE CASCADE,
+                FOREIGN KEY (first_page_id, query_id) REFERENCES search_page(page_id, query_id) ON DELETE CASCADE,
+                FOREIGN KEY (item_id) REFERENCES catalog_item(item_id) ON DELETE RESTRICT
+            ) STRICT
+            """,
+            """
+            CREATE INDEX query_item_job_item
+            ON query_item(job_id, item_id)
+            """,
+            """
+            CREATE TABLE research_item (
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                first_query_id INTEGER NOT NULL,
+                relevance TEXT NOT NULL DEFAULT 'uncertain'
+                    CHECK (relevance IN ('relevant', 'uncertain', 'excluded')),
+                exclusion_reason TEXT,
+                detail_status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (detail_status IN ('pending', 'succeeded', 'failed', 'not_applicable')),
+                score REAL,
+                rank_position INTEGER CHECK (rank_position IS NULL OR rank_position >= 1),
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, item_id),
+                FOREIGN KEY (first_query_id, job_id) REFERENCES query_variant(query_id, job_id) ON DELETE CASCADE,
+                FOREIGN KEY (item_id) REFERENCES catalog_item(item_id) ON DELETE RESTRICT
+            ) STRICT
+            """,
+            """
+            CREATE INDEX research_item_review_queue
+            ON research_item(job_id, relevance, detail_status, score DESC)
+            """,
+            """
+            CREATE INDEX research_item_stable_score
+            ON research_item(job_id, score DESC, item_id)
+            """,
+            """
+            CREATE TABLE candidate_enrichment (
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                shortlist_rank INTEGER NOT NULL CHECK (shortlist_rank >= 1),
+                seller_requested INTEGER NOT NULL DEFAULT 0 CHECK (seller_requested IN (0, 1)),
+                image_requested INTEGER NOT NULL DEFAULT 0 CHECK (image_requested IN (0, 1)),
+                seller_status TEXT NOT NULL DEFAULT 'not_requested' CHECK (seller_status IN (
+                    'not_requested', 'pending', 'collecting', 'succeeded', 'failed', 'skipped'
+                )),
+                image_status TEXT NOT NULL DEFAULT 'not_requested' CHECK (image_status IN (
+                    'not_requested', 'pending', 'collecting', 'succeeded', 'failed', 'skipped'
+                )),
+                requested_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, item_id),
+                FOREIGN KEY (job_id, item_id) REFERENCES research_item(job_id, item_id) ON DELETE CASCADE,
+                UNIQUE (job_id, shortlist_rank),
+                CHECK (seller_requested = 1 OR image_requested = 1),
+                CHECK (image_requested = 0 OR seller_requested = 1),
+                CHECK (
+                    (seller_requested = 0 AND seller_status = 'not_requested')
+                    OR (seller_requested = 1 AND seller_status != 'not_requested')
+                ),
+                CHECK (
+                    (image_requested = 0 AND image_status = 'not_requested')
+                    OR (image_requested = 1 AND image_status != 'not_requested')
+                )
+            ) STRICT
+            """,
+            """
+            CREATE INDEX candidate_enrichment_pending
+            ON candidate_enrichment(job_id, seller_status, image_status, shortlist_rank)
+            """,
+            """
+            CREATE TABLE seller (
+                seller_id TEXT PRIMARY KEY CHECK (length(seller_id) BETWEEN 1 AND 128),
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL
+            ) STRICT
+            """,
+            """
+            CREATE TABLE seller_attempt (
+                seller_attempt_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                seller_id TEXT NOT NULL,
+                budget_event_id INTEGER NOT NULL UNIQUE,
+                attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+                status TEXT NOT NULL CHECK (status IN (
+                    'reserved', 'started', 'succeeded', 'transient_failure',
+                    'permanent_failure', 'paused_login', 'paused_risk', 'cancelled'
+                )),
+                reserved_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                error_code TEXT,
+                safe_details_json TEXT NOT NULL DEFAULT '{}'
+                    CHECK (json_valid(safe_details_json) AND json_type(safe_details_json) = 'object'),
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                FOREIGN KEY (seller_id) REFERENCES seller(seller_id) ON DELETE RESTRICT,
+                FOREIGN KEY (budget_event_id, job_id)
+                    REFERENCES budget_event(budget_event_id, job_id) ON DELETE RESTRICT,
+                UNIQUE (job_id, seller_id, attempt_number),
+                UNIQUE (seller_attempt_id, job_id, seller_id),
+                CHECK (status = 'reserved' OR started_at IS NOT NULL),
+                CHECK (status IN ('reserved', 'started') OR finished_at IS NOT NULL)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX seller_attempt_resume
+            ON seller_attempt(job_id, status, reserved_at)
+            """,
+            """
+            CREATE TABLE seller_snapshot (
+                seller_snapshot_id INTEGER PRIMARY KEY,
+                seller_attempt_id INTEGER NOT NULL UNIQUE,
+                job_id TEXT NOT NULL,
+                seller_id TEXT NOT NULL,
+                display_name TEXT,
+                public_metrics_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(public_metrics_json)),
+                collected_at TEXT NOT NULL,
+                FOREIGN KEY (seller_attempt_id, job_id, seller_id)
+                    REFERENCES seller_attempt(seller_attempt_id, job_id, seller_id) ON DELETE CASCADE,
+                UNIQUE (job_id, seller_id)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX seller_snapshot_job_outcome
+            ON seller_snapshot(job_id, collected_at)
+            """,
+            """
+            CREATE TABLE detail_attempt (
+                attempt_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                budget_event_id INTEGER NOT NULL UNIQUE,
+                attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+                status TEXT NOT NULL CHECK (status IN (
+                    'reserved', 'started', 'succeeded', 'transient_failure', 'permanent_failure',
+                    'paused_login', 'paused_risk', 'cancelled'
+                )),
+                reserved_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                error_code TEXT,
+                safe_details_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(safe_details_json)),
+                FOREIGN KEY (job_id, item_id) REFERENCES research_item(job_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY (budget_event_id, job_id)
+                    REFERENCES budget_event(budget_event_id, job_id) ON DELETE RESTRICT,
+                UNIQUE (job_id, item_id, attempt_number),
+                UNIQUE (attempt_id, job_id, item_id),
+                CHECK (status = 'reserved' OR started_at IS NOT NULL),
+                CHECK (status IN ('reserved', 'started') OR finished_at IS NOT NULL)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX detail_attempt_resume
+            ON detail_attempt(job_id, status, reserved_at)
+            """,
+            """
+            CREATE TABLE item_detail (
+                detail_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                attempt_id INTEGER NOT NULL UNIQUE,
+                seller_id TEXT,
+                collected_at TEXT NOT NULL,
+                title TEXT NOT NULL,
+                price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+                original_price_cents INTEGER CHECK (original_price_cents IS NULL OR original_price_cents >= 0),
+                description TEXT NOT NULL,
+                condition_text TEXT,
+                published_at TEXT,
+                interaction_metrics_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(interaction_metrics_json)),
+                detail_snapshot_json TEXT NOT NULL CHECK (json_valid(detail_snapshot_json)),
+                FOREIGN KEY (job_id, item_id) REFERENCES research_item(job_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY (attempt_id, job_id, item_id)
+                    REFERENCES detail_attempt(attempt_id, job_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY (seller_id) REFERENCES seller(seller_id) ON DELETE RESTRICT,
+                UNIQUE (job_id, item_id),
+                UNIQUE (detail_id, job_id, item_id)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX item_detail_seller
+            ON item_detail(job_id, seller_id)
+            """,
+            """
+            CREATE INDEX item_detail_price
+            ON item_detail(job_id, price_cents, item_id)
+            """,
+            """
+            CREATE TABLE item_image (
+                image_id INTEGER PRIMARY KEY,
+                detail_id INTEGER NOT NULL,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 1),
+                source_url TEXT NOT NULL,
+                source_host TEXT NOT NULL CHECK (source_host IN (
+                    'gw.alicdn.com', 'img.alicdn.com', 'g-search1.alicdn.com'
+                )),
+                status TEXT NOT NULL CHECK (status IN ('metadata_only', 'cached', 'rejected', 'failed')),
+                mime_type TEXT CHECK (mime_type IS NULL OR mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+                byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
+                width INTEGER CHECK (width IS NULL OR width >= 1),
+                height INTEGER CHECK (height IS NULL OR height >= 1),
+                sha256 TEXT CHECK (sha256 IS NULL OR length(sha256) = 64),
+                cached_name TEXT CHECK (
+                    cached_name IS NULL OR (
+                        length(cached_name) BETWEEN 1 AND 255
+                        AND instr(cached_name, '..') = 0
+                        AND instr(cached_name, ':') = 0
+                        AND instr(cached_name, '/') = 0
+                        AND instr(cached_name, char(92)) = 0
+                    )
+                ),
+                rejection_reason TEXT,
+                collected_at TEXT,
+                FOREIGN KEY (detail_id, job_id, item_id)
+                    REFERENCES item_detail(detail_id, job_id, item_id) ON DELETE CASCADE,
+                UNIQUE (job_id, item_id, position),
+                CHECK (
+                    status != 'cached' OR (
+                        byte_size BETWEEN 1 AND 5242880
+                        AND width BETWEEN 1 AND 1600
+                        AND height BETWEEN 1 AND 1600
+                        AND mime_type IS NOT NULL
+                        AND sha256 IS NOT NULL
+                        AND cached_name IS NOT NULL
+                    )
+                )
+            ) STRICT
+            """,
+            """
+            CREATE INDEX item_image_job_status
+            ON item_image(job_id, status, item_id)
+            """,
+            """
+            CREATE TABLE budget_event (
+                budget_event_id INTEGER PRIMARY KEY,
+                reservation_id TEXT NOT NULL UNIQUE CHECK (length(reservation_id) BETWEEN 1 AND 128),
+                job_id TEXT,
+                navigation_kind TEXT NOT NULL CHECK (navigation_kind IN ('search', 'detail', 'seller')),
+                units INTEGER NOT NULL DEFAULT 1 CHECK (units >= 1),
+                reserved_at TEXT NOT NULL,
+                platform_called_at TEXT,
+                outcome TEXT NOT NULL DEFAULT 'reserved' CHECK (outcome IN (
+                    'reserved', 'platform_called', 'completed', 'failed', 'cancelled_without_call'
+                )),
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE SET NULL,
+                UNIQUE (budget_event_id, job_id)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX budget_event_window
+            ON budget_event(navigation_kind, reserved_at)
+            """,
+            """
+            CREATE INDEX budget_event_job
+            ON budget_event(job_id, navigation_kind, reserved_at)
+            """,
+            """
+            CREATE TABLE risk_state (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+                reason_code TEXT,
+                detected_at TEXT,
+                cleared_at TEXT,
+                clear_confirmation TEXT,
+                updated_at TEXT NOT NULL,
+                CHECK (paused = 0 OR (reason_code IS NOT NULL AND detected_at IS NOT NULL))
+            ) STRICT
+            """,
+            """
+            INSERT INTO risk_state(singleton_id, paused, updated_at)
+            VALUES (1, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            """
+            CREATE TABLE risk_event (
+                risk_event_id INTEGER PRIMARY KEY,
+                job_id TEXT,
+                event_kind TEXT NOT NULL CHECK (event_kind IN (
+                    'challenge', 'http_403', 'http_429', 'login_required', 'business_risk'
+                )),
+                detected_at TEXT NOT NULL,
+                safe_details_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(safe_details_json)),
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE SET NULL
+            ) STRICT
+            """,
+            """
+            CREATE INDEX risk_event_time
+            ON risk_event(detected_at DESC)
+            """,
+            """
+            CREATE TABLE worker_lease (
+                lease_name TEXT PRIMARY KEY CHECK (lease_name = 'platform'),
+                owner_id TEXT NOT NULL CHECK (length(owner_id) BETWEEN 1 AND 128),
+                acquired_at TEXT NOT NULL,
+                heartbeat_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                fencing_token INTEGER NOT NULL CHECK (fencing_token >= 1)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX worker_lease_expiry
+            ON worker_lease(expires_at)
+            """,
+            """
+            CREATE TABLE export_record (
+                export_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                format TEXT NOT NULL CHECK (format IN ('jsonl', 'csv')),
+                relative_name TEXT NOT NULL CHECK (
+                    length(relative_name) BETWEEN 1 AND 255
+                    AND instr(relative_name, '..') = 0
+                    AND instr(relative_name, ':') = 0
+                    AND instr(relative_name, '/') = 0
+                    AND instr(relative_name, char(92)) = 0
+                ),
+                record_count INTEGER NOT NULL CHECK (record_count >= 0),
+                sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                UNIQUE (job_id, format, relative_name)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX export_record_job_time
+            ON export_record(job_id, created_at DESC)
+            """,
+        ),
+    ),
+)
+
+
+def open_database(database_path: Path) -> sqlite3.Connection:
+    """打开一个固定文件数据库并启用安全连接选项。"""
+    if not database_path.parent.is_dir():
+        raise StorageError("数据库目录不存在，请先创建固定运行目录。")
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(database_path, timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        _enable_wal(connection)
+        connection.execute("PRAGMA synchronous = FULL")
+        return connection
+    except StorageError:
+        if connection is not None:
+            connection.close()
+        raise
+    except sqlite3.Error:
+        raise StorageError("数据库连接初始化失败。") from None
+
+
+def initialize_database(database_path: Path) -> sqlite3.Connection:
+    """打开数据库、应用全部迁移并返回可用连接。"""
+    connection = open_database(database_path)
+    try:
+        apply_migrations(connection)
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
+def apply_migrations(connection: sqlite3.Connection) -> None:
+    """在单个立即事务中幂等应用所有未执行迁移。"""
+    if connection.in_transaction:
+        raise StorageError("迁移开始前数据库不能处于事务中。")
+    _validate_migration_plan()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        _ensure_migration_table(connection)
+        applied = {
+            int(row["version"]): (str(row["name"]), str(row["checksum"]))
+            for row in connection.execute("SELECT version, name, checksum FROM schema_migration")
+        }
+        known = {migration.version: migration for migration in _MIGRATIONS}
+        unknown_versions = sorted(set(applied) - set(known))
+        user_version = get_schema_version(connection)
+        if unknown_versions or user_version > LATEST_SCHEMA_VERSION:
+            raise StorageError("数据库版本高于当前程序支持范围。")
+        applied_version = max(applied, default=0)
+        if user_version != applied_version:
+            raise StorageError("数据库版本号与迁移记录不一致。")
+
+        for migration in _MIGRATIONS:
+            applied_record = applied.get(migration.version)
+            checksum = _migration_checksum(migration)
+            if applied_record is not None:
+                applied_name, applied_checksum = applied_record
+                if applied_name != migration.name:
+                    raise StorageError("已应用迁移的名称与当前程序不一致。")
+                if applied_checksum != checksum:
+                    raise StorageError("已应用迁移的校验值与当前程序不一致。")
+                continue
+            for statement in migration.statements:
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migration(version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
+                (migration.version, migration.name, checksum, _utc_now()),
+            )
+
+        connection.execute(f"PRAGMA user_version = {LATEST_SCHEMA_VERSION}")
+        connection.commit()
+    except StorageError:
+        connection.rollback()
+        raise
+    except sqlite3.Error:
+        connection.rollback()
+        raise StorageError("数据库迁移失败，所有变更已回滚。") from None
+
+
+def get_schema_version(connection: sqlite3.Connection) -> int:
+    """返回当前 SQLite user_version。"""
+    return int(connection.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _ensure_migration_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migration (
+            version INTEGER PRIMARY KEY CHECK (version >= 1),
+            name TEXT NOT NULL UNIQUE,
+            checksum TEXT NOT NULL CHECK (length(checksum) = 64),
+            applied_at TEXT NOT NULL
+        ) STRICT
+        """
+    )
+
+
+def _enable_wal(connection: sqlite3.Connection) -> None:
+    for attempt in range(20):
+        try:
+            journal_mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            if str(journal_mode).lower() == "wal":
+                return
+        except sqlite3.OperationalError:
+            pass
+        if attempt < 19:
+            sleep(0.05)
+    raise StorageError("数据库无法启用 WAL 模式。")
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _migration_checksum(migration: Migration) -> str:
+    payload = f"{migration.version}\n{migration.name}\n" + "\n-- statement --\n".join(migration.statements)
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _validate_migration_plan() -> None:
+    versions = tuple(migration.version for migration in _MIGRATIONS)
+    names = tuple(migration.name for migration in _MIGRATIONS)
+    if versions != tuple(range(1, LATEST_SCHEMA_VERSION + 1)):
+        raise StorageError("迁移版本必须连续并与最新版本一致。")
+    if len(set(names)) != len(names):
+        raise StorageError("迁移名称不能重复。")

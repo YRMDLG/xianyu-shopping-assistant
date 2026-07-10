@@ -156,19 +156,19 @@
 | 完成时间 | 2026-07-11 05:21:42 |
 | 备注 | 搜索 15–30 秒/10 页冷却 300 秒/2h 20/日 60；详情 15–30 秒/20 项冷却 600 秒/2h 40/日 120；卖家 20–40 秒/5 项冷却 300 秒/2h 10/任务 20；全局平台并发 1；运行目录固定为 `%LOCALAPPDATA%\XianyuShoppingAssistant`，日志仅写脱敏 stderr 和轮转文件 |
 
-### Action 2.2: 建立 SQLite 幂等迁移 [⭕]
+### Action 2.2: 建立 SQLite 幂等迁移 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.1 |
 | 描述 | 建立 WAL 数据库、版本化 schema 和任务/页面/商品/详情/卖家/图片/预算/风险/租约表 |
 | 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `tests/unit/test_storage_migrations.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_storage_migrations.py -q` |
 | 验证预期 | 空库和重复迁移均成功，约束、索引、外键和 WAL 正确 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 不使用 ORM，保持迁移和 SQL 可审计 |
+| 重试次数 | 2/3 |
+| 完成时间 | 2026-07-11 05:36:48 |
+| 备注 | 首次验证因测试直接比较 sqlite3.Row 与 tuple 而失败；第二次发现双连接首次切换 WAL 的锁竞态，已增加仅限本地 WAL 初始化的短时重试；v1 共 20 张 STRICT 表，迁移含校验和与原子回滚，预算/风险审计不随任务删除；不使用 ORM，保持迁移和 SQL 可审计 |
 
 ### Action 2.3: 实现任务仓库、缓存与 30 天保留 [⭕]
 
