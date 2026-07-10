@@ -76,23 +76,23 @@
 | 完成时间 | 2026-07-11 04:33:37 |
 | 备注 | 上游结果：安装 0、pytest 1（117 passed/2 failed）、ruff 0、build 0；上游失败不阻断本项目 |
 
-## Phase 1: Codex 插件与契约 [⭕]
+## Phase 1: Codex 插件与契约 [进行中]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 建立可安装插件、隐式触发 Skill 和 OpenAPI 单一工具契约
 
-### Action 1.1: 创建插件清单与 MCP 启动配置 [⭕]
+### Action 1.1: 创建插件清单与 MCP 启动配置 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Phase 0 全部 |
 | 描述 | 使用 plugin-creator 创建插件根、只读能力清单、stdio MCP 配置和启动包装器 |
 | 涉及文件 | `plugin/xianyu-shopping-assistant/.codex-plugin/plugin.json` `plugin/xianyu-shopping-assistant/.mcp.json` `plugin/xianyu-shopping-assistant/scripts/start-mcp.ps1` |
 | 验证命令 | `.runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py plugin\xianyu-shopping-assistant` |
 | 验证预期 | 插件名、版本、能力和 MCP companion 均通过当前 Codex 校验器 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
+| 完成时间 | 2026-07-11 04:36:24 |
 | 备注 | 不在此 Action 安装到个人 marketplace |
 
 ### Action 1.2: 创建隐式触发的购买助手 Skill [⭕]

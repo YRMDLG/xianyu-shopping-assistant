@@ -1,0 +1,32 @@
+{
+  "name": "xianyu-shopping-assistant",
+  "version": "0.1.0",
+  "description": "在 Codex 对话中按需研究闲鱼公开商品并提供可追溯的二手选品建议。",
+  "author": {
+    "name": "YRMDLG"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "xianyu",
+    "goofish",
+    "shopping",
+    "second-hand",
+    "comparison"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "闲鱼选品助手",
+    "shortDescription": "按需采集公开闲鱼商品并完成全市场比较",
+    "longDescription": "使用只读本地 MCP 采集当前账号可发现的闲鱼商品，保留覆盖范围与风险证据，并由 Codex 完成比较和购买建议。",
+    "developerName": "YRMDLG",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read"
+    ],
+    "defaultPrompt": [
+      "搜索闲鱼小米7sPRO12+256并推荐最值得购买的三个商品"
+    ]
+  }
+}

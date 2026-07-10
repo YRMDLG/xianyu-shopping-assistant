@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "xianyu-shopping-assistant": {
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "scripts/start-mcp.ps1"
+      ]
+    }
+  }
+}
