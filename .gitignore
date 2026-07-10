@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.coverage
+htmlcov/
+.venv/
+.runtime/
+
+# Build and dependency output
+build/
+dist/
+*.egg-info/
+node_modules/
+sbom/
+
+# Runtime and sensitive data
+data/
+logs/
+exports/
+images/
+state/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+storage_state*.json
+*.dpapi
+.env
+.env.*
+!.env.example
+
+# Local tooling
+.idea/
+.vscode/
+*.tmp
+*.bak
+*.zip
+*.exe
