@@ -76,9 +76,9 @@
 | 完成时间 | 2026-07-11 04:33:37 |
 | 备注 | 上游结果：安装 0、pytest 1（117 passed/2 failed）、ruff 0、build 0；上游失败不阻断本项目 |
 
-## Phase 1: Codex 插件与契约 [进行中]
+## Phase 1: Codex 插件与契约 [✅]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 建立可安装插件、隐式触发 Skill 和 OpenAPI 单一工具契约
 
 ### Action 1.1: 创建插件清单与 MCP 启动配置 [✅]
@@ -123,19 +123,19 @@
 | 完成时间 | 2026-07-11 04:58:21 |
 | 备注 | 首次验证因测试辅助函数的 list 分支位置错误而无法收集，已修正；生成器校验为 12 tools、0 errors、0 warnings，并补回严格 additionalProperties；Breaking change 必须新增工具 ID，不原地改名 |
 
-### Action 1.4: 实现公共类型、错误与白名单 Registry [⭕]
+### Action 1.4: 实现公共类型、错误与白名单 Registry [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.3 |
 | 描述 | 实现任务状态、中文错误 envelope 和显式工具 Registry，拒绝任何未列入契约的处理器 |
-| 涉及文件 | `src/xianyu_shopping_assistant/models.py` `src/xianyu_shopping_assistant/registry.py` `tests/contract/test_registry.py` |
+| 涉及文件 | `pyproject.toml` `src/xianyu_shopping_assistant/__init__.py` `src/xianyu_shopping_assistant/models.py` `src/xianyu_shopping_assistant/registry.py` `tests/contract/test_registry.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_registry.py -q` |
 | 验证预期 | Registry 仅含契约工具，错误均包含 code/message/retryable/details |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 所有日志和用户错误使用中文 |
+| 完成时间 | 2026-07-11 05:12:05 |
+| 备注 | pytest 通过 src 导入源码，Pyright 使用项目 `.runtime` 解析依赖；错误不保留内部 traceback 因果链，Phase 1 契约回归 12 passed；所有日志和用户错误使用中文 |
 
 ## Phase 2: 持久任务与安全基础 [⭕]
 
