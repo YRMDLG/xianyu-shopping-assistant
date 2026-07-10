@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "xianyu-shopping-assistant"
+version = "0.1.0"
+description = "面向 Codex 的只读闲鱼选品研究 MCP 与 Skill"
+requires-python = ">=3.12,<3.13"
+license = { text = "Apache-2.0" }
+authors = [{ name = "YRMDLG" }]
+dependencies = [
+    "httpx>=0.28,<0.29",
+    "mcp>=1.10,<2",
+    "pillow>=11,<12",
+    "playwright>=1.52,<2",
+    "pydantic>=2.11,<3",
+    "pyyaml>=6.0,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2,<2",
+    "cyclonedx-bom>=6.0,<7",
+    "hatchling==1.27.0",
+    "pip==25.1.1",
+    "pip-tools==7.5.0",
+    "pyright>=1.1.400,<2",
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.26,<1",
+    "pytest-cov>=6,<7",
+    "ruff>=0.11,<1",
+    "setuptools==83.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/xianyu_shopping_assistant"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+markers = [
+    "integration: 需要多个本地组件协作的测试",
+    "e2e: 离线端到端工作流测试",
+    "live: 需要人工登录和真实平台访问的测试",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+exclude = ["build", "dist", ".runtime"]

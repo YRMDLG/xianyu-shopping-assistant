@@ -34,19 +34,19 @@
 | 完成时间 | 2026-07-11 04:14:06 |
 | 备注 | 首次验证因不存在目录缺少尾随斜杠而失败，已修正验证命令；首次提交仅包含计划、审阅记录和忽略规则 |
 
-### Action 0.2: 固定项目 Python 3.12.10 与依赖 [⭕]
+### Action 0.2: 固定项目 Python 3.12.10 与依赖 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 0.1 |
 | 描述 | 用官方签名安装器创建项目隔离 Python 3.12.10，配置 pyproject、哈希锁文件、Ruff、Pyright 和 pytest |
 | 涉及文件 | `scripts/bootstrap-dev.ps1` `pyproject.toml` `requirements.lock` |
-| 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap-dev.ps1 -Check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -c "import sys; assert sys.version_info[:3] == (3, 12, 10)"` |
+| 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap-dev.ps1 -Check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -c "import sys; assert sys.version_info[:3] == (3, 12, 10)"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $registered = (py -0p 2>&1 | Out-String); if ($registered -match [regex]::Escape((Resolve-Path '.runtime').Path)) { exit 1 }` |
 | 验证预期 | 隔离解释器为 3.12.10，锁定依赖可完整安装，不修改系统 PATH 或 py launcher |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | `.runtime` 仅为本地开发运行态，不提交 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 04:23:10 |
+| 备注 | 首次检查发现官方安装器注册了项目解释器，已增加精确清理和验证；`.runtime` 仅为本地开发运行态，不提交 |
 
 ### Action 0.3: 固定许可证与调研记录 [⭕]
 
