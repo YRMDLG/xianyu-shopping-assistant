@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+
+APP_DIRECTORY_NAME: Final = "XianyuShoppingAssistant"
+ALLOWED_NAVIGATION_HOSTS: Final = frozenset(
+    {
+        "www.goofish.com",
+        "passport.goofish.com",
+    }
+)
+ALLOWED_IMAGE_HOSTS: Final = frozenset(
+    {
+        "gw.alicdn.com",
+        "img.alicdn.com",
+        "g-search1.alicdn.com",
+    }
+)
+
+
+class ConfigurationError(ValueError):
+    """表示本地固定配置无法安全建立。"""
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationPolicy:
+    """一种平台导航的不可变间隔、冷却和滚动预算。"""
+
+    min_interval_seconds: int
+    max_interval_seconds: int
+    cooldown_after: int
+    cooldown_seconds: int
+    two_hour_limit: int
+    daily_limit: int | None = None
+    per_task_limit: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.min_interval_seconds <= 0 or self.max_interval_seconds < self.min_interval_seconds:
+            raise ConfigurationError("导航间隔必须为递增的正整数范围。")
+        if self.cooldown_after <= 0 or self.cooldown_seconds <= 0:
+            raise ConfigurationError("冷却批次和冷却时间必须为正整数。")
+        if self.two_hour_limit <= 0:
+            raise ConfigurationError("两小时预算必须为正整数。")
+        if self.daily_limit is not None and self.daily_limit < self.two_hour_limit:
+            raise ConfigurationError("每日预算不能小于两小时预算。")
+        if self.per_task_limit is not None and self.per_task_limit <= 0:
+            raise ConfigurationError("单任务预算必须为正整数。")
+
+
+@dataclass(frozen=True, slots=True)
+class SafetyPolicy:
+    """所有采集任务共享且不能由 MCP 降低的安全下限。"""
+
+    search: NavigationPolicy
+    detail: NavigationPolicy
+    seller: NavigationPolicy
+    max_concurrent_platform_tasks: int = 1
+    max_query_variants: int = 2
+    max_pages_per_keyword: int = 200
+    cache_ttl_seconds: int = 10 * 60
+    snapshot_retention_days: int = 30
+    max_seller_candidates: int = 20
+    max_image_candidates: int = 10
+    max_images_per_candidate: int = 5
+    max_image_bytes: int = 5 * 1024 * 1024
+    max_image_edge_pixels: int = 1600
+
+
+DEFAULT_SAFETY_POLICY: Final = SafetyPolicy(
+    search=NavigationPolicy(
+        min_interval_seconds=15,
+        max_interval_seconds=30,
+        cooldown_after=10,
+        cooldown_seconds=5 * 60,
+        two_hour_limit=20,
+        daily_limit=60,
+    ),
+    detail=NavigationPolicy(
+        min_interval_seconds=15,
+        max_interval_seconds=30,
+        cooldown_after=20,
+        cooldown_seconds=10 * 60,
+        two_hour_limit=40,
+        daily_limit=120,
+    ),
+    seller=NavigationPolicy(
+        min_interval_seconds=20,
+        max_interval_seconds=40,
+        cooldown_after=5,
+        cooldown_seconds=5 * 60,
+        two_hour_limit=10,
+        per_task_limit=20,
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimePaths:
+    """从当前用户 LOCALAPPDATA 派生的固定运行路径。"""
+
+    root: Path
+    data_dir: Path
+    logs_dir: Path
+    exports_dir: Path
+    images_dir: Path
+    database_path: Path
+    encrypted_session_path: Path
+    log_file: Path
+
+    @classmethod
+    def from_local_app_data(cls, local_app_data: str | Path) -> RuntimePaths:
+        """在 LOCALAPPDATA 下建立固定且不可越界的路径集合。"""
+        base = Path(local_app_data).expanduser()
+        if not base.is_absolute():
+            raise ConfigurationError("LOCALAPPDATA 必须是绝对路径。")
+        root = (base / APP_DIRECTORY_NAME).resolve(strict=False)
+        data_dir = _fixed_child(root, "data")
+        logs_dir = _fixed_child(root, "logs")
+        exports_dir = _fixed_child(root, "exports")
+        images_dir = _fixed_child(root, "images")
+        return cls(
+            root=root,
+            data_dir=data_dir,
+            logs_dir=logs_dir,
+            exports_dir=exports_dir,
+            images_dir=images_dir,
+            database_path=data_dir / "research.sqlite3",
+            encrypted_session_path=data_dir / "storage-state.dpapi",
+            log_file=logs_dir / "assistant.log",
+        )
+
+    def ensure_directories(self) -> None:
+        """创建固定运行目录，不创建任何用户指定路径。"""
+        for directory in (self.root, self.data_dir, self.logs_dir, self.exports_dir, self.images_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    """应用运行路径和不可变安全默认的组合。"""
+
+    paths: RuntimePaths
+    safety: SafetyPolicy = field(default=DEFAULT_SAFETY_POLICY, init=False)
+    navigation_hosts: frozenset[str] = field(default=ALLOWED_NAVIGATION_HOSTS, init=False)
+    image_hosts: frozenset[str] = field(default=ALLOWED_IMAGE_HOSTS, init=False)
+
+
+def load_config(environment: Mapping[str, str] | None = None) -> AppConfig:
+    """只从环境读取 LOCALAPPDATA，拒绝用环境变量覆盖安全预算。"""
+    source = os.environ if environment is None else environment
+    local_app_data = source.get("LOCALAPPDATA")
+    if not local_app_data:
+        raise ConfigurationError("缺少 LOCALAPPDATA，无法确定固定运行目录。")
+    return AppConfig(paths=RuntimePaths.from_local_app_data(local_app_data))
+
+
+def is_allowed_navigation_host(host: str) -> bool:
+    """判断规范化后的主机是否为允许的平台页面主机。"""
+    return _normalize_host(host) in ALLOWED_NAVIGATION_HOSTS
+
+
+def is_allowed_image_host(host: str) -> bool:
+    """判断规范化后的主机是否为允许的图片 CDN 主机。"""
+    return _normalize_host(host) in ALLOWED_IMAGE_HOSTS
+
+
+def _fixed_child(root: Path, name: str) -> Path:
+    candidate = (root / name).resolve(strict=False)
+    if not candidate.is_relative_to(root):
+        raise ConfigurationError("固定运行路径越过了应用目录。")
+    return candidate
+
+
+def _normalize_host(host: str) -> str:
+    return host.lower()

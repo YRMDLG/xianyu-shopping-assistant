@@ -137,24 +137,24 @@
 | 完成时间 | 2026-07-11 05:12:05 |
 | 备注 | pytest 通过 src 导入源码，Pyright 使用项目 `.runtime` 解析依赖；错误不保留内部 traceback 因果链，Phase 1 契约回归 12 passed；所有日志和用户错误使用中文 |
 
-## Phase 2: 持久任务与安全基础 [⭕]
+## Phase 2: 持久任务与安全基础 [进行中]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 建立本地数据、加密登录态、预算、风控和可恢复 worker
 
-### Action 2.1: 实现配置、固定路径与脱敏日志 [⭕]
+### Action 2.1: 实现配置、固定路径与脱敏日志 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Phase 1 全部 |
 | 描述 | 固定运行目录、保守预算、允许域名和日志脱敏策略，禁止从 MCP 调整安全下限 |
 | 涉及文件 | `src/xianyu_shopping_assistant/config.py` `src/xianyu_shopping_assistant/logging.py` `tests/unit/test_config_logging.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_config_logging.py -q` |
 | 验证预期 | 默认预算符合计划，Cookie/Token/Authorization 不出现在日志中 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 运行目录默认为 `%LOCALAPPDATA%\XianyuShoppingAssistant` |
+| 完成时间 | 2026-07-11 05:21:42 |
+| 备注 | 搜索 15–30 秒/10 页冷却 300 秒/2h 20/日 60；详情 15–30 秒/20 项冷却 600 秒/2h 40/日 120；卖家 20–40 秒/5 项冷却 300 秒/2h 10/任务 20；全局平台并发 1；运行目录固定为 `%LOCALAPPDATA%\XianyuShoppingAssistant`，日志仅写脱敏 stderr 和轮转文件 |
 
 ### Action 2.2: 建立 SQLite 幂等迁移 [⭕]
 
