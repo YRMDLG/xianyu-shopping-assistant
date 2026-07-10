@@ -184,19 +184,19 @@
 | 完成时间 | 2026-07-11 05:58:18 |
 | 备注 | 定向 8 passed、迁移 8 passed、全量 32 passed，Ruff/Pyright 通过；缓存键保留原始平台词，任务与查询均用 revision CAS，任务/候选游标冻结首屏快照，乱序观测保持最早/最晚时间；仅清理 finished_at 明确且超过 30 天的终态任务，登录态、预算和风险状态均保留；数据库不保存账号密码 |
 
-### Action 2.4: 实现 DPAPI 登录态与有头 Chrome 会话 [⭕]
+### Action 2.4: 实现 DPAPI 登录态与有头 Chrome 会话 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.3 |
 | 描述 | 使用当前用户 DPAPI 加密 Playwright storage_state，打开系统 Chrome 专用会话并自动检测扫码完成 |
 | 涉及文件 | `src/xianyu_shopping_assistant/session.py` `tests/unit/test_session_security.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_session_security.py -q` |
 | 验证预期 | Windows 可加密往返，非 Windows 测试使用受控替身，源码无 Cookie 注入或指纹修改 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 不读取用户日常 Chrome Profile |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 06:37:54 |
+| 备注 | Windows 真实 DPAPI 与离线替身共 18 passed，全量 50 passed，Ruff、Action 定向 Pyright 及全部 src Pyright 通过；登录态严格校验后仅以当前用户 DPAPI 密文原子保存，失败保留旧状态；固定 `channel=chrome`、`headless=false` 和非持久上下文，不读取日常 Chrome Profile，不注入 Cookie，不修改 UA/webdriver/AutomationControlled；全项目 Pyright 另发现既有 contract 测试 8 个 Unknown 类型问题，须在 Phase Gate 前独立修复 |
 
 ### Action 2.5: 实现预算器与持久风控闸门 [⭕]
 

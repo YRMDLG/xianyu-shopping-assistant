@@ -1,0 +1,565 @@
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import json
+import os
+import stat
+import tempfile
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from ctypes import wintypes
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Final, Literal, Protocol, Self, cast
+
+from playwright.async_api import (
+    BrowserContext,
+    Page,
+    StorageState,
+    async_playwright,
+)
+from playwright.async_api import (
+    Error as PlaywrightError,
+)
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from xianyu_shopping_assistant.config import AppConfig
+
+GOOFISH_HOME_URL: Final = "https://www.goofish.com"
+LOGIN_TIMEOUT_SECONDS: Final = 180
+LOGIN_POLL_SECONDS: Final = 1.0
+LOGIN_PAGE_READY_TIMEOUT_MS: Final = 15_000
+
+_LOGIN_IFRAME_SELECTOR: Final = "#alibaba-login-box"
+_QR_CANVAS_SELECTOR: Final = ".qrcode-login canvas"
+_REQUIRED_LOGIN_MARKERS: Final = frozenset({"_m_h5_tk", "unb", "cookie2"})
+_AUTH_COOKIE_ROOT_DOMAINS: Final = ("goofish.com", "taobao.com")
+_STATE_FILE_MAGIC: Final = b"XYSA-STATE\x00"
+_STATE_FILE_VERSION: Final = 1
+_STATE_FILE_HEADER: Final = _STATE_FILE_MAGIC + bytes((_STATE_FILE_VERSION,))
+_MAX_PLAINTEXT_BYTES: Final = 8 * 1024 * 1024
+_MAX_ENCRYPTED_FILE_BYTES: Final = 12 * 1024 * 1024
+_CRYPTPROTECT_UI_FORBIDDEN: Final = 0x01
+
+
+class SessionError(RuntimeError):
+    """表示登录态加密、存储或浏览器会话无法安全完成。"""
+
+
+class SessionPlatformError(SessionError):
+    """表示当前平台不支持所需的 Windows 安全能力。"""
+
+
+class SessionStateError(SessionError):
+    """表示加密登录态缺失、损坏或无法安全保存。"""
+
+
+class LoginConfirmationError(SessionError):
+    """表示调用方未明确确认打开可见登录窗口。"""
+
+
+class LoginBusyError(SessionError):
+    """表示已有扫码登录窗口正在等待用户操作。"""
+
+
+class LoginRequiredError(SessionError):
+    """表示尚无可用于专用浏览器上下文的登录态。"""
+
+
+class LoginTimeoutError(SessionError):
+    """表示用户未在固定时间内完成扫码与手机确认。"""
+
+
+class LoginPageError(SessionError):
+    """表示登录页面结构变化，无法确认二维码已经就绪。"""
+
+
+class BrowserSessionError(SessionError):
+    """表示系统 Chrome 或 Playwright 会话无法正常工作。"""
+
+
+class _StrictStateModel(BaseModel):
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        allow_inf_nan=False,
+        populate_by_name=False,
+    )
+
+
+class StorageCookieModel(_StrictStateModel):
+    """Playwright 登录态中的单个 Cookie；敏感值不会出现在 repr 中。"""
+
+    name: str = Field(min_length=1, max_length=1024, repr=False)
+    value: str = Field(max_length=65_536, repr=False)
+    domain: str = Field(min_length=1, max_length=1024, repr=False)
+    path: str = Field(min_length=1, max_length=4096, repr=False)
+    expires: int | float = Field(ge=-1, le=253_402_300_799, repr=False)
+    http_only: bool = Field(alias="httpOnly", repr=False)
+    secure: bool = Field(repr=False)
+    same_site: Literal["Strict", "Lax", "None"] = Field(alias="sameSite", repr=False)
+
+
+class LocalStorageEntryModel(_StrictStateModel):
+    """Playwright origin 中的一条本地存储记录。"""
+
+    name: str = Field(min_length=1, max_length=16_384, repr=False)
+    value: str = Field(max_length=2 * 1024 * 1024, repr=False)
+
+
+class StorageOriginModel(_StrictStateModel):
+    """Playwright 登录态中的单个 origin。"""
+
+    origin: str = Field(min_length=1, max_length=4096, repr=False)
+    local_storage: list[LocalStorageEntryModel] = Field(
+        alias="localStorage",
+        max_length=2000,
+        repr=False,
+    )
+
+    @field_validator("origin")
+    @classmethod
+    def require_https_origin(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("登录态 origin 必须使用 HTTPS")
+        return value
+
+
+class StorageStateModel(_StrictStateModel):
+    """严格且有界的 Playwright storage_state。"""
+
+    cookies: list[StorageCookieModel] = Field(max_length=500, repr=False)
+    origins: list[StorageOriginModel] = Field(max_length=100, repr=False)
+
+    @classmethod
+    def from_mapping(cls, state: Mapping[str, object]) -> Self:
+        """从 Playwright 内存对象建立严格模型，不接受额外结构。"""
+        try:
+            return cls.model_validate(dict(state), strict=True)
+        except ValidationError:
+            raise SessionStateError("浏览器返回的登录态结构无效，未保存任何数据。") from None
+
+    @classmethod
+    def from_json_bytes(cls, payload: bytes) -> Self:
+        """从解密后的 UTF-8 JSON 建立严格模型。"""
+        if not payload or len(payload) > _MAX_PLAINTEXT_BYTES:
+            raise SessionStateError("解密后的登录态大小无效。")
+        try:
+            decoded = cast(object, json.loads(payload.decode("utf-8")))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise SessionStateError("解密后的登录态不是有效 UTF-8 JSON。") from None
+        if not isinstance(decoded, dict):
+            raise SessionStateError("解密后的登录态顶层结构无效。")
+        return cls.from_mapping(cast(dict[str, object], decoded))
+
+    def to_json_bytes(self) -> bytes:
+        """序列化为仅存在于内存中的紧凑 UTF-8 JSON。"""
+        payload = self.model_dump_json(by_alias=True, exclude_none=False).encode("utf-8")
+        if len(payload) > _MAX_PLAINTEXT_BYTES:
+            raise SessionStateError("浏览器登录态超过本地安全大小上限。")
+        return payload
+
+    def to_playwright(self) -> StorageState:
+        """转换为 Playwright 官方内存 storage_state 类型。"""
+        return cast(StorageState, self.model_dump(mode="python", by_alias=True))
+
+
+class DataProtector(Protocol):
+    """保护和还原仅存在于内存中的敏感字节。"""
+
+    def protect(self, plaintext: bytes) -> bytes: ...
+
+    def unprotect(self, ciphertext: bytes) -> bytes: ...
+
+
+class _DataBlob(ctypes.Structure):
+    _fields_ = (
+        ("cb_data", wintypes.DWORD),
+        ("pb_data", ctypes.POINTER(ctypes.c_ubyte)),
+    )
+
+
+class _NativeFunction(Protocol):
+    argtypes: list[object]
+    restype: object
+
+    def __call__(self, *args: object) -> object: ...
+
+
+class _DpapiBindings:
+    """只在 Windows 实例化的 DPAPI 函数绑定。"""
+
+    def __init__(self) -> None:
+        try:
+            crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        except OSError:
+            raise SessionPlatformError("无法加载 Windows DPAPI 系统组件。") from None
+
+        self.protect = cast(_NativeFunction, crypt32.CryptProtectData)
+        self.protect.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+        self.protect.restype = wintypes.BOOL
+
+        self.unprotect = cast(_NativeFunction, crypt32.CryptUnprotectData)
+        self.unprotect.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+        self.unprotect.restype = wintypes.BOOL
+
+        self.local_free = cast(_NativeFunction, kernel32.LocalFree)
+        self.local_free.argtypes = [ctypes.c_void_p]
+        self.local_free.restype = ctypes.c_void_p
+
+
+class WindowsDpapiProtector:
+    """使用当前 Windows 用户范围 DPAPI，绝不降级为明文。"""
+
+    def __init__(self) -> None:
+        if not _is_windows():
+            raise SessionPlatformError("DPAPI 仅支持 Windows，当前平台不允许明文降级。")
+        self._bindings = _DpapiBindings()
+
+    def protect(self, plaintext: bytes) -> bytes:
+        """使用当前 Windows 用户身份加密非空字节。"""
+        return self._transform(self._bindings.protect, plaintext, operation="加密")
+
+    def unprotect(self, ciphertext: bytes) -> bytes:
+        """使用当前 Windows 用户身份解密非空字节。"""
+        return self._transform(self._bindings.unprotect, ciphertext, operation="解密")
+
+    def _transform(self, function: _NativeFunction, payload: bytes, *, operation: str) -> bytes:
+        if not payload:
+            raise SessionStateError(f"DPAPI {operation}输入不能为空。")
+        buffer_type = ctypes.c_ubyte * len(payload)
+        input_buffer = buffer_type.from_buffer_copy(payload)
+        input_blob = _DataBlob(
+            cb_data=len(payload),
+            pb_data=ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte)),
+        )
+        output_blob = _DataBlob()
+        ctypes.set_last_error(0)
+        try:
+            succeeded = bool(
+                function(
+                    ctypes.byref(input_blob),
+                    None,
+                    None,
+                    None,
+                    None,
+                    _CRYPTPROTECT_UI_FORBIDDEN,
+                    ctypes.byref(output_blob),
+                )
+            )
+            if not succeeded:
+                error_code = ctypes.get_last_error()
+                raise SessionStateError(f"DPAPI {operation}失败（Windows 错误码 {error_code}）。")
+            if not output_blob.pb_data or output_blob.cb_data <= 0:
+                raise SessionStateError(f"DPAPI {operation}返回了无效结果。")
+            return ctypes.string_at(output_blob.pb_data, int(output_blob.cb_data))
+        finally:
+            if output_blob.pb_data:
+                self._bindings.local_free(ctypes.cast(output_blob.pb_data, ctypes.c_void_p))
+
+
+class EncryptedStorageStateStore:
+    """只在固定文件中原子保存 DPAPI 密文。"""
+
+    def __init__(self, path: Path, protector: DataProtector) -> None:
+        if not path.is_absolute():
+            raise SessionStateError("登录态文件必须使用固定绝对路径。")
+        self._path = path
+        self._protector = protector
+
+    @property
+    def path(self) -> Path:
+        """返回内部固定路径，供本地诊断显示。"""
+        return self._path
+
+    def exists(self) -> bool:
+        """仅检查加密文件是否存在，不产生浏览器或平台访问。"""
+        return self._path.is_file() and not self._path.is_symlink()
+
+    def load(self) -> StorageStateModel | None:
+        """读取、验证并用当前 Windows 用户解密登录态。"""
+        try:
+            file_stat = self._path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise SessionStateError("无法读取本地加密登录态文件。") from None
+        if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
+            raise SessionStateError("本地登录态路径不是安全的普通文件。")
+        if not len(_STATE_FILE_HEADER) < file_stat.st_size <= _MAX_ENCRYPTED_FILE_BYTES:
+            raise SessionStateError("本地加密登录态文件大小无效。")
+        try:
+            envelope = self._path.read_bytes()
+        except OSError:
+            raise SessionStateError("无法读取本地加密登录态文件。") from None
+        if not envelope.startswith(_STATE_FILE_HEADER):
+            raise SessionStateError("本地登录态文件格式或版本无效。")
+        ciphertext = envelope[len(_STATE_FILE_HEADER) :]
+        try:
+            plaintext = self._protector.unprotect(ciphertext)
+        except SessionError:
+            raise
+        except Exception:
+            raise SessionStateError("本地登录态无法解密，未进行明文降级。") from None
+        return StorageStateModel.from_json_bytes(plaintext)
+
+    def save(self, state: StorageStateModel | Mapping[str, object]) -> None:
+        """严格校验后先加密，再将完整密文原子替换到固定路径。"""
+        model = state if isinstance(state, StorageStateModel) else StorageStateModel.from_mapping(state)
+        plaintext = model.to_json_bytes()
+        try:
+            ciphertext = self._protector.protect(plaintext)
+        except SessionError:
+            raise
+        except Exception:
+            raise SessionStateError("本地登录态加密失败，旧状态保持不变。") from None
+        envelope = _STATE_FILE_HEADER + ciphertext
+        if len(envelope) > _MAX_ENCRYPTED_FILE_BYTES:
+            raise SessionStateError("加密登录态超过本地安全大小上限。")
+
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        if self._path.is_symlink() or (self._path.exists() and not self._path.is_file()):
+            raise SessionStateError("本地登录态目标不是安全的普通文件。")
+        descriptor = -1
+        temporary_path: Path | None = None
+        try:
+            descriptor, raw_temporary_path = tempfile.mkstemp(
+                prefix=f".{self._path.name}.",
+                suffix=".tmp",
+                dir=self._path.parent,
+            )
+            temporary_path = Path(raw_temporary_path)
+            with os.fdopen(descriptor, "wb") as temporary_file:
+                descriptor = -1
+                temporary_file.write(envelope)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, self._path)
+            temporary_path = None
+        except OSError:
+            raise SessionStateError("无法原子保存加密登录态，旧状态保持不变。") from None
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+
+
+class LoginState(StrEnum):
+    """不暴露任何登录凭据的本地会话状态。"""
+
+    NOT_LOGGED_IN = "not_logged_in"
+    SAVED = "saved"
+
+
+@dataclass(frozen=True, slots=True)
+class LoginOpenResult:
+    """扫码完成后的最小结果，不包含 Cookie、URL 或页面内容。"""
+
+    opened: bool
+    state: LoginState
+    message: str
+
+
+class LoginProbe(Protocol):
+    """在固定页面中有界等待用户完成扫码。"""
+
+    async def __call__(self, page: Page, timeout_seconds: int) -> bool: ...
+
+
+class BrowserBackend(Protocol):
+    """隔离 Playwright 生命周期，便于离线测试。"""
+
+    async def capture_login_state(self, timeout_seconds: int) -> StorageStateModel: ...
+
+    def open_page(self, state: StorageStateModel) -> AbstractAsyncContextManager[Page]: ...
+
+
+async def wait_for_goofish_login(page: Page, timeout_seconds: int) -> bool:
+    """等待二维码就绪，并仅检查专用上下文中的登录标志名称。"""
+    try:
+        await (
+            page.frame_locator(_LOGIN_IFRAME_SELECTOR)
+            .locator(_QR_CANVAS_SELECTOR)
+            .wait_for(state="visible", timeout=LOGIN_PAGE_READY_TIMEOUT_MS)
+        )
+    except PlaywrightTimeoutError:
+        raise LoginPageError("未检测到闲鱼扫码二维码，页面结构可能已经变化。") from None
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    while loop.time() < deadline:
+        cookies = await page.context.cookies()
+        if _has_required_login_markers(cast(Sequence[Mapping[str, object]], cookies)):
+            return True
+        remaining = deadline - loop.time()
+        if remaining > 0:
+            await asyncio.sleep(min(LOGIN_POLL_SECONDS, remaining))
+    return False
+
+
+class PlaywrightChromeBackend:
+    """以固定安全参数启动系统 Chrome 的非持久专用上下文。"""
+
+    def __init__(self, login_probe: LoginProbe = wait_for_goofish_login) -> None:
+        self._login_probe = login_probe
+
+    async def capture_login_state(self, timeout_seconds: int) -> StorageStateModel:
+        """在空上下文中等待扫码，并只从内存取得 storage_state。"""
+        try:
+            async with self._open_context(state=None) as context:
+                page = await context.new_page()
+                await page.goto(GOOFISH_HOME_URL, wait_until="domcontentloaded")
+                if not await self._login_probe(page, timeout_seconds):
+                    raise LoginTimeoutError("扫码登录超时，原有加密登录态保持不变。")
+                raw_state = await context.storage_state(indexed_db=False)
+                state = StorageStateModel.from_mapping(cast(Mapping[str, object], raw_state))
+                if not _storage_state_has_required_markers(state):
+                    raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
+                return state
+        except SessionError:
+            raise
+        except PlaywrightError:
+            raise BrowserSessionError("无法启动或控制系统 Chrome，请运行本地诊断。") from None
+
+    @asynccontextmanager
+    async def open_page(self, state: StorageStateModel) -> AsyncGenerator[Page, None]:
+        """用 DPAPI 状态创建可见专用上下文，不读取日常浏览器 Profile。"""
+        try:
+            async with self._open_context(state=state) as context:
+                yield await context.new_page()
+        except SessionError:
+            raise
+        except PlaywrightError:
+            raise BrowserSessionError("无法启动或控制系统 Chrome，请运行本地诊断。") from None
+
+    @asynccontextmanager
+    async def _open_context(self, state: StorageStateModel | None) -> AsyncGenerator[BrowserContext, None]:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome", headless=False)
+            context: BrowserContext | None = None
+            try:
+                if state is None:
+                    context = await browser.new_context()
+                else:
+                    context = await browser.new_context(storage_state=state.to_playwright())
+                yield context
+            finally:
+                try:
+                    if context is not None:
+                        await context.close()
+                finally:
+                    await browser.close()
+
+
+class ChromeLoginSession:
+    """协调显式扫码、加密持久化和后续专用页面。"""
+
+    def __init__(self, store: EncryptedStorageStateStore, backend: BrowserBackend) -> None:
+        self._store = store
+        self._backend = backend
+        self._login_lock = asyncio.Lock()
+
+    def status(self) -> LoginState:
+        """只读取本地加密状态，不启动浏览器或访问平台。"""
+        state = self._store.load()
+        if state is None or not _storage_state_has_required_markers(state):
+            return LoginState.NOT_LOGGED_IN
+        return LoginState.SAVED
+
+    async def open_login(self, *, confirm: bool) -> LoginOpenResult:
+        """仅在明确确认后打开一个有头系统 Chrome 并等待扫码完成。"""
+        if not confirm:
+            raise LoginConfirmationError("必须明确确认后才能打开可见扫码登录窗口。")
+        if self._login_lock.locked():
+            raise LoginBusyError("已有扫码登录窗口正在等待处理，请勿重复打开。")
+        async with self._login_lock:
+            state = await self._backend.capture_login_state(LOGIN_TIMEOUT_SECONDS)
+            if not _storage_state_has_required_markers(state):
+                raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
+            self._store.save(state)
+            return LoginOpenResult(
+                opened=True,
+                state=LoginState.SAVED,
+                message="扫码登录已完成，加密登录态已保存。",
+            )
+
+    @asynccontextmanager
+    async def authenticated_page(self) -> AsyncGenerator[Page, None]:
+        """从当前用户 DPAPI 文件恢复专用页面，不读取日常浏览器数据。"""
+        state = self._store.load()
+        if state is None or not _storage_state_has_required_markers(state):
+            raise LoginRequiredError("尚无有效本地登录态，请先明确打开扫码登录。")
+        async with self._backend.open_page(state) as page:
+            yield page
+
+
+def create_chrome_login_session(config: AppConfig) -> ChromeLoginSession:
+    """使用固定运行路径和当前 Windows 用户 DPAPI 创建会话。"""
+    store = EncryptedStorageStateStore(
+        config.paths.encrypted_session_path,
+        WindowsDpapiProtector(),
+    )
+    return ChromeLoginSession(store, PlaywrightChromeBackend())
+
+
+def _has_required_login_markers(cookies: Sequence[Mapping[str, object]]) -> bool:
+    found: set[str] = set()
+    for cookie in cookies:
+        name = cookie.get("name")
+        value = cookie.get("value")
+        domain = cookie.get("domain")
+        if (
+            isinstance(name, str)
+            and name in _REQUIRED_LOGIN_MARKERS
+            and isinstance(value, str)
+            and bool(value)
+            and isinstance(domain, str)
+            and _is_allowed_auth_cookie_domain(domain)
+        ):
+            found.add(name)
+    return len(found) == len(_REQUIRED_LOGIN_MARKERS)
+
+
+def _storage_state_has_required_markers(state: StorageStateModel) -> bool:
+    cookies = (
+        {
+            "name": cookie.name,
+            "value": cookie.value,
+            "domain": cookie.domain,
+        }
+        for cookie in state.cookies
+    )
+    return _has_required_login_markers(tuple(cookies))
+
+
+def _is_allowed_auth_cookie_domain(domain: str) -> bool:
+    normalized = domain.casefold().lstrip(".")
+    return any(normalized == root or normalized.endswith(f".{root}") for root in _AUTH_COOKIE_ROOT_DOMAINS)
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"

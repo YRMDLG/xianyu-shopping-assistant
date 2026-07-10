@@ -1,0 +1,592 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import cast
+
+import pytest
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    Playwright,
+    StorageState,
+)
+from playwright.async_api import (
+    Error as PlaywrightError,
+)
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
+
+import xianyu_shopping_assistant.session as session_module
+from xianyu_shopping_assistant.session import (
+    BrowserBackend,
+    BrowserSessionError,
+    ChromeLoginSession,
+    EncryptedStorageStateStore,
+    LoginBusyError,
+    LoginConfirmationError,
+    LoginPageError,
+    LoginRequiredError,
+    LoginState,
+    LoginTimeoutError,
+    PlaywrightChromeBackend,
+    SessionPlatformError,
+    SessionStateError,
+    StorageStateModel,
+    WindowsDpapiProtector,
+    wait_for_goofish_login,
+)
+
+
+def _cookie(name: str, value: str, domain: str = ".taobao.com") -> dict[str, object]:
+    return {
+        "name": name,
+        "value": value,
+        "domain": domain,
+        "path": "/",
+        "expires": 2_000_000_000.0,
+        "httpOnly": True,
+        "secure": True,
+        "sameSite": "None",
+    }
+
+
+def _valid_state(label: str = "primary") -> dict[str, object]:
+    return {
+        "cookies": [
+            _cookie("_m_h5_tk", f"h5-{label}"),
+            _cookie("unb", f"user-{label}"),
+            _cookie("cookie2", f"session-{label}"),
+            _cookie("display", f"display-{label}", ".goofish.com"),
+        ],
+        "origins": [
+            {
+                "origin": "https://www.goofish.com",
+                "localStorage": [{"name": "local-key", "value": f"local-{label}"}],
+            }
+        ],
+    }
+
+
+class _ReversingProtector:
+    prefix = b"FAKE-DPAPI\x00"
+
+    def protect(self, plaintext: bytes) -> bytes:
+        return self.prefix + plaintext[::-1]
+
+    def unprotect(self, ciphertext: bytes) -> bytes:
+        if not ciphertext.startswith(self.prefix):
+            raise SessionStateError("测试密文已损坏。")
+        return ciphertext[len(self.prefix) :][::-1]
+
+
+class _ToggleProtector(_ReversingProtector):
+    def __init__(self) -> None:
+        self.fail_protect = False
+        self.fail_unprotect = False
+
+    def protect(self, plaintext: bytes) -> bytes:
+        if self.fail_protect:
+            raise RuntimeError("不应泄露的加密异常")
+        return super().protect(plaintext)
+
+    def unprotect(self, ciphertext: bytes) -> bytes:
+        if self.fail_unprotect:
+            raise RuntimeError("不应泄露的解密异常")
+        return super().unprotect(ciphertext)
+
+
+def test_windows_dpapi_roundtrip_is_user_bound_and_tamper_evident() -> None:
+    protector = WindowsDpapiProtector()
+    plaintext = StorageStateModel.from_mapping(_valid_state("windows-real")).to_json_bytes()
+
+    first = protector.protect(plaintext)
+    second = protector.protect(plaintext)
+
+    assert first != plaintext
+    assert second != plaintext
+    assert first != second
+    assert protector.unprotect(first) == plaintext
+    tampered = first[:-1] + bytes((first[-1] ^ 0x01,))
+    with pytest.raises(SessionStateError, match="DPAPI 解密失败"):
+        protector.unprotect(tampered)
+
+
+def test_non_windows_dpapi_refuses_plaintext_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session_module, "_is_windows", lambda: False)
+
+    with pytest.raises(SessionPlatformError, match="不允许明文降级"):
+        WindowsDpapiProtector()
+
+
+def test_encrypted_store_roundtrip_never_writes_plaintext(tmp_path: Path) -> None:
+    state_path = (tmp_path / "data" / "storage-state.dpapi").resolve()
+    store = EncryptedStorageStateStore(state_path, _ReversingProtector())
+    state = StorageStateModel.from_mapping(_valid_state("disk-secret"))
+
+    assert store.load() is None
+    assert store.exists() is False
+    store.save(state)
+
+    encrypted = state_path.read_bytes()
+    assert len(encrypted) > len(state.to_json_bytes())
+    assert b"disk-secret" not in encrypted
+    assert b'"cookies"' not in encrypted
+    assert store.exists() is True
+    assert store.load() == state
+    assert list(state_path.parent.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xff",
+        b"not-json",
+        b"[]",
+        b'{"cookies": [], "origins": [], "unexpected": true}',
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        **_cookie("unb", "value"),
+                        "expires": float("nan"),
+                    }
+                ],
+                "origins": [],
+            },
+            allow_nan=True,
+        ).encode("utf-8"),
+    ],
+)
+def test_encrypted_store_rejects_invalid_plaintext_schema(tmp_path: Path, payload: bytes) -> None:
+    state_path = (tmp_path / "storage-state.dpapi").resolve()
+    protector = _ReversingProtector()
+    store = EncryptedStorageStateStore(state_path, protector)
+    valid_model = StorageStateModel.from_mapping(_valid_state("header-seed"))
+    valid_ciphertext = protector.protect(valid_model.to_json_bytes())
+    store.save(valid_model)
+    header = state_path.read_bytes()[: -len(valid_ciphertext)]
+    state_path.write_bytes(header + protector.protect(payload))
+
+    with pytest.raises(SessionStateError):
+        store.load()
+
+
+def test_encrypted_store_rejects_wrong_header_version_and_oversize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_path = (tmp_path / "storage-state.dpapi").resolve()
+    protector = _ReversingProtector()
+    store = EncryptedStorageStateStore(state_path, protector)
+    valid_model = StorageStateModel.from_mapping(_valid_state("version-seed"))
+    valid_ciphertext = protector.protect(valid_model.to_json_bytes())
+    store.save(valid_model)
+    header = state_path.read_bytes()[: -len(valid_ciphertext)]
+    state_path.write_bytes(b"WRONG" + b"ciphertext")
+    with pytest.raises(SessionStateError, match="格式或版本"):
+        store.load()
+
+    state_path.write_bytes(header[:-1] + bytes((header[-1] ^ 0x01,)) + b"ciphertext")
+    with pytest.raises(SessionStateError, match="格式或版本"):
+        store.load()
+
+    monkeypatch.setattr(session_module, "_MAX_ENCRYPTED_FILE_BYTES", 64)
+    state_path.write_bytes(b"x" * 65)
+    with pytest.raises(SessionStateError, match="大小无效"):
+        store.load()
+
+
+def test_encrypted_store_failures_keep_old_ciphertext_and_remove_temp_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_path = (tmp_path / "data" / "storage-state.dpapi").resolve()
+    protector = _ToggleProtector()
+    store = EncryptedStorageStateStore(state_path, protector)
+    store.save(_valid_state("old"))
+    old_ciphertext = state_path.read_bytes()
+
+    protector.fail_protect = True
+    with pytest.raises(SessionStateError, match="旧状态保持不变") as protect_error:
+        store.save(_valid_state("new-protect"))
+    assert "不应泄露" not in str(protect_error.value)
+    assert state_path.read_bytes() == old_ciphertext
+
+    protector.fail_protect = False
+
+    def fail_replace(_source: object, _target: object) -> None:
+        raise OSError("不应泄露的替换路径")
+
+    monkeypatch.setattr(session_module.os, "replace", fail_replace)
+    with pytest.raises(SessionStateError, match="旧状态保持不变") as replace_error:
+        store.save(_valid_state("new-replace"))
+    assert "不应泄露" not in str(replace_error.value)
+    assert state_path.read_bytes() == old_ciphertext
+    assert list(state_path.parent.glob("*.tmp")) == []
+
+    protector.fail_unprotect = True
+    with pytest.raises(SessionStateError, match="无法解密") as unprotect_error:
+        store.load()
+    assert "不应泄露" not in str(unprotect_error.value)
+
+
+class _FakePage:
+    def __init__(self, context: _FakeContext | None = None) -> None:
+        self.context = cast(BrowserContext, context)
+        self.goto_calls: list[tuple[str, dict[str, object]]] = []
+
+    async def goto(self, url: str, **kwargs: object) -> None:
+        self.goto_calls.append((url, kwargs))
+
+
+class _FakeContext:
+    def __init__(self, state: Mapping[str, object]) -> None:
+        self.state = state
+        self.page = _FakePage(self)
+        self.storage_state_calls: list[dict[str, object]] = []
+        self.closed = False
+
+    async def new_page(self) -> Page:
+        return cast(Page, self.page)
+
+    async def storage_state(self, **kwargs: object) -> StorageState:
+        self.storage_state_calls.append(kwargs)
+        return cast(StorageState, self.state)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeBrowser:
+    def __init__(self, context: _FakeContext) -> None:
+        self.context = context
+        self.new_context_calls: list[dict[str, object]] = []
+        self.closed = False
+
+    async def new_context(self, **kwargs: object) -> BrowserContext:
+        self.new_context_calls.append(kwargs)
+        return cast(BrowserContext, self.context)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeChromium:
+    def __init__(self, browser: _FakeBrowser, launch_error: PlaywrightError | None = None) -> None:
+        self.browser = browser
+        self.launch_error = launch_error
+        self.launch_calls: list[dict[str, object]] = []
+
+    async def launch(self, **kwargs: object) -> Browser:
+        self.launch_calls.append(kwargs)
+        if self.launch_error is not None:
+            raise self.launch_error
+        return cast(Browser, self.browser)
+
+
+class _FakePlaywright:
+    def __init__(self, chromium: _FakeChromium) -> None:
+        self.chromium = chromium
+
+
+class _FakePlaywrightManager:
+    def __init__(self, playwright: _FakePlaywright) -> None:
+        self.playwright = playwright
+        self.entered = False
+        self.exited = False
+
+    async def __aenter__(self) -> Playwright:
+        self.entered = True
+        return cast(Playwright, self.playwright)
+
+    async def __aexit__(self, _type: object, _value: object, _traceback: object) -> None:
+        self.exited = True
+
+
+def _install_fake_playwright(
+    monkeypatch: pytest.MonkeyPatch,
+    state: Mapping[str, object],
+    *,
+    launch_error: PlaywrightError | None = None,
+) -> tuple[_FakeContext, _FakeBrowser, _FakeChromium, _FakePlaywrightManager]:
+    context = _FakeContext(state)
+    browser = _FakeBrowser(context)
+    chromium = _FakeChromium(browser, launch_error)
+    manager = _FakePlaywrightManager(_FakePlaywright(chromium))
+    monkeypatch.setattr(session_module, "async_playwright", lambda: manager)
+    return context, browser, chromium, manager
+
+
+async def _successful_probe(page: Page, timeout_seconds: int) -> bool:
+    del page, timeout_seconds
+    return True
+
+
+async def _timeout_probe(page: Page, timeout_seconds: int) -> bool:
+    del page, timeout_seconds
+    return False
+
+
+async def _cancelled_probe(page: Page, timeout_seconds: int) -> bool:
+    del page, timeout_seconds
+    raise asyncio.CancelledError
+
+
+@pytest.mark.asyncio
+async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context, browser, chromium, manager = _install_fake_playwright(monkeypatch, _valid_state("browser"))
+    backend = PlaywrightChromeBackend(login_probe=_successful_probe)
+
+    captured = await backend.capture_login_state(timeout_seconds=3)
+
+    assert chromium.launch_calls == [{"channel": "chrome", "headless": False}]
+    assert browser.new_context_calls == [{}]
+    assert context.page.goto_calls == [
+        (session_module.GOOFISH_HOME_URL, {"wait_until": "domcontentloaded"})
+    ]
+    assert context.storage_state_calls == [{"indexed_db": False}]
+    assert captured == StorageStateModel.from_mapping(_valid_state("browser"))
+    assert context.closed is True
+    assert browser.closed is True
+    assert manager.entered is True and manager.exited is True
+
+    restored_context, restored_browser, restored_chromium, restored_manager = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("restored"),
+    )
+    async with backend.open_page(captured) as page:
+        assert page is cast(Page, restored_context.page)
+    assert restored_chromium.launch_calls == [{"channel": "chrome", "headless": False}]
+    assert len(restored_browser.new_context_calls) == 1
+    assert set(restored_browser.new_context_calls[0]) == {"storage_state"}
+    assert isinstance(restored_browser.new_context_calls[0]["storage_state"], dict)
+    assert restored_context.closed is True
+    assert restored_browser.closed is True
+    assert restored_manager.exited is True
+
+
+@pytest.mark.asyncio
+async def test_playwright_backend_timeout_cancel_and_launch_failure_always_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeout_context, timeout_browser, _, timeout_manager = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("timeout"),
+    )
+    with pytest.raises(LoginTimeoutError):
+        await PlaywrightChromeBackend(login_probe=_timeout_probe).capture_login_state(1)
+    assert timeout_context.closed and timeout_browser.closed and timeout_manager.exited
+
+    cancel_context, cancel_browser, _, cancel_manager = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("cancel"),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await PlaywrightChromeBackend(login_probe=_cancelled_probe).capture_login_state(1)
+    assert cancel_context.closed and cancel_browser.closed and cancel_manager.exited
+
+    _, _, _, failure_manager = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("failure"),
+        launch_error=PlaywrightError("Cookie: 不应泄露的浏览器异常"),
+    )
+    with pytest.raises(BrowserSessionError, match="系统 Chrome") as browser_error:
+        await PlaywrightChromeBackend(login_probe=_successful_probe).capture_login_state(1)
+    assert "不应泄露" not in str(browser_error.value)
+    assert failure_manager.exited is True
+
+
+class _ProbeLocator:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.wait_calls: list[dict[str, object]] = []
+
+    def locator(self, selector: str) -> _ProbeLocator:
+        assert selector == ".qrcode-login canvas"
+        return self
+
+    async def wait_for(self, **kwargs: object) -> None:
+        self.wait_calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+
+
+class _ProbeContext:
+    def __init__(self, cookie_batches: list[list[dict[str, object]]]) -> None:
+        self.cookie_batches = cookie_batches
+        self.calls = 0
+
+    async def cookies(self) -> list[dict[str, object]]:
+        index = min(self.calls, len(self.cookie_batches) - 1)
+        self.calls += 1
+        return self.cookie_batches[index]
+
+
+class _ProbePage:
+    def __init__(self, context: _ProbeContext, locator: _ProbeLocator) -> None:
+        self.context = cast(BrowserContext, context)
+        self._locator = locator
+
+    def frame_locator(self, selector: str) -> _ProbeLocator:
+        assert selector == "#alibaba-login-box"
+        return self._locator
+
+
+@pytest.mark.asyncio
+async def test_default_login_probe_requires_all_nonempty_markers_on_allowed_domains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    incomplete = [
+        _cookie("_m_h5_tk", "h5"),
+        _cookie("unb", "", ".taobao.com"),
+        _cookie("cookie2", "evil", ".taobao.com.evil.invalid"),
+    ]
+    complete = [
+        _cookie("_m_h5_tk", "h5"),
+        _cookie("unb", "user"),
+        _cookie("cookie2", "session", ".goofish.com"),
+    ]
+    context = _ProbeContext([incomplete, complete])
+    locator = _ProbeLocator()
+    page = cast(Page, _ProbePage(context, locator))
+    monkeypatch.setattr(session_module, "LOGIN_POLL_SECONDS", 0.0)
+
+    assert await wait_for_goofish_login(page, timeout_seconds=1) is True
+    assert context.calls == 2
+    assert locator.wait_calls == [{"state": "visible", "timeout": 15_000}]
+
+    timeout_page = cast(Page, _ProbePage(_ProbeContext([incomplete]), _ProbeLocator()))
+    assert await wait_for_goofish_login(timeout_page, timeout_seconds=0) is False
+
+
+@pytest.mark.asyncio
+async def test_default_login_probe_reports_qr_dom_change_without_polling() -> None:
+    context = _ProbeContext([[]])
+    locator = _ProbeLocator(PlaywrightTimeoutError("不应暴露的 DOM 内容"))
+    page = cast(Page, _ProbePage(context, locator))
+
+    with pytest.raises(LoginPageError, match="页面结构可能已经变化") as error:
+        await wait_for_goofish_login(page, timeout_seconds=1)
+    assert "不应暴露" not in str(error.value)
+    assert context.calls == 0
+
+
+class _FakeBackend:
+    def __init__(self, state: StorageStateModel) -> None:
+        self.state = state
+        self.capture_calls = 0
+        self.open_states: list[StorageStateModel] = []
+        self.started: asyncio.Event | None = None
+        self.release: asyncio.Event | None = None
+        self.page = cast(Page, object())
+
+    async def capture_login_state(self, _timeout_seconds: int) -> StorageStateModel:
+        self.capture_calls += 1
+        if self.started is not None:
+            self.started.set()
+        if self.release is not None:
+            await self.release.wait()
+        return self.state
+
+    @asynccontextmanager
+    async def open_page(self, state: StorageStateModel) -> AsyncGenerator[Page, None]:
+        self.open_states.append(state)
+        yield self.page
+
+
+@pytest.mark.asyncio
+async def test_chrome_login_session_requires_confirmation_and_restores_only_encrypted_state(
+    tmp_path: Path,
+) -> None:
+    store = EncryptedStorageStateStore(
+        (tmp_path / "data" / "storage-state.dpapi").resolve(),
+        _ReversingProtector(),
+    )
+    backend = _FakeBackend(StorageStateModel.from_mapping(_valid_state("manager")))
+    login = ChromeLoginSession(store, cast(BrowserBackend, backend))
+
+    assert login.status() is LoginState.NOT_LOGGED_IN
+    assert backend.capture_calls == 0
+    with pytest.raises(LoginConfirmationError):
+        await login.open_login(confirm=False)
+    assert backend.capture_calls == 0
+
+    result = await login.open_login(confirm=True)
+
+    assert result.opened is True
+    assert result.state is LoginState.SAVED
+    assert "登录" in result.message
+    assert login.status() is LoginState.SAVED
+    async with login.authenticated_page() as page:
+        assert page is backend.page
+    assert backend.open_states == [backend.state]
+
+
+@pytest.mark.asyncio
+async def test_chrome_login_session_rejects_missing_state_and_concurrent_login(
+    tmp_path: Path,
+) -> None:
+    store = EncryptedStorageStateStore(
+        (tmp_path / "storage-state.dpapi").resolve(),
+        _ReversingProtector(),
+    )
+    backend = _FakeBackend(StorageStateModel.from_mapping(_valid_state("concurrent")))
+    backend.started = asyncio.Event()
+    backend.release = asyncio.Event()
+    login = ChromeLoginSession(store, cast(BrowserBackend, backend))
+
+    with pytest.raises(LoginRequiredError):
+        async with login.authenticated_page():
+            pytest.fail("缺少登录态时不应打开页面")
+
+    first_login = asyncio.create_task(login.open_login(confirm=True))
+    await backend.started.wait()
+    with pytest.raises(LoginBusyError):
+        await login.open_login(confirm=True)
+    assert backend.capture_calls == 1
+    backend.release.set()
+    await first_login
+    assert backend.capture_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_login_save_failure_does_not_replace_previous_state(tmp_path: Path) -> None:
+    state_path = (tmp_path / "storage-state.dpapi").resolve()
+    protector = _ToggleProtector()
+    store = EncryptedStorageStateStore(state_path, protector)
+    store.save(_valid_state("old-login"))
+    old_ciphertext = state_path.read_bytes()
+    protector.fail_protect = True
+    backend = _FakeBackend(StorageStateModel.from_mapping(_valid_state("new-login")))
+    login = ChromeLoginSession(store, cast(BrowserBackend, backend))
+
+    with pytest.raises(SessionStateError, match="旧状态保持不变"):
+        await login.open_login(confirm=True)
+
+    assert state_path.read_bytes() == old_ciphertext
+
+
+def test_session_source_contains_no_cookie_injection_profile_or_fingerprint_bypass() -> None:
+    source = Path(session_module.__file__).read_text(encoding="utf-8")
+    forbidden = (
+        "browser_cookie3",
+        "add_cookies(",
+        "launch_persistent_context(",
+        "user_data_dir",
+        "AutomationControlled",
+        "navigator.webdriver",
+        "add_init_script(",
+        "user_agent=",
+        "proxy=",
+        "storage_state(path=",
+    )
+
+    assert all(fragment not in source for fragment in forbidden)
