@@ -1,0 +1,826 @@
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+import unicodedata
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from typing import Final, cast
+from uuid import uuid4
+
+from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
+from xianyu_shopping_assistant.models import StopReason, TaskState
+
+ITEM_NOT_REDISCOVERED_LABEL: Final = "未再次发现"
+_TERMINAL_STATES: Final = frozenset(
+    {
+        TaskState.COMPLETED,
+        TaskState.PARTIAL,
+        TaskState.FAILED,
+        TaskState.CANCELLED,
+    }
+)
+_QUERY_STATES: Final = frozenset({"pending", "collecting", "completed", "partial"})
+_COVERAGE_STATES: Final = frozenset({"not_started", "collecting", "complete", "partial"})
+_RELEVANCE_FILTERS: Final = frozenset({"all", "relevant", "uncertain", "excluded"})
+_CANDIDATE_READ_STATES: Final = frozenset(
+    {
+        TaskState.AWAITING_SHORTLIST,
+        TaskState.ENRICHING,
+        TaskState.COMPLETED,
+        TaskState.PARTIAL,
+    }
+)
+
+
+class RepositoryError(RuntimeError):
+    """表示仓库输入、状态或持久化操作无效。"""
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchRequest:
+    """创建研究任务所需且会参与缓存键计算的只读条件。"""
+
+    original_keyword: str
+    alias_keyword: str | None = None
+    requirement: str = ""
+    min_price_cents: int | None = None
+    max_price_cents: int | None = None
+    region: str | None = None
+    condition_terms: tuple[str, ...] = ()
+    include_terms: tuple[str, ...] = ()
+    exclude_terms: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_text(self.original_keyword, "原始关键词", 120, required=True)
+        _validate_text(self.alias_keyword, "别名关键词", 120)
+        _validate_text(self.requirement, "购买要求", 1000)
+        _validate_text(self.region, "地区", 80)
+        _validate_terms(self.condition_terms, "成色词", 10)
+        _validate_terms(self.include_terms, "包含词", 20)
+        _validate_terms(self.exclude_terms, "排除词", 30)
+        if self.min_price_cents is not None and self.min_price_cents < 0:
+            raise RepositoryError("最低价格不能为负数。")
+        if self.max_price_cents is not None and self.max_price_cents < 0:
+            raise RepositoryError("最高价格不能为负数。")
+        if (
+            self.min_price_cents is not None
+            and self.max_price_cents is not None
+            and self.max_price_cents < self.min_price_cents
+        ):
+            raise RepositoryError("最高价格不能小于最低价格。")
+
+    @property
+    def query_keywords(self) -> tuple[str, ...]:
+        """返回原词优先且最多两个的实际查询序列。"""
+        if self.alias_keyword is None or self.alias_keyword == self.original_keyword:
+            return (self.original_keyword,)
+        return (self.original_keyword, self.alias_keyword)
+
+
+@dataclass(frozen=True, slots=True)
+class JobRecord:
+    """持久研究任务的公共快照。"""
+
+    job_id: str
+    normalized_request_hash: str
+    original_keyword: str
+    revision: int
+    state: TaskState
+    coverage_state: str
+    cache_reused: bool
+    cancel_requested: bool
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    resume_at: datetime | None
+    pause_reason: str | None
+    coverage_conclusion: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueryCheckpoint:
+    """单个关键词的可恢复采集检查点。"""
+
+    query_id: int
+    job_id: str
+    revision: int
+    position: int
+    keyword: str
+    state: str
+    coverage_state: str
+    page_count: int
+    raw_item_count: int
+    unique_item_count: int
+    relevant_item_count: int
+    stop_reason: StopReason | None
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRecord:
+    """用于分页审阅的紧凑任务候选。"""
+
+    job_id: str
+    item_id: str
+    title: str | None
+    price_cents: int | None
+    relevance: str
+    exclusion_reason: str | None
+    detail_status: str
+    score: float | None
+    rank_position: int | None
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Page[T]:
+    """带稳定游标和完整总数的本地分页。"""
+
+    items: tuple[T, ...]
+    next_cursor: str | None
+    total: int
+
+    @property
+    def has_more(self) -> bool:
+        """表示是否仍存在下一页。"""
+        return self.next_cursor is not None
+
+
+@dataclass(frozen=True, slots=True)
+class CreateJobResult:
+    """任务创建或缓存复用结果。"""
+
+    job: JobRecord
+    reused: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupResult:
+    """30 天保留清理实际删除的本地记录数。"""
+
+    jobs_deleted: int
+    catalog_items_deleted: int
+    sellers_deleted: int
+
+
+class ResearchRepository:
+    """管理研究任务、检查点、候选分页和固定保留期。"""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+            raise RepositoryError("数据库连接必须启用外键约束。")
+        self._connection = connection
+
+    def create_or_reuse_job(
+        self,
+        request: ResearchRequest,
+        *,
+        now: datetime | None = None,
+    ) -> CreateJobResult:
+        """在固定十分钟窗口内事务复用同一规范化需求。"""
+        current_time = _ensure_utc(now)
+        created_at = _format_time(current_time)
+        cutoff = _format_time(current_time - timedelta(seconds=DEFAULT_SAFETY_POLICY.cache_ttl_seconds))
+        request_hash, requirement_json = _request_identity(request)
+
+        with self._transaction():
+            cached = self._connection.execute(
+                """
+                SELECT * FROM research_job
+                WHERE normalized_request_hash = ?
+                  AND created_at >= ?
+                  AND original_keyword = ?
+                  AND requirement_json = ?
+                ORDER BY created_at DESC, job_id DESC
+                LIMIT 1
+                """,
+                (request_hash, cutoff, request.original_keyword, requirement_json),
+            ).fetchone()
+            if cached is not None:
+                self._connection.execute(
+                    "UPDATE research_job SET cache_reused = 1 WHERE job_id = ?",
+                    (cached["job_id"],),
+                )
+                refreshed = self._connection.execute(
+                    "SELECT * FROM research_job WHERE job_id = ?",
+                    (cached["job_id"],),
+                ).fetchone()
+                return CreateJobResult(job=_job_from_row(refreshed), reused=True)
+
+            job_id = uuid4().hex
+            self._connection.execute(
+                """
+                INSERT INTO research_job(
+                    job_id, normalized_request_hash, original_keyword, requirement_json,
+                    state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (job_id, request_hash, request.original_keyword, requirement_json, created_at, created_at),
+            )
+            for position, keyword in enumerate(request.query_keywords, start=1):
+                self._connection.execute(
+                    "INSERT INTO query_variant(job_id, position, keyword) VALUES (?, ?, ?)",
+                    (job_id, position, keyword),
+                )
+            row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
+            return CreateJobResult(job=_job_from_row(row), reused=False)
+
+    def get_job(self, job_id: str) -> JobRecord | None:
+        """按 ID 读取一个任务。"""
+        row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
+        return None if row is None else _job_from_row(row)
+
+    def get_query_checkpoints(self, job_id: str) -> tuple[QueryCheckpoint, ...]:
+        """按原始查询顺序读取全部关键词检查点。"""
+        rows = self._connection.execute(
+            "SELECT * FROM query_variant WHERE job_id = ? ORDER BY position",
+            (job_id,),
+        )
+        return tuple(_query_from_row(row) for row in rows)
+
+    def compare_and_set_job_state(
+        self,
+        job_id: str,
+        *,
+        expected_state: TaskState,
+        expected_revision: int,
+        target_state: TaskState,
+        now: datetime | None = None,
+        resume_at: datetime | None = None,
+        pause_reason: str | None = None,
+        coverage_state: str | None = None,
+        coverage_conclusion: str | None = None,
+    ) -> JobRecord:
+        """以比较并交换方式保存任务阶段，拒绝隐式解除风险暂停。"""
+        if coverage_state is not None and coverage_state not in _COVERAGE_STATES:
+            raise RepositoryError("任务覆盖状态无效。")
+        current_time = _ensure_utc(now)
+        with self._transaction():
+            row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise RepositoryError("研究任务不存在。")
+            current_state = TaskState(str(row["state"]))
+            current_revision = int(row["revision"])
+            if current_state != expected_state or current_revision != expected_revision:
+                raise RepositoryError("研究任务状态已变化，请刷新后重试。")
+            if current_state in _TERMINAL_STATES:
+                raise RepositoryError("终态研究任务不能继续转换。")
+            if current_state is TaskState.PAUSED_RISK and target_state is not TaskState.CANCELLED:
+                raise RepositoryError("风险暂停只能通过本地诊断流程恢复。")
+
+            timestamp = _format_time(current_time)
+            finished_at = timestamp if target_state in _TERMINAL_STATES else None
+            started_at = row["started_at"]
+            if started_at is None and target_state is not TaskState.QUEUED:
+                started_at = timestamp
+            update_cursor = self._connection.execute(
+                """
+                UPDATE research_job
+                SET state = ?, coverage_state = COALESCE(?, coverage_state), updated_at = ?,
+                    started_at = ?, finished_at = ?, resume_at = ?, pause_reason = ?,
+                    coverage_conclusion = COALESCE(?, coverage_conclusion), revision = revision + 1
+                WHERE job_id = ? AND state = ? AND revision = ?
+                """,
+                (
+                    target_state.value,
+                    coverage_state,
+                    timestamp,
+                    started_at,
+                    finished_at,
+                    _format_optional_time(resume_at),
+                    pause_reason,
+                    coverage_conclusion,
+                    job_id,
+                    expected_state.value,
+                    expected_revision,
+                ),
+            )
+            if update_cursor.rowcount != 1:
+                raise RepositoryError("研究任务状态已变化，请刷新后重试。")
+            updated = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
+            return _job_from_row(updated)
+
+    def cancel_job(self, job_id: str, *, now: datetime | None = None) -> JobRecord:
+        """幂等取消本地任务，不产生平台访问。"""
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise RepositoryError("研究任务不存在。")
+            state = TaskState(str(row["state"]))
+            if state not in _TERMINAL_STATES:
+                self._connection.execute(
+                    """
+                    UPDATE research_job
+                    SET state = 'cancelled', cancel_requested = 1, updated_at = ?, finished_at = ?,
+                        revision = revision + 1
+                    WHERE job_id = ?
+                    """,
+                    (timestamp, timestamp, job_id),
+                )
+            updated = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
+            return _job_from_row(updated)
+
+    def update_query_checkpoint(
+        self,
+        job_id: str,
+        position: int,
+        *,
+        expected_job_revision: int,
+        expected_query_revision: int,
+        state: str,
+        coverage_state: str,
+        page_count: int,
+        raw_item_count: int,
+        unique_item_count: int,
+        relevant_item_count: int,
+        stop_reason: StopReason | None = None,
+        now: datetime | None = None,
+    ) -> QueryCheckpoint:
+        """原子保存单个关键词的页数、计数和停止原因。"""
+        if state not in _QUERY_STATES:
+            raise RepositoryError("查询检查点状态无效。")
+        if coverage_state not in _COVERAGE_STATES:
+            raise RepositoryError("查询覆盖状态无效。")
+        counts = (page_count, raw_item_count, unique_item_count, relevant_item_count)
+        if any(value < 0 for value in counts):
+            raise RepositoryError("查询检查点计数不能为负数。")
+        timestamp = _format_time(_ensure_utc(now))
+        finished_at = timestamp if state in {"completed", "partial"} else None
+        with self._transaction():
+            current = self._connection.execute(
+                "SELECT revision, page_count FROM query_variant WHERE job_id = ? AND position = ?",
+                (job_id, position),
+            ).fetchone()
+            if current is None:
+                raise RepositoryError("查询检查点不存在。")
+            if int(current["revision"]) != expected_query_revision:
+                raise RepositoryError("查询检查点已变化，请刷新后重试。")
+            if page_count < int(current["page_count"]):
+                raise RepositoryError("查询页数检查点不能回退。")
+            cursor = self._connection.execute(
+                """
+                UPDATE query_variant
+                SET state = ?, coverage_state = ?, page_count = ?, raw_item_count = ?,
+                    unique_item_count = ?, relevant_item_count = ?, stop_reason = ?,
+                    started_at = COALESCE(started_at, ?), finished_at = ?, revision = revision + 1
+                WHERE job_id = ? AND position = ? AND revision = ?
+                """,
+                (
+                    state,
+                    coverage_state,
+                    page_count,
+                    raw_item_count,
+                    unique_item_count,
+                    relevant_item_count,
+                    None if stop_reason is None else stop_reason.value,
+                    timestamp,
+                    finished_at,
+                    job_id,
+                    position,
+                    expected_query_revision,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise RepositoryError("查询检查点已变化，请刷新后重试。")
+            job_cursor = self._connection.execute(
+                """
+                UPDATE research_job
+                SET updated_at = ?, revision = revision + 1
+                WHERE job_id = ? AND revision = ?
+                """,
+                (timestamp, job_id, expected_job_revision),
+            )
+            if job_cursor.rowcount != 1:
+                raise RepositoryError("研究任务状态已变化，请刷新后重试。")
+            row = self._connection.execute(
+                "SELECT * FROM query_variant WHERE job_id = ? AND position = ?",
+                (job_id, position),
+            ).fetchone()
+            return _query_from_row(row)
+
+    def record_observed_items(
+        self,
+        item_ids: Sequence[str],
+        *,
+        observed_at: datetime | None = None,
+    ) -> int:
+        """只更新本次实际观察到的商品，不推断其他商品已售出。"""
+        unique_ids = tuple(dict.fromkeys(item_ids))
+        if any(not item_id or len(item_id) > 128 for item_id in unique_ids):
+            raise RepositoryError("商品 ID 为空或长度超过限制。")
+        timestamp = _format_time(_ensure_utc(observed_at))
+        with self._transaction():
+            for item_id in unique_ids:
+                self._connection.execute(
+                    """
+                    INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(item_id) DO UPDATE SET
+                        first_seen_at = min(catalog_item.first_seen_at, excluded.first_seen_at),
+                        last_seen_at = max(catalog_item.last_seen_at, excluded.last_seen_at)
+                    """,
+                    (item_id, timestamp, timestamp),
+                )
+        return len(unique_ids)
+
+    def list_jobs(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 20,
+        states: Sequence[TaskState] = (),
+    ) -> Page[JobRecord]:
+        """按创建时间和任务 ID 稳定倒序分页本地任务。"""
+        _validate_limit(limit)
+        state_values = tuple(sorted({state.value for state in states}))
+        scope = f"jobs:{','.join(state_values) if state_values else 'all'}"
+        parameters: list[object] = []
+        where: list[str] = []
+        if state_values:
+            where.append(f"state IN ({','.join('?' for _ in state_values)})")
+            parameters.extend(state_values)
+        if cursor is not None:
+            anchor_text, created_at, job_id, total_text = _decode_cursor(
+                cursor,
+                scope,
+                expected_parts=4,
+            )
+            try:
+                anchor = int(anchor_text)
+                total = int(total_text)
+            except ValueError:
+                raise RepositoryError("分页游标包含无效的任务锚点。") from None
+            if anchor < 0 or total < 0:
+                raise RepositoryError("分页游标包含无效的任务锚点。")
+            where.append("rowid <= ?")
+            parameters.append(anchor)
+            where.append("(created_at < ? OR (created_at = ? AND job_id < ?))")
+            parameters.extend((created_at, created_at, job_id))
+        else:
+            initial_where = f"WHERE {' AND '.join(where)}" if where else ""
+            initial_parameters = tuple(parameters)
+            anchor = int(
+                self._connection.execute(
+                    f"SELECT COALESCE(max(rowid), 0) FROM research_job {initial_where}",
+                    initial_parameters,
+                ).fetchone()[0]
+            )
+            if anchor == 0:
+                return Page(items=(), next_cursor=None, total=0)
+            where.append("rowid <= ?")
+            parameters.append(anchor)
+            anchored_where = f"WHERE {' AND '.join(where)}"
+            total = int(
+                self._connection.execute(
+                    f"SELECT count(*) FROM research_job {anchored_where}",
+                    tuple(parameters),
+                ).fetchone()[0]
+            )
+        where_sql = f"WHERE {' AND '.join(where)}"
+        rows = list(
+            self._connection.execute(
+                f"""
+                SELECT * FROM research_job
+                {where_sql}
+                ORDER BY created_at DESC, job_id DESC
+                LIMIT ?
+                """,
+                (*parameters, limit + 1),
+            )
+        )
+        has_more = len(rows) > limit
+        visible = rows[:limit]
+        next_cursor = None
+        if has_more and visible:
+            last = visible[-1]
+            next_cursor = _encode_cursor(
+                scope,
+                str(anchor),
+                str(last["created_at"]),
+                str(last["job_id"]),
+                str(total),
+            )
+        return Page(items=tuple(_job_from_row(row) for row in visible), next_cursor=next_cursor, total=total)
+
+    def list_candidates(
+        self,
+        job_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 50,
+        relevance: str = "all",
+    ) -> Page[CandidateRecord]:
+        """按首次发现时间和商品 ID 稳定分页完整候选集。"""
+        _validate_limit(limit)
+        if relevance not in _RELEVANCE_FILTERS:
+            raise RepositoryError("候选相关性过滤值无效。")
+        job = self.get_job(job_id)
+        if job is None:
+            raise RepositoryError("研究任务不存在。")
+        if job.state not in _CANDIDATE_READ_STATES:
+            raise RepositoryError("候选只能在列表采集冻结后分页读取。")
+        scope = f"candidates:{job_id}:{relevance}"
+        where = ["ri.job_id = ?"]
+        parameters: list[object] = [job_id]
+        if relevance != "all":
+            where.append("ri.relevance = ?")
+            parameters.append(relevance)
+        if cursor is not None:
+            revision_text, anchor_text, first_seen_at, item_id, total_text = _decode_cursor(
+                cursor,
+                scope,
+                expected_parts=5,
+            )
+            try:
+                revision = int(revision_text)
+                anchor = int(anchor_text)
+                total = int(total_text)
+            except ValueError:
+                raise RepositoryError("分页游标包含无效的候选锚点。") from None
+            if revision != job.revision:
+                raise RepositoryError("候选数据已变化，请从第一页重新读取。")
+            if anchor < 0 or total < 0:
+                raise RepositoryError("分页游标包含无效的候选锚点。")
+            where.append("ri.rowid <= ?")
+            parameters.append(anchor)
+            where.append("(ri.first_seen_at > ? OR (ri.first_seen_at = ? AND ri.item_id > ?))")
+            parameters.extend((first_seen_at, first_seen_at, item_id))
+        else:
+            anchor_where = " AND ".join(where)
+            anchor_parameters = tuple(parameters)
+            anchor = int(
+                self._connection.execute(
+                    f"SELECT COALESCE(max(ri.rowid), 0) FROM research_item ri WHERE {anchor_where}",
+                    anchor_parameters,
+                ).fetchone()[0]
+            )
+            where.append("ri.rowid <= ?")
+            parameters.append(anchor)
+            total = int(
+                self._connection.execute(
+                    f"SELECT count(*) FROM research_item ri WHERE {anchor_where} AND ri.rowid <= ?",
+                    (*anchor_parameters, anchor),
+                ).fetchone()[0]
+            )
+        rows = list(
+            self._connection.execute(
+                f"""
+                SELECT
+                    ri.*,
+                    COALESCE(d.title, snapshot.title) AS compact_title,
+                    COALESCE(d.price_cents, snapshot.price_cents) AS compact_price_cents
+                FROM research_item ri
+                LEFT JOIN item_detail d
+                  ON d.job_id = ri.job_id AND d.item_id = ri.item_id
+                LEFT JOIN item_snapshot snapshot
+                  ON snapshot.snapshot_id = (
+                      SELECT max(s2.snapshot_id)
+                      FROM item_snapshot s2
+                      WHERE s2.job_id = ri.job_id AND s2.item_id = ri.item_id
+                  )
+                WHERE {' AND '.join(where)}
+                ORDER BY ri.first_seen_at, ri.item_id
+                LIMIT ?
+                """,
+                (*parameters, limit + 1),
+            )
+        )
+        has_more = len(rows) > limit
+        visible = rows[:limit]
+        next_cursor = None
+        if has_more and visible:
+            last = visible[-1]
+            next_cursor = _encode_cursor(
+                scope,
+                str(job.revision),
+                str(anchor),
+                str(last["first_seen_at"]),
+                str(last["item_id"]),
+                str(total),
+            )
+        return Page(
+            items=tuple(_candidate_from_row(row) for row in visible),
+            next_cursor=next_cursor,
+            total=total,
+        )
+
+    def cleanup_expired_data(self, *, now: datetime | None = None) -> CleanupResult:
+        """删除超过固定 30 天的终态任务，不触碰预算、风险或登录态文件。"""
+        cutoff = _format_time(
+            _ensure_utc(now) - timedelta(days=DEFAULT_SAFETY_POLICY.snapshot_retention_days)
+        )
+        with self._transaction():
+            job_cursor = self._connection.execute(
+                """
+                DELETE FROM research_job
+                WHERE state IN ('completed', 'partial', 'failed', 'cancelled')
+                  AND finished_at IS NOT NULL
+                  AND finished_at < ?
+                """,
+                (cutoff,),
+            )
+            item_cursor = self._connection.execute(
+                """
+                DELETE FROM catalog_item
+                WHERE last_seen_at < ?
+                  AND NOT EXISTS (SELECT 1 FROM research_item ri WHERE ri.item_id = catalog_item.item_id)
+                  AND NOT EXISTS (SELECT 1 FROM item_snapshot s WHERE s.item_id = catalog_item.item_id)
+                """,
+                (cutoff,),
+            )
+            seller_cursor = self._connection.execute(
+                """
+                DELETE FROM seller
+                WHERE last_seen_at < ?
+                  AND NOT EXISTS (SELECT 1 FROM item_detail d WHERE d.seller_id = seller.seller_id)
+                  AND NOT EXISTS (SELECT 1 FROM seller_attempt a WHERE a.seller_id = seller.seller_id)
+                """,
+                (cutoff,),
+            )
+            return CleanupResult(
+                jobs_deleted=job_cursor.rowcount,
+                catalog_items_deleted=item_cursor.rowcount,
+                sellers_deleted=seller_cursor.rowcount,
+            )
+
+    @contextmanager
+    def _transaction(self) -> Generator[None, None, None]:
+        if self._connection.in_transaction:
+            raise RepositoryError("仓库操作不能嵌套在未完成事务中。")
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            yield
+            self._connection.commit()
+        except RepositoryError:
+            self._connection.rollback()
+            raise
+        except sqlite3.Error:
+            self._connection.rollback()
+            raise RepositoryError("本地数据库操作失败。") from None
+        except Exception:
+            self._connection.rollback()
+            raise
+
+
+def _request_identity(request: ResearchRequest) -> tuple[str, str]:
+    normalized = {
+        "version": 1,
+        "original_keyword": request.original_keyword,
+        "alias_keyword": request.alias_keyword,
+        "requirement": _normalize_text(request.requirement),
+        "min_price_cents": request.min_price_cents,
+        "max_price_cents": request.max_price_cents,
+        "region": _normalize_optional_text(request.region),
+        "condition_terms": sorted({_normalize_text(value) for value in request.condition_terms}),
+        "include_terms": sorted({_normalize_text(value) for value in request.include_terms}),
+        "exclude_terms": sorted({_normalize_text(value) for value in request.exclude_terms}),
+    }
+    canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8")).hexdigest(), canonical
+
+
+def _job_from_row(row: sqlite3.Row) -> JobRecord:
+    return JobRecord(
+        job_id=str(row["job_id"]),
+        normalized_request_hash=str(row["normalized_request_hash"]),
+        original_keyword=str(row["original_keyword"]),
+        revision=int(row["revision"]),
+        state=TaskState(str(row["state"])),
+        coverage_state=str(row["coverage_state"]),
+        cache_reused=bool(row["cache_reused"]),
+        cancel_requested=bool(row["cancel_requested"]),
+        created_at=_parse_time(str(row["created_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+        started_at=_parse_optional_time(row["started_at"]),
+        finished_at=_parse_optional_time(row["finished_at"]),
+        resume_at=_parse_optional_time(row["resume_at"]),
+        pause_reason=None if row["pause_reason"] is None else str(row["pause_reason"]),
+        coverage_conclusion=(
+            None if row["coverage_conclusion"] is None else str(row["coverage_conclusion"])
+        ),
+    )
+
+
+def _query_from_row(row: sqlite3.Row) -> QueryCheckpoint:
+    stop_reason = None if row["stop_reason"] is None else StopReason(str(row["stop_reason"]))
+    return QueryCheckpoint(
+        query_id=int(row["query_id"]),
+        job_id=str(row["job_id"]),
+        revision=int(row["revision"]),
+        position=int(row["position"]),
+        keyword=str(row["keyword"]),
+        state=str(row["state"]),
+        coverage_state=str(row["coverage_state"]),
+        page_count=int(row["page_count"]),
+        raw_item_count=int(row["raw_item_count"]),
+        unique_item_count=int(row["unique_item_count"]),
+        relevant_item_count=int(row["relevant_item_count"]),
+        stop_reason=stop_reason,
+    )
+
+
+def _candidate_from_row(row: sqlite3.Row) -> CandidateRecord:
+    return CandidateRecord(
+        job_id=str(row["job_id"]),
+        item_id=str(row["item_id"]),
+        title=None if row["compact_title"] is None else str(row["compact_title"]),
+        price_cents=None if row["compact_price_cents"] is None else int(row["compact_price_cents"]),
+        relevance=str(row["relevance"]),
+        exclusion_reason=None if row["exclusion_reason"] is None else str(row["exclusion_reason"]),
+        detail_status=str(row["detail_status"]),
+        score=None if row["score"] is None else float(row["score"]),
+        rank_position=None if row["rank_position"] is None else int(row["rank_position"]),
+        first_seen_at=_parse_time(str(row["first_seen_at"])),
+        last_seen_at=_parse_time(str(row["last_seen_at"])),
+    )
+
+
+def _encode_cursor(scope: str, *parts: str) -> str:
+    payload = json.dumps({"v": 1, "scope": scope, "parts": parts}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str, expected_scope: str, *, expected_parts: int) -> tuple[str, ...]:
+    if not cursor or len(cursor) > 512:
+        raise RepositoryError("分页游标无效。")
+    try:
+        padding = "=" * (-len(cursor) % 4)
+        decoded = cast(
+            object,
+            json.loads(base64.b64decode(cursor + padding, altchars=b"-_", validate=True)),
+        )
+        if not isinstance(decoded, dict):
+            raise ValueError
+        payload = cast(dict[object, object], decoded)
+        if payload.get("v") != 1 or payload.get("scope") != expected_scope:
+            raise ValueError
+        raw_parts = payload.get("parts")
+        if not isinstance(raw_parts, list):
+            raise ValueError
+        parts = cast(list[object], raw_parts)
+        if len(parts) != expected_parts or not all(isinstance(part, str) for part in parts):
+            raise ValueError
+        return tuple(cast(str, part) for part in parts)
+    except Exception:
+        raise RepositoryError("分页游标无效或不属于当前查询。") from None
+
+
+def _validate_limit(limit: int) -> None:
+    if not 1 <= limit <= 50:
+        raise RepositoryError("分页大小必须在 1 到 50 之间。")
+
+
+def _validate_text(value: str | None, label: str, max_length: int, *, required: bool = False) -> None:
+    if value is None:
+        if required:
+            raise RepositoryError(f"{label}不能为空。")
+        return
+    if required and not value.strip():
+        raise RepositoryError(f"{label}不能为空。")
+    if len(value) > max_length:
+        raise RepositoryError(f"{label}长度超过限制。")
+
+
+def _validate_terms(values: tuple[str, ...], label: str, max_items: int) -> None:
+    if len(values) > max_items:
+        raise RepositoryError(f"{label}数量超过限制。")
+    if any(not value.strip() or len(value) > 40 for value in values):
+        raise RepositoryError(f"{label}包含空值或超长内容。")
+
+
+def _normalize_text(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
+
+
+def _normalize_optional_text(value: str | None) -> str | None:
+    return None if value is None else _normalize_text(value)
+
+
+def _ensure_utc(value: datetime | None) -> datetime:
+    current = datetime.now(UTC) if value is None else value
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise RepositoryError("时间必须包含时区。")
+    return current.astimezone(UTC)
+
+
+def _format_time(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
+def _format_optional_time(value: datetime | None) -> str | None:
+    return None if value is None else _format_time(_ensure_utc(value))
+
+
+def _parse_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+
+
+def _parse_optional_time(value: object) -> datetime | None:
+    return None if value is None else _parse_time(str(value))

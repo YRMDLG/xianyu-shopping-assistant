@@ -74,7 +74,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 1
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 2
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
         for row in connection.execute(
@@ -83,7 +83,12 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     ]
     assert migration_rows == [
         (1, "initial_research_schema", 64),
+        (2, "add_job_revision", 64),
     ]
+    job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
+    query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
+    assert "revision" in job_columns
+    assert "revision" in query_columns
     risk_row = connection.execute("SELECT singleton_id, paused FROM risk_state").fetchone()
     assert risk_row is not None
     assert (int(risk_row["singleton_id"]), int(risk_row["paused"])) == (1, 0)
@@ -124,7 +129,7 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 2
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
 
 
@@ -416,7 +421,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
 
     migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
     broken = Migration(
-        version=2,
+        version=3,
         name="broken_migration",
         statements=(
             "CREATE TABLE must_rollback(value TEXT) STRICT",
@@ -424,7 +429,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         ),
     )
     monkeypatch.setattr(storage, "_MIGRATIONS", (*migrations, broken))
-    monkeypatch.setattr(storage, "LATEST_SCHEMA_VERSION", 2)
+    monkeypatch.setattr(storage, "LATEST_SCHEMA_VERSION", 3)
 
     with pytest.raises(StorageError, match="已回滚"):
         apply_migrations(connection)
@@ -432,7 +437,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
     assert connection.execute(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'must_rollback'"
     ).fetchone()[0] == 0
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 2
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -452,12 +457,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [1, 1]
+    assert versions == [2, 2]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 1
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 2
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

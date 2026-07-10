@@ -170,19 +170,19 @@
 | 完成时间 | 2026-07-11 05:36:48 |
 | 备注 | 首次验证因测试直接比较 sqlite3.Row 与 tuple 而失败；第二次发现双连接首次切换 WAL 的锁竞态，已增加仅限本地 WAL 初始化的短时重试；v1 共 20 张 STRICT 表，迁移含校验和与原子回滚，预算/风险审计不随任务删除；不使用 ORM，保持迁移和 SQL 可审计 |
 
-### Action 2.3: 实现任务仓库、缓存与 30 天保留 [⭕]
+### Action 2.3: 实现任务仓库、缓存与 30 天保留 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.2 |
 | 描述 | 实现任务 CRUD、检查点、游标分页、10 分钟查询复用、30 天快照清理和未再次发现语义 |
-| 涉及文件 | `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_repository.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_storage_migrations.py` `tests/unit/test_repository.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_repository.py -q` |
 | 验证预期 | 重复请求不创建新任务，分页无遗漏，清理不删除登录态，缺席项不标记售出 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 数据库中不保存账号密码 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 05:58:18 |
+| 备注 | 定向 8 passed、迁移 8 passed、全量 32 passed，Ruff/Pyright 通过；缓存键保留原始平台词，任务与查询均用 revision CAS，任务/候选游标冻结首屏快照，乱序观测保持最早/最晚时间；仅清理 finished_at 明确且超过 30 天的终态任务，登录态、预算和风险状态均保留；数据库不保存账号密码 |
 
 ### Action 2.4: 实现 DPAPI 登录态与有头 Chrome 会话 [⭕]
 

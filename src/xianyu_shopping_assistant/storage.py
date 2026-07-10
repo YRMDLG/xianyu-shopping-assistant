@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 from typing import Final
 
-LATEST_SCHEMA_VERSION: Final = 1
+LATEST_SCHEMA_VERSION: Final = 2
 
 
 class StorageError(RuntimeError):
@@ -493,6 +493,20 @@ _MIGRATIONS: Final = (
             """
             CREATE INDEX export_record_job_time
             ON export_record(job_id, created_at DESC)
+            """,
+        ),
+    ),
+    Migration(
+        version=2,
+        name="add_job_revision",
+        statements=(
+            """
+            ALTER TABLE research_job
+            ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+            """,
+            """
+            ALTER TABLE query_variant
+            ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
             """,
         ),
     ),
