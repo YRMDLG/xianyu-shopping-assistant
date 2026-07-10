@@ -15,9 +15,9 @@
 - 每次只执行一个 Action：标记进行中 -> 实现 -> 运行表内验证命令 -> 修复至通过 -> 更新状态 -> 敏感文件检查 -> `git-commit` 提交。
 - `PLAN_REVIEW.md` 作为旧方案审阅记录永久保留，不在实施中改写。
 
-## Phase 0: 基线与供应链 [进行中]
+## Phase 0: 基线与供应链 [✅]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 建立独立 Git、固定运行环境，并记录可审计的上游与许可证基线
 
 ### Action 0.1: 建立新计划、忽略规则与 Git 基线 [✅]
@@ -62,19 +62,19 @@
 | 完成时间 | 2026-07-11 04:26:56 |
 | 备注 | Usagi 仅参考数据管线，不复制其 Web 服务和规避逻辑 |
 
-### Action 0.4: 记录上游原始基线 [⭕]
+### Action 0.4: 记录上游原始基线 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 0.3 |
 | 描述 | 在临时目录检出固定版 goofish-cli，运行原始 pytest、ruff 和构建并记录真实结果 |
 | 涉及文件 | `scripts/verify-upstream.ps1` `docs/UPSTREAM_BASELINE.md` |
 | 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-upstream.ps1 -VerifyRecorded` |
 | 验证预期 | 提交 SHA、命令、退出码和环境均有记录；失败也按真实基线记录而非伪造通过 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 上游失败不阻断本项目，但必须如实记录 |
+| 完成时间 | 2026-07-11 04:33:37 |
+| 备注 | 上游结果：安装 0、pytest 1（117 passed/2 failed）、ruff 0、build 0；上游失败不阻断本项目 |
 
 ## Phase 1: Codex 插件与契约 [⭕]
 
