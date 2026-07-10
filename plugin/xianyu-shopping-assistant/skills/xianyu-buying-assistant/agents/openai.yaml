@@ -1,0 +1,14 @@
+interface:
+  display_name: "闲鱼购买助手"
+  short_description: "从尽量完整的公开闲鱼数据中筛选并比较值得购买的二手商品"
+  default_prompt: "使用 $xianyu-buying-assistant 搜索并比较符合我要求的闲鱼商品。"
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "xianyu-shopping-assistant"
+      description: "读取本地闲鱼研究任务、候选详情和已净化图片。"
+      transport: "stdio"
+
+policy:
+  allow_implicit_invocation: true

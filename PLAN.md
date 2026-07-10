@@ -95,19 +95,19 @@
 | 完成时间 | 2026-07-11 04:36:24 |
 | 备注 | 不在此 Action 安装到个人 marketplace |
 
-### Action 1.2: 创建隐式触发的购买助手 Skill [⭕]
+### Action 1.2: 创建隐式触发的购买助手 Skill [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.1 |
 | 描述 | 使用 skill-creator 初始化 Skill，定义闲鱼选品触发语义、MCP 依赖和不可信数据边界 |
 | 涉及文件 | `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/agents/openai.yaml` |
-| 验证命令 | `.runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\skill-creator\scripts\quick_validate.py plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant` |
+| 验证命令 | `$env:PYTHONUTF8='1'; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\skill-creator\scripts\quick_validate.py plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant` |
 | 验证预期 | Skill 命名、frontmatter、UI 元数据和隐式调用策略全部有效 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 首版只建立契约，完整工作流在 Action 4.2 前向验证 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 04:45:35 |
+| 备注 | 首次验证因系统校验器按 GBK 读取 UTF-8 中文而失败，已显式启用 PYTHONUTF8；完整工作流在 Action 4.2 前向验证 |
 
 ### Action 1.3: 建立 OpenAPI 工具契约 [⭕]
 
