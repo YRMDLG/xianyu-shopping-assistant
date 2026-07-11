@@ -226,9 +226,9 @@
 | 完成时间 | 2026-07-11 13:22:52 |
 | 备注 | 不注册 Windows 服务、不自启动；正式 Quick-check 28 passed，Action 2.5 回归 117 passed，全量 161 passed，Ruff 与定向严格 Pyright 通过。SQLite 租约 45 秒、10 秒心跳与单调 fencing token 覆盖 reserve/authorize/checkpoint/风险/失败/取消；同 owner 也不能复用未过期租约。接管在同一事务收敛 reserved、未知 platform_called 与中断登录，后两者持久隔离 240 秒；已提交详情/卖家 checkpoint 不降级、不重放。长步骤独立心跳、空闲 supervisor、取消清理、扫码 240 秒边界、预算精确恢复、旧 worker 六类 mutation 和推进时钟均有双连接回归；最终只读安全审计未发现 P1/P2。真实 Windows 硬崩溃与断电仍由后续离线 E2E/安装验收覆盖 |
 
-## Phase 3: 分层采集、分析与导出 [🚧]
+## Phase 3: 分层采集、分析与导出 [✅]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 实现先全列表、后全相关详情、再短名单证据的保守采集链路
 
 ### Action 3.1: 实现搜索响应解析与安全翻页 [✅]
@@ -301,19 +301,19 @@
 | 完成时间 | 2026-07-11 20:16:24 |
 | 备注 | 分数仅用于排序，最终判断由当前 Codex 完成。正式 Quick-check 最终 20 passed，全量 356 passed，Ruff、全部 src 严格 Pyright、diff 与敏感扫描通过；一次重试来自启用严格 worker fence 后旧测试仍匹配旧错误文案。实现详情完成后的 fenced 全市场预评分，marker 当前后 worker 才在 `awaiting_shortlist` idle，短名单入口同事务重算公式闭包，防止抢跑或篡改排名；最终报告在补证据终结后重建，终态 `partial` 可纯本地幂等补算。价格母集严格为 relevant + 详情成功 + 正价，Type-7/IQR/小样本/零价/uncertain 均有回归，异常或不可比较价格不会自动排首；卖家主页和净化图片不改变总分，图片成功率按单张统计。空市场与全详情失败无需短名单即可安全终结；报告只返回前 20 个摘要，完整候选继续走分页。v5 分析 marker 支持 v4 数据幂等升级；两轮最终只读审计未发现剩余 P1/P2 |
 
-### Action 3.6: 实现固定目录 JSONL/安全 CSV 导出 [⭕]
+### Action 3.6: 实现固定目录 JSONL/安全 CSV 导出 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.5 |
 | 描述 | 导出完整数据集到固定目录，实施路径包含检查、CSV 公式注入防护并返回 SHA-256 |
 | 涉及文件 | `src/xianyu_shopping_assistant/export.py` `tests/unit/test_export.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_export.py -q` |
 | 验证预期 | 计数与数据库一致，路径不可越界，CSV 危险单元格被转义，哈希可重算 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | MCP 不接受用户指定文件路径 |
+| 完成时间 | 2026-07-11 21:19:56 |
+| 备注 | MCP 不接受用户指定文件路径。正式 Quick-check 最终 34 passed，全量 390 passed，Ruff、全部 src 严格 Pyright、Action 文件格式、diff 与敏感扫描通过；两轮最终只读审计未发现剩余 P1/P2。实现独立 research_metadata + 全量 candidate 记录，record_count 只计候选；导出规范化筛选条件、查询/页面覆盖、全部列表快照、成功详情、失败 partial_detail 白名单、详情/卖家尝试、公开卖家指标、图片安全元数据、短名单及评分排名，零候选仍保留研究元数据，缺失字段保持 null。JSONL 为确定性 UTF-8/LF，CSV 固定列并覆盖 Unicode 空白/控制字符后的公式注入；interaction/seller metrics 二次类型化白名单，不导出原始响应、URL、本地路径或凭据。文件名编码 job revision、范围、schema 和完整内容 SHA-256；同句柄 fstat-hash-fstat、运行期 reparse 检查、同目录临时文件、fsync、原子发布和发布后目标重哈希封闭内容完整性。revision + SQLite data_version + total_changes 拒绝同连接或第二连接未升版本的陈旧快照；审计失败只清理由本轮拥有且无匹配审计的发布文件，既有文件/审计幂等复用 |
 
 ## Phase 4: MCP、安装与验收 [⭕]
 
