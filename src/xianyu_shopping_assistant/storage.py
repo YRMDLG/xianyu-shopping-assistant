@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 from typing import Final
 
-LATEST_SCHEMA_VERSION: Final = 2
+LATEST_SCHEMA_VERSION: Final = 3
 
 
 class StorageError(RuntimeError):
@@ -507,6 +507,162 @@ _MIGRATIONS: Final = (
             """
             ALTER TABLE query_variant
             ADD COLUMN revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+            """,
+        ),
+    ),
+    Migration(
+        version=3,
+        name="add_persistent_safety_gates",
+        statements=(
+            """
+            ALTER TABLE budget_event
+            ADD COLUMN job_revision INTEGER NOT NULL DEFAULT 0 CHECK (job_revision >= 0)
+            """,
+            """
+            CREATE TABLE platform_gate (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                login_paused INTEGER NOT NULL DEFAULT 0 CHECK (login_paused IN (0, 1)),
+                reason_code TEXT,
+                detected_at TEXT,
+                cleared_at TEXT,
+                clear_confirmation TEXT,
+                active_operation_id TEXT,
+                active_operation_kind TEXT,
+                active_operation_phase TEXT,
+                active_job_id TEXT,
+                active_acquired_at TEXT,
+                active_called_at TEXT,
+                updated_at TEXT NOT NULL,
+                CHECK (login_paused = 0 OR (reason_code IS NOT NULL AND detected_at IS NOT NULL)),
+                CHECK (
+                    CASE
+                        WHEN active_operation_id IS NULL THEN
+                            active_operation_kind IS NULL
+                            AND active_operation_phase IS NULL
+                            AND active_job_id IS NULL
+                            AND active_acquired_at IS NULL
+                            AND active_called_at IS NULL
+                        ELSE
+                            length(active_operation_id) BETWEEN 1 AND 128
+                            AND active_operation_kind IS NOT NULL
+                            AND active_operation_kind IN ('login', 'search', 'detail', 'seller')
+                            AND active_operation_phase IS NOT NULL
+                            AND active_operation_phase IN ('reserved', 'platform_called')
+                            AND active_acquired_at IS NOT NULL
+                            AND (
+                                (active_operation_kind = 'login' AND active_job_id IS NULL)
+                                OR (
+                                    active_operation_kind IN ('search', 'detail', 'seller')
+                                    AND active_job_id IS NOT NULL
+                                )
+                            )
+                            AND (
+                                (
+                                    active_operation_phase = 'reserved'
+                                    AND active_called_at IS NULL
+                                )
+                                OR (
+                                    active_operation_phase = 'platform_called'
+                                    AND active_called_at IS NOT NULL
+                                )
+                            )
+                    END
+                ),
+                FOREIGN KEY (active_job_id) REFERENCES research_job(job_id) ON DELETE RESTRICT
+            ) STRICT
+            """,
+            """
+            INSERT INTO platform_gate(singleton_id, login_paused, updated_at)
+            VALUES (1, 0, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            """,
+            """
+            UPDATE platform_gate
+            SET login_paused = 1, reason_code = 'legacy_paused_login',
+                detected_at = COALESCE(
+                    (SELECT min(updated_at) FROM research_job WHERE state = 'paused_login'),
+                    updated_at
+                ),
+                cleared_at = NULL, clear_confirmation = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE singleton_id = 1
+              AND EXISTS (SELECT 1 FROM research_job WHERE state = 'paused_login')
+            """,
+            """
+            UPDATE risk_state
+            SET paused = 1, reason_code = 'legacy_paused_risk',
+                detected_at = COALESCE(
+                    (SELECT min(updated_at) FROM research_job WHERE state = 'paused_risk'),
+                    updated_at
+                ),
+                cleared_at = NULL, clear_confirmation = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE singleton_id = 1 AND paused = 0
+              AND EXISTS (SELECT 1 FROM research_job WHERE state = 'paused_risk')
+            """,
+            """
+            UPDATE research_job
+            SET state = CASE
+                    WHEN coverage_state = 'not_started' THEN 'failed'
+                    ELSE 'partial'
+                END,
+                coverage_state = CASE
+                    WHEN coverage_state = 'not_started' THEN 'not_started'
+                    ELSE 'partial'
+                END,
+                resume_at = NULL,
+                pause_reason = NULL,
+                coverage_conclusion = '安全架构升级前的暂停任务缺少可验证恢复检查点，已保守结束；已有数据仅作部分覆盖。',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                finished_at = COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                revision = revision + 1
+            WHERE state IN ('waiting_budget', 'paused_login', 'paused_risk')
+            """,
+            """
+            UPDATE research_job
+            SET resume_at = NULL
+            WHERE state NOT IN ('waiting_budget', 'paused_login', 'paused_risk')
+              AND resume_at IS NOT NULL
+            """,
+            """
+            ALTER TABLE research_job
+            ADD COLUMN blocked_from_state TEXT CHECK (
+                CASE
+                    WHEN state = 'waiting_budget' THEN
+                        blocked_from_state IS NOT NULL AND blocked_from_state IN (
+                            'collecting_search', 'collecting_details', 'enriching'
+                        ) AND resume_at IS NOT NULL
+                    WHEN state IN ('paused_login', 'paused_risk') THEN
+                        blocked_from_state IS NOT NULL AND blocked_from_state IN (
+                            'queued', 'collecting_search', 'collecting_details',
+                            'awaiting_shortlist', 'enriching'
+                        ) AND (
+                            resume_at IS NULL OR blocked_from_state IN (
+                                'collecting_search', 'collecting_details', 'enriching'
+                            )
+                        )
+                    ELSE blocked_from_state IS NULL AND resume_at IS NULL
+                END
+            )
+            """,
+            """
+            UPDATE budget_event
+            SET outcome = 'cancelled_without_call'
+            WHERE outcome = 'reserved'
+            """,
+            """
+            UPDATE budget_event
+            SET outcome = 'failed'
+            WHERE outcome = 'platform_called'
+            """,
+            """
+            CREATE UNIQUE INDEX budget_event_single_inflight
+            ON budget_event((1))
+            WHERE outcome IN ('reserved', 'platform_called')
+            """,
+            """
+            CREATE INDEX budget_event_called_window
+            ON budget_event(navigation_kind, platform_called_at)
+            WHERE platform_called_at IS NOT NULL
             """,
         ),
     ),

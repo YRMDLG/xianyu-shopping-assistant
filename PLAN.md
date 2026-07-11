@@ -198,19 +198,19 @@
 | 完成时间 | 2026-07-11 06:37:54 |
 | 备注 | Windows 真实 DPAPI 与离线替身共 18 passed，全量 50 passed，Ruff、Action 定向 Pyright 及全部 src Pyright 通过；登录态严格校验后仅以当前用户 DPAPI 密文原子保存，失败保留旧状态；固定 `channel=chrome`、`headless=false` 和非持久上下文，不读取日常 Chrome Profile，不注入 Cookie，不修改 UA/webdriver/AutomationControlled；全项目 Pyright 另发现既有 contract 测试 8 个 Unknown 类型问题，须在 Phase Gate 前独立修复 |
 
-### Action 2.5: 实现预算器与持久风控闸门 [⭕]
+### Action 2.5: 实现预算器与持久风控闸门 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.4 |
-| 描述 | 实现搜索/详情/卖家滚动预算、等待窗口、挑战/403/429/登录/业务码分类和首次触发暂停 |
-| 涉及文件 | `src/xianyu_shopping_assistant/safety.py` `tests/unit/test_safety.py` |
-| 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_safety.py -q` |
+| 描述 | 实现搜索/详情/卖家滚动预算、等待窗口、跨进程平台单飞、扫码登录安全编排、挑战/403/429/登录/业务码分类和首次触发暂停 |
+| 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/safety.py` `src/xianyu_shopping_assistant/session.py` `tests/unit/test_storage_migrations.py` `tests/unit/test_repository.py` `tests/unit/test_safety.py` `tests/unit/test_session_security.py` |
+| 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_safety.py tests\unit\test_session_security.py tests\unit\test_storage_migrations.py tests\unit\test_repository.py -q` |
 | 验证预期 | 达到预算进入 waiting_budget；风险首次出现持久暂停且后续平台调用计数为零 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 风控恢复不暴露为 MCP 工具 |
+| 重试次数 | 0/3（第二轮） |
+| 完成时间 | 2026-07-11 08:42:01 |
+| 备注 | 风控恢复不暴露为 MCP 工具；首轮第 3 次正式 Quick-check 为 39 passed/1 failed，原因是旧测试仍假设跨导航类型可零间隔调用，保留记录后按用户持续完成授权开启第二轮；第二轮正式 Quick-check 102 passed，全量 118 passed，Ruff 与定向严格 Pyright 通过。研究与扫码共享 SQLite 单飞；登录等待期间持续识别主框架 403/429 和可见挑战；DPAPI 保存成功后才清登录暂停；证据严格类型化；SQLite 安全写失败通过进程共享 latch 关闭全部仓库实例；v2 安全状态保守迁移且候选在等待、暂停、失败、取消时仍可本地读取。硬崩溃遗留活动槽由 Action 2.6 原子收敛 |
 
 ### Action 2.6: 实现单例可恢复 Worker [⭕]
 

@@ -27,12 +27,25 @@ _TERMINAL_STATES: Final = frozenset(
 _QUERY_STATES: Final = frozenset({"pending", "collecting", "completed", "partial"})
 _COVERAGE_STATES: Final = frozenset({"not_started", "collecting", "complete", "partial"})
 _RELEVANCE_FILTERS: Final = frozenset({"all", "relevant", "uncertain", "excluded"})
+_SAFETY_MANAGED_STATES: Final = frozenset(
+    {
+        TaskState.WAITING_BUDGET,
+        TaskState.PAUSED_LOGIN,
+        TaskState.PAUSED_RISK,
+    }
+)
 _CANDIDATE_READ_STATES: Final = frozenset(
     {
+        TaskState.WAITING_BUDGET,
+        TaskState.COLLECTING_DETAILS,
         TaskState.AWAITING_SHORTLIST,
         TaskState.ENRICHING,
         TaskState.COMPLETED,
         TaskState.PARTIAL,
+        TaskState.PAUSED_LOGIN,
+        TaskState.PAUSED_RISK,
+        TaskState.FAILED,
+        TaskState.CANCELLED,
     }
 )
 
@@ -101,6 +114,7 @@ class JobRecord:
     resume_at: datetime | None
     pause_reason: str | None
     coverage_conclusion: str | None
+    blocked_from_state: TaskState | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +274,8 @@ class ResearchRepository:
         """以比较并交换方式保存任务阶段，拒绝隐式解除风险暂停。"""
         if coverage_state is not None and coverage_state not in _COVERAGE_STATES:
             raise RepositoryError("任务覆盖状态无效。")
+        if target_state in _SAFETY_MANAGED_STATES:
+            raise RepositoryError("预算等待和平台暂停只能通过安全闸门进入。")
         current_time = _ensure_utc(now)
         with self._transaction():
             row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
@@ -273,6 +289,10 @@ class ResearchRepository:
                 raise RepositoryError("终态研究任务不能继续转换。")
             if current_state is TaskState.PAUSED_RISK and target_state is not TaskState.CANCELLED:
                 raise RepositoryError("风险暂停只能通过本地诊断流程恢复。")
+            if current_state is TaskState.PAUSED_LOGIN and target_state is not TaskState.CANCELLED:
+                raise RepositoryError("登录暂停只能在扫码成功后通过专用流程恢复。")
+            if current_state is TaskState.WAITING_BUDGET and target_state is not TaskState.CANCELLED:
+                raise RepositoryError("预算等待只能在到期后通过专用流程恢复。")
 
             timestamp = _format_time(current_time)
             finished_at = timestamp if target_state in _TERMINAL_STATES else None
@@ -284,6 +304,7 @@ class ResearchRepository:
                 UPDATE research_job
                 SET state = ?, coverage_state = COALESCE(?, coverage_state), updated_at = ?,
                     started_at = ?, finished_at = ?, resume_at = ?, pause_reason = ?,
+                    blocked_from_state = NULL,
                     coverage_conclusion = COALESCE(?, coverage_conclusion), revision = revision + 1
                 WHERE job_id = ? AND state = ? AND revision = ?
                 """,
@@ -319,10 +340,30 @@ class ResearchRepository:
                     """
                     UPDATE research_job
                     SET state = 'cancelled', cancel_requested = 1, updated_at = ?, finished_at = ?,
+                        resume_at = NULL, pause_reason = NULL, blocked_from_state = NULL,
                         revision = revision + 1
                     WHERE job_id = ?
                     """,
                     (timestamp, timestamp, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE budget_event SET outcome = 'cancelled_without_call'
+                    WHERE job_id = ? AND outcome = 'reserved'
+                    """,
+                    (job_id,),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE platform_gate
+                    SET active_operation_id = NULL, active_operation_kind = NULL,
+                        active_operation_phase = NULL, active_job_id = NULL,
+                        active_acquired_at = NULL, active_called_at = NULL,
+                        updated_at = ?
+                    WHERE singleton_id = 1 AND active_job_id = ?
+                      AND active_operation_phase = 'reserved'
+                    """,
+                    (timestamp, job_id),
                 )
             updated = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
             return _job_from_row(updated)
@@ -704,6 +745,9 @@ def _job_from_row(row: sqlite3.Row) -> JobRecord:
         pause_reason=None if row["pause_reason"] is None else str(row["pause_reason"]),
         coverage_conclusion=(
             None if row["coverage_conclusion"] is None else str(row["coverage_conclusion"])
+        ),
+        blocked_from_state=(
+            None if row["blocked_from_state"] is None else TaskState(str(row["blocked_from_state"]))
         ),
     )
 

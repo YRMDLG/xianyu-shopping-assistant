@@ -6,17 +6,19 @@ import json
 import os
 import stat
 import tempfile
-from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Literal, Protocol, Self, cast
+from uuid import uuid4
 
 from playwright.async_api import (
     BrowserContext,
     Page,
+    Response,
     StorageState,
     async_playwright,
 )
@@ -29,14 +31,27 @@ from playwright.async_api import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from xianyu_shopping_assistant.config import AppConfig
+from xianyu_shopping_assistant.safety import (
+    ChallengeMarker,
+    GuardedLoginNavigator,
+    GuardedPlatformNavigator,
+    NavigationKind,
+    NavigationResponse,
+    ResponseEvidence,
+    SafePlatformOperationError,
+    SafetyRepository,
+)
 
 GOOFISH_HOME_URL: Final = "https://www.goofish.com"
 LOGIN_TIMEOUT_SECONDS: Final = 180
 LOGIN_POLL_SECONDS: Final = 1.0
+LOGIN_RISK_POLL_SECONDS: Final = 0.25
 LOGIN_PAGE_READY_TIMEOUT_MS: Final = 15_000
 
 _LOGIN_IFRAME_SELECTOR: Final = "#alibaba-login-box"
 _QR_CANVAS_SELECTOR: Final = ".qrcode-login canvas"
+_BAXIA_CHALLENGE_SELECTOR: Final = "#baxia-dialog-content, div.baxia-dialog-mask"
+_MIDDLEWARE_CHALLENGE_SELECTOR: Final = "div.J_MIDDLEWARE_FRAME_WIDGET"
 _REQUIRED_LOGIN_MARKERS: Final = frozenset({"_m_h5_tk", "unb", "cookie2"})
 _AUTH_COOKIE_ROOT_DOMAINS: Final = ("goofish.com", "taobao.com")
 _STATE_FILE_MAGIC: Final = b"XYSA-STATE\x00"
@@ -47,7 +62,7 @@ _MAX_ENCRYPTED_FILE_BYTES: Final = 12 * 1024 * 1024
 _CRYPTPROTECT_UI_FORBIDDEN: Final = 0x01
 
 
-class SessionError(RuntimeError):
+class SessionError(SafePlatformOperationError):
     """表示登录态加密、存储或浏览器会话无法安全完成。"""
 
 
@@ -390,12 +405,69 @@ class LoginProbe(Protocol):
     async def __call__(self, page: Page, timeout_seconds: int) -> bool: ...
 
 
+class ChallengeProbe(Protocol):
+    """只根据已知可见控件识别挑战页，不扫描 HTML 文本。"""
+
+    async def __call__(self, page: Page) -> ChallengeMarker | None: ...
+
+
 class BrowserBackend(Protocol):
     """隔离 Playwright 生命周期，便于离线测试。"""
 
-    async def capture_login_state(self, timeout_seconds: int) -> StorageStateModel: ...
+    async def capture_login_state(
+        self,
+        timeout_seconds: int,
+    ) -> NavigationResponse[StorageStateModel | None]: ...
 
     def open_page(self, state: StorageStateModel) -> AbstractAsyncContextManager[Page]: ...
+
+
+class LoginSafetyNavigator(Protocol):
+    """扫码登录所需的持久单飞和风险编排契约。"""
+
+    async def execute[T](
+        self,
+        *,
+        operation_key: str,
+        operation: Callable[[], Awaitable[NavigationResponse[T]]],
+        persist_success: Callable[[T], None],
+    ) -> T: ...
+
+
+class PlatformSafetyNavigator(Protocol):
+    """认证页面操作必须经过的预算、单飞和风险编排契约。"""
+
+    async def execute[T](
+        self,
+        *,
+        job_id: str,
+        expected_job_revision: int,
+        kind: NavigationKind,
+        operation_key: str,
+        operation: Callable[[], Awaitable[NavigationResponse[T]]],
+    ) -> T: ...
+
+
+class _LoginResponseRiskTracker:
+    """只记录登录页主框架 document 的 403/429，不保留 URL 或响应内容。"""
+
+    def __init__(self, page: Page) -> None:
+        self._main_frame = page.main_frame
+        self._evidence: ResponseEvidence | None = None
+        self.changed = asyncio.Event()
+
+    @property
+    def evidence(self) -> ResponseEvidence | None:
+        return self._evidence
+
+    def observe(self, response: Response) -> None:
+        if self._evidence is not None:
+            return
+        if response.frame != self._main_frame or response.request.resource_type != "document":
+            return
+        if response.status in {403, 429}:
+            self._evidence = ResponseEvidence(http_status=response.status)
+            self.changed.set()
 
 
 async def wait_for_goofish_login(page: Page, timeout_seconds: int) -> bool:
@@ -421,25 +493,152 @@ async def wait_for_goofish_login(page: Page, timeout_seconds: int) -> bool:
     return False
 
 
+async def detect_visible_challenge(page: Page) -> ChallengeMarker | None:
+    """按固定优先级检查两个已知挑战控件是否真实可见。"""
+    selectors = (
+        (_BAXIA_CHALLENGE_SELECTOR, ChallengeMarker.BAXIA_DIALOG),
+        (_MIDDLEWARE_CHALLENGE_SELECTOR, ChallengeMarker.MIDDLEWARE_FRAME),
+    )
+    for selector, marker in selectors:
+        if await page.locator(selector).first.is_visible():
+            return marker
+    return None
+
+
+async def _current_login_risk(
+    page: Page,
+    response_tracker: _LoginResponseRiskTracker,
+    challenge_probe: ChallengeProbe,
+) -> ResponseEvidence | None:
+    if response_tracker.evidence is not None:
+        return response_tracker.evidence
+    visible_challenge = await challenge_probe(page)
+    if response_tracker.evidence is not None:
+        return response_tracker.evidence
+    if visible_challenge is not None:
+        return ResponseEvidence(visible_challenge=visible_challenge)
+    return None
+
+
+async def _monitor_login_risk(
+    page: Page,
+    response_tracker: _LoginResponseRiskTracker,
+    challenge_probe: ChallengeProbe,
+) -> ResponseEvidence:
+    while True:
+        evidence = await _current_login_risk(page, response_tracker, challenge_probe)
+        if evidence is not None:
+            return evidence
+        response_tracker.changed.clear()
+        if response_tracker.evidence is not None:
+            continue
+        with suppress(TimeoutError):
+            await asyncio.wait_for(
+                response_tracker.changed.wait(),
+                timeout=LOGIN_RISK_POLL_SECONDS,
+            )
+
+
+async def _cancel_monitor_task(task: asyncio.Task[object] | None) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 class PlaywrightChromeBackend:
     """以固定安全参数启动系统 Chrome 的非持久专用上下文。"""
 
-    def __init__(self, login_probe: LoginProbe = wait_for_goofish_login) -> None:
+    def __init__(
+        self,
+        login_probe: LoginProbe = wait_for_goofish_login,
+        challenge_probe: ChallengeProbe = detect_visible_challenge,
+    ) -> None:
         self._login_probe = login_probe
+        self._challenge_probe = challenge_probe
 
-    async def capture_login_state(self, timeout_seconds: int) -> StorageStateModel:
+    async def capture_login_state(
+        self,
+        timeout_seconds: int,
+    ) -> NavigationResponse[StorageStateModel | None]:
         """在空上下文中等待扫码，并只从内存取得 storage_state。"""
         try:
             async with self._open_context(state=None) as context:
                 page = await context.new_page()
-                await page.goto(GOOFISH_HOME_URL, wait_until="domcontentloaded")
-                if not await self._login_probe(page, timeout_seconds):
-                    raise LoginTimeoutError("扫码登录超时，原有加密登录态保持不变。")
-                raw_state = await context.storage_state(indexed_db=False)
-                state = StorageStateModel.from_mapping(cast(Mapping[str, object], raw_state))
-                if not _storage_state_has_required_markers(state):
-                    raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
-                return state
+                response_tracker = _LoginResponseRiskTracker(page)
+                page.on("response", response_tracker.observe)
+                login_task: asyncio.Task[bool] | None = None
+                risk_task: asyncio.Task[ResponseEvidence] | None = None
+                try:
+                    target_response = await page.goto(
+                        GOOFISH_HOME_URL,
+                        wait_until="domcontentloaded",
+                    )
+                    target_status = None if target_response is None else target_response.status
+                    if target_status in {403, 429}:
+                        return NavigationResponse(
+                            value=None,
+                            evidence=ResponseEvidence(http_status=target_status),
+                        )
+                    initial_risk = await _current_login_risk(
+                        page,
+                        response_tracker,
+                        self._challenge_probe,
+                    )
+                    if initial_risk is not None:
+                        return NavigationResponse(value=None, evidence=initial_risk)
+
+                    login_task = asyncio.create_task(self._login_probe(page, timeout_seconds))
+                    risk_task = asyncio.create_task(
+                        _monitor_login_risk(
+                            page,
+                            response_tracker,
+                            self._challenge_probe,
+                        )
+                    )
+                    done, _ = await asyncio.wait(
+                        {login_task, risk_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if risk_task in done:
+                        return NavigationResponse(value=None, evidence=risk_task.result())
+                    if not login_task.result():
+                        final_risk = await _current_login_risk(
+                            page,
+                            response_tracker,
+                            self._challenge_probe,
+                        )
+                        if final_risk is not None:
+                            return NavigationResponse(value=None, evidence=final_risk)
+                        raise LoginTimeoutError("扫码登录超时，原有加密登录态保持不变。")
+
+                    final_risk = await _current_login_risk(
+                        page,
+                        response_tracker,
+                        self._challenge_probe,
+                    )
+                    if final_risk is not None:
+                        return NavigationResponse(value=None, evidence=final_risk)
+                    raw_state = await context.storage_state(indexed_db=False)
+                    state = StorageStateModel.from_mapping(cast(Mapping[str, object], raw_state))
+                    final_risk = await _current_login_risk(
+                        page,
+                        response_tracker,
+                        self._challenge_probe,
+                    )
+                    if final_risk is not None:
+                        return NavigationResponse(value=None, evidence=final_risk)
+                    if not _storage_state_has_required_markers(state):
+                        raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
+                    return NavigationResponse(
+                        value=state,
+                        evidence=ResponseEvidence(http_status=target_status),
+                    )
+                finally:
+                    await _cancel_monitor_task(login_task)
+                    await _cancel_monitor_task(risk_task)
+                    page.remove_listener("response", response_tracker.observe)
         except SessionError:
             raise
         except PlaywrightError:
@@ -478,9 +677,17 @@ class PlaywrightChromeBackend:
 class ChromeLoginSession:
     """协调显式扫码、加密持久化和后续专用页面。"""
 
-    def __init__(self, store: EncryptedStorageStateStore, backend: BrowserBackend) -> None:
+    def __init__(
+        self,
+        store: EncryptedStorageStateStore,
+        backend: BrowserBackend,
+        login_navigator: LoginSafetyNavigator,
+        platform_navigator: PlatformSafetyNavigator,
+    ) -> None:
         self._store = store
         self._backend = backend
+        self._login_navigator = login_navigator
+        self._platform_navigator = platform_navigator
         self._login_lock = asyncio.Lock()
 
     def status(self) -> LoginState:
@@ -497,33 +704,66 @@ class ChromeLoginSession:
         if self._login_lock.locked():
             raise LoginBusyError("已有扫码登录窗口正在等待处理，请勿重复打开。")
         async with self._login_lock:
-            state = await self._backend.capture_login_state(LOGIN_TIMEOUT_SECONDS)
-            if not _storage_state_has_required_markers(state):
-                raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
-            self._store.save(state)
+            def persist_login_state(state: StorageStateModel | None) -> None:
+                if state is None or not _storage_state_has_required_markers(state):
+                    raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
+                self._store.save(state)
+
+            state = await self._login_navigator.execute(
+                operation_key=f"login-{uuid4().hex}",
+                operation=lambda: self._backend.capture_login_state(LOGIN_TIMEOUT_SECONDS),
+                persist_success=persist_login_state,
+            )
+            if state is None:
+                raise LoginPageError("登录安全编排未返回有效状态。")
             return LoginOpenResult(
                 opened=True,
                 state=LoginState.SAVED,
                 message="扫码登录已完成，加密登录态已保存。",
             )
 
-    @asynccontextmanager
-    async def authenticated_page(self) -> AsyncGenerator[Page, None]:
-        """从当前用户 DPAPI 文件恢复专用页面，不读取日常浏览器数据。"""
+    async def execute_authenticated[T](
+        self,
+        *,
+        job_id: str,
+        expected_job_revision: int,
+        kind: NavigationKind,
+        operation_key: str,
+        operation: Callable[[Page], Awaitable[NavigationResponse[T]]],
+    ) -> T:
+        """在唯一安全导航门面内恢复专用页面并执行一个类型化操作。"""
         state = self._store.load()
         if state is None or not _storage_state_has_required_markers(state):
             raise LoginRequiredError("尚无有效本地登录态，请先明确打开扫码登录。")
-        async with self._backend.open_page(state) as page:
-            yield page
+
+        async def run_with_page() -> NavigationResponse[T]:
+            async with self._backend.open_page(state) as page:
+                return await operation(page)
+
+        return await self._platform_navigator.execute(
+            job_id=job_id,
+            expected_job_revision=expected_job_revision,
+            kind=kind,
+            operation_key=operation_key,
+            operation=run_with_page,
+        )
 
 
-def create_chrome_login_session(config: AppConfig) -> ChromeLoginSession:
+def create_chrome_login_session(
+    config: AppConfig,
+    safety_repository: SafetyRepository,
+) -> ChromeLoginSession:
     """使用固定运行路径和当前 Windows 用户 DPAPI 创建会话。"""
     store = EncryptedStorageStateStore(
         config.paths.encrypted_session_path,
         WindowsDpapiProtector(),
     )
-    return ChromeLoginSession(store, PlaywrightChromeBackend())
+    return ChromeLoginSession(
+        store,
+        PlaywrightChromeBackend(),
+        GuardedLoginNavigator(safety_repository),
+        GuardedPlatformNavigator(safety_repository),
+    )
 
 
 def _has_required_login_markers(cookies: Sequence[Mapping[str, object]]) -> bool:

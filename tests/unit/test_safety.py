@@ -1,0 +1,1672 @@
+from __future__ import annotations
+
+import asyncio
+import ast
+import json
+import sqlite3
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
+from typing import cast
+
+import pytest
+
+from xianyu_shopping_assistant.config import load_config
+from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.repository import JobRecord, RepositoryError, ResearchRepository, ResearchRequest
+from xianyu_shopping_assistant.safety import (
+    BudgetWaitingError,
+    BusinessCode,
+    ChallengeMarker,
+    CompletionOutcome,
+    DetectorId,
+    GuardedLoginNavigator,
+    GuardedPlatformNavigator,
+    LoginPausedError,
+    LoginRouteSignal,
+    NavigationKind,
+    NavigationResponse,
+    PlatformCallBusyError,
+    PlatformNavigationError,
+    ProcessSafetyLatch,
+    ReservationOutcome,
+    ReservationStatus,
+    ReservationUsedError,
+    ResponseEvidence,
+    ResponseScope,
+    RiskKind,
+    RiskPausedError,
+    RiskSignal,
+    SafePlatformOperationError,
+    SafetyInputError,
+    SafetyRepository,
+    SafetyStorageError,
+    classify_risk,
+    extract_known_business_codes,
+    login_route_from_url,
+)
+from xianyu_shopping_assistant.storage import initialize_database
+
+
+@pytest.fixture
+def safety_database(tmp_path: Path) -> Iterator[tuple[sqlite3.Connection, Path]]:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    config.paths.ensure_directories()
+    connection = initialize_database(config.paths.database_path)
+    try:
+        yield connection, config.paths.database_path
+    finally:
+        connection.close()
+
+
+def _create_active_job(
+    connection: sqlite3.Connection,
+    keyword: str,
+    *,
+    now: datetime,
+    state: TaskState = TaskState.COLLECTING_SEARCH,
+) -> JobRecord:
+    repository = ResearchRepository(connection)
+    job = repository.create_or_reuse_job(ResearchRequest(original_keyword=keyword), now=now).job
+    if state is TaskState.QUEUED:
+        return job
+    return repository.compare_and_set_job_state(
+        job.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=job.revision,
+        target_state=state,
+        now=now,
+        coverage_state="collecting",
+    )
+
+
+def _insert_historical_call(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    kind: NavigationKind,
+    sequence: int,
+    called_at: datetime,
+    outcome: ReservationOutcome = ReservationOutcome.COMPLETED,
+) -> None:
+    timestamp = called_at.astimezone(UTC).isoformat(timespec="milliseconds")
+    platform_called_at = (
+        None if outcome in {ReservationOutcome.RESERVED, ReservationOutcome.CANCELLED_WITHOUT_CALL} else timestamp
+    )
+    connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, units, reserved_at,
+            platform_called_at, outcome
+        ) VALUES (?, ?, ?, 1, ?, ?, ?)
+        """,
+        (
+            f"history-{kind.value}-{sequence}",
+            job_id,
+            kind.value,
+            timestamp,
+            platform_called_at,
+            outcome.value,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected_kind"),
+    [
+        (ResponseEvidence(http_status=403), RiskKind.HTTP_403),
+        (ResponseEvidence(http_status=429), RiskKind.HTTP_429),
+        (
+            ResponseEvidence(visible_challenge=ChallengeMarker.BAXIA_DIALOG),
+            RiskKind.CHALLENGE,
+        ),
+        (
+            ResponseEvidence(visible_challenge=ChallengeMarker.MIDDLEWARE_FRAME),
+            RiskKind.CHALLENGE,
+        ),
+        (
+            ResponseEvidence(login_route=LoginRouteSignal.PASSPORT_HOST),
+            RiskKind.LOGIN_REQUIRED,
+        ),
+        (
+            ResponseEvidence(business_codes=(BusinessCode.USER_VALIDATE,)),
+            RiskKind.BUSINESS_RISK,
+        ),
+        (
+            ResponseEvidence(business_codes=(BusinessCode.SESSION_EXPIRED,)),
+            RiskKind.LOGIN_REQUIRED,
+        ),
+        (
+            ResponseEvidence(
+                business_codes=(BusinessCode.SESSION_EXPIRED, BusinessCode.USER_VALIDATE)
+            ),
+            RiskKind.BUSINESS_RISK,
+        ),
+        (
+            ResponseEvidence(
+                http_status=429,
+                visible_challenge=ChallengeMarker.BAXIA_DIALOG,
+                login_route=LoginRouteSignal.PASSPORT_HOST,
+                business_codes=(BusinessCode.USER_VALIDATE,),
+            ),
+            RiskKind.HTTP_429,
+        ),
+    ],
+)
+def test_classifier_uses_fixed_priority_and_typed_evidence(
+    evidence: ResponseEvidence,
+    expected_kind: RiskKind,
+) -> None:
+    signal = classify_risk(evidence)
+    assert signal is not None
+    assert signal.kind is expected_kind
+
+
+def test_classifier_ignores_subresource_errors_unknown_codes_and_similar_hosts() -> None:
+    assert classify_risk(ResponseEvidence()) is None
+    assert (
+        classify_risk(
+            ResponseEvidence(response_scope=ResponseScope.SUBRESOURCE, http_status=403)
+        )
+        is None
+    )
+    sentinel = "SECRET_RESPONSE_MESSAGE"
+    assert extract_known_business_codes([f"UNKNOWN_FAIL_SYS::{sentinel}", 403, None]) == ()
+    assert extract_known_business_codes(
+        [f"FAIL_SYS_USER_VALIDATE::{sentinel}", "FAIL_SYS_USER_VALIDATE::duplicate"]
+    ) == (BusinessCode.USER_VALIDATE,)
+    assert login_route_from_url(f"https://passport.goofish.com/mini_login.htm?secret={sentinel}") is LoginRouteSignal.PASSPORT_HOST
+    assert login_route_from_url("https://passport.goofish.com.evil.invalid/mini_login.htm") is None
+    assert login_route_from_url("not a url") is None
+    with pytest.raises(SafetyInputError, match="状态码"):
+        ResponseEvidence(http_status=700)
+    with pytest.raises(SafetyInputError, match="持久化白名单"):
+        RiskSignal(
+            kind=RiskKind.CHALLENGE,
+            detector_id=cast(DetectorId, "Cookie=SECRET_DETECTOR"),
+        )
+
+
+@pytest.mark.parametrize(
+    "evidence_factory",
+    [
+        lambda: ResponseEvidence(response_scope=cast(ResponseScope, "target"), http_status=429),
+        lambda: ResponseEvidence(http_status=True),
+        lambda: ResponseEvidence(visible_challenge=cast(ChallengeMarker, "challenge")),
+        lambda: ResponseEvidence(login_route=cast(LoginRouteSignal, "passport")),
+        lambda: ResponseEvidence(
+            business_codes=cast(tuple[BusinessCode, ...], ("FAIL_SYS_USER_VALIDATE",))
+        ),
+    ],
+)
+def test_response_evidence_rejects_runtime_type_forgery(
+    evidence_factory: Callable[[], ResponseEvidence],
+) -> None:
+    with pytest.raises(SafetyInputError):
+        evidence_factory()
+
+
+@pytest.mark.asyncio
+async def test_invalid_evidence_from_transport_fails_all_repository_instances_closed(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "伪造证据", now=now)
+    process_latch = ProcessSafetyLatch()
+    first = SafetyRepository(connection, process_latch=process_latch)
+    second = SafetyRepository(connection, process_latch=process_latch)
+
+    class ForgedEvidence(ResponseEvidence):
+        def __post_init__(self) -> None:
+            pass
+
+    async def forged_evidence() -> NavigationResponse[str]:
+        return NavigationResponse(
+            value="不应成功",
+            evidence=ForgedEvidence(
+                response_scope=cast(ResponseScope, "target"), http_status=429
+            ),
+        )
+
+    with pytest.raises(SafetyStorageError, match="传输证据无效"):
+        await GuardedPlatformNavigator(first).execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="forged-evidence",
+            operation=forged_evidence,
+            now=now,
+        )
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'forged-evidence'"
+    ).fetchone()[0] == ReservationOutcome.FAILED.value
+    with pytest.raises(SafetyStorageError, match="当前进程"):
+        second.reserve(
+            job.job_id,
+            NavigationKind.SEARCH,
+            "forged-evidence-after",
+            expected_job_revision=job.revision,
+            now=now + timedelta(seconds=31),
+        )
+
+
+def test_sqlite_safety_write_failure_closes_other_repository_instances(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "SQLite 失败关闭", now=now)
+    process_latch = ProcessSafetyLatch()
+    first = SafetyRepository(connection, process_latch=process_latch)
+    second = SafetyRepository(connection, process_latch=process_latch)
+    connection.execute(
+        """
+        CREATE TRIGGER fail_budget_insert
+        BEFORE INSERT ON budget_event
+        BEGIN
+            SELECT RAISE(ABORT, '不应泄露的 SQLite 触发器');
+        END
+        """
+    )
+
+    with pytest.raises(SafetyStorageError, match="当前进程"):
+        first.reserve(
+            job.job_id,
+            NavigationKind.SEARCH,
+            "storage-failure",
+            expected_job_revision=job.revision,
+            now=now,
+        )
+    connection.execute("DROP TRIGGER fail_budget_insert")
+
+    with pytest.raises(SafetyStorageError, match="当前进程"):
+        second.reserve(
+            job.job_id,
+            NavigationKind.SEARCH,
+            "storage-failure-after",
+            expected_job_revision=job.revision,
+            now=now,
+        )
+    assert second.get_pause_snapshot().process_failed_closed is True
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+
+
+def test_reservation_lifecycle_distinguishes_used_budget_from_actual_calls(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "预算生命周期", now=now)
+    safety = SafetyRepository(connection)
+
+    granted = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-1",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+    assert granted.status is ReservationStatus.GRANTED
+    before_call = safety.get_budget_snapshot(NavigationKind.SEARCH, job_id=job.job_id, now=now)
+    assert (before_call.used_two_hours, before_call.actual_calls_two_hours) == (1, 0)
+
+    safety.authorize_platform_call("search-1", now=now)
+    after_authorize = safety.get_budget_snapshot(NavigationKind.SEARCH, job_id=job.job_id, now=now)
+    assert (after_authorize.used_two_hours, after_authorize.actual_calls_two_hours) == (1, 1)
+    with pytest.raises(ReservationUsedError, match="重复外呼"):
+        safety.authorize_platform_call("search-1", now=now)
+    with pytest.raises(ReservationUsedError, match="不能释放"):
+        safety.cancel_without_call("search-1")
+    safety.finish_call("search-1", CompletionOutcome.COMPLETED)
+    safety.finish_call("search-1", CompletionOutcome.COMPLETED)
+    with pytest.raises(ReservationUsedError, match="已经执行"):
+        safety.reserve(
+            job.job_id,
+            NavigationKind.SEARCH,
+            "search-1",
+            expected_job_revision=job.revision,
+            now=now + timedelta(seconds=31),
+        )
+
+    safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-cancelled",
+        expected_job_revision=job.revision,
+        now=now + timedelta(seconds=31),
+    )
+    safety.cancel_without_call("search-cancelled")
+    after_cancel = safety.get_budget_snapshot(
+        NavigationKind.SEARCH,
+        job_id=job.job_id,
+        now=now + timedelta(seconds=31),
+    )
+    assert (after_cancel.used_two_hours, after_cancel.actual_calls_two_hours) == (1, 1)
+
+    safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-failed",
+        expected_job_revision=job.revision,
+        now=now + timedelta(seconds=62),
+    )
+    safety.authorize_platform_call("search-failed", now=now + timedelta(seconds=62))
+    safety.finish_call("search-failed", CompletionOutcome.FAILED)
+    final = safety.get_budget_snapshot(
+        NavigationKind.SEARCH,
+        job_id=job.job_id,
+        now=now + timedelta(seconds=62),
+    )
+    assert (final.used_two_hours, final.actual_calls_two_hours, final.task_used) == (2, 2, 2)
+
+
+def test_cancelled_changed_or_expired_reservations_release_global_inflight(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    safety = SafetyRepository(connection)
+    repository = ResearchRepository(connection)
+
+    cancelled_job = _create_active_job(connection, "取消预留", now=now)
+    safety.reserve(
+        cancelled_job.job_id,
+        NavigationKind.SEARCH,
+        "cancel-before-authorize",
+        expected_job_revision=cancelled_job.revision,
+        now=now,
+    )
+    repository.cancel_job(cancelled_job.job_id, now=now)
+    with pytest.raises(ReservationUsedError):
+        safety.authorize_platform_call("cancel-before-authorize", now=now)
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'cancel-before-authorize'"
+    ).fetchone()[0] == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+
+    changed_job = _create_active_job(connection, "阶段变化", now=now)
+    safety.reserve(
+        changed_job.job_id,
+        NavigationKind.SEARCH,
+        "revision-changed",
+        expected_job_revision=changed_job.revision,
+        now=now,
+    )
+    repository.compare_and_set_job_state(
+        changed_job.job_id,
+        expected_state=TaskState.COLLECTING_SEARCH,
+        expected_revision=changed_job.revision,
+        target_state=TaskState.COLLECTING_DETAILS,
+        now=now,
+    )
+    with pytest.raises(ReservationUsedError, match="阶段已变化"):
+        safety.authorize_platform_call("revision-changed", now=now)
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'revision-changed'"
+    ).fetchone()[0] == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+
+    expired_job = _create_active_job(connection, "预留过期", now=now)
+    safety.reserve(
+        expired_job.job_id,
+        NavigationKind.SEARCH,
+        "expired-reservation",
+        expected_job_revision=expired_job.revision,
+        now=now,
+    )
+    with pytest.raises(ReservationUsedError, match="预留已过期"):
+        safety.authorize_platform_call(
+            "expired-reservation",
+            now=now + timedelta(minutes=5, milliseconds=1),
+        )
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'expired-reservation'"
+    ).fetchone()[0] == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+
+    next_job = _create_active_job(connection, "后续任务", now=now)
+    next_decision = safety.reserve(
+        next_job.job_id,
+        NavigationKind.SEARCH,
+        "after-stale-reservations",
+        expected_job_revision=next_job.revision,
+        now=now,
+    )
+    assert next_decision.status is ReservationStatus.GRANTED
+    safety.cancel_without_call("after-stale-reservations")
+    snapshot = safety.get_budget_snapshot(NavigationKind.SEARCH, now=now)
+    assert (snapshot.used_two_hours, snapshot.actual_calls_two_hours) == (0, 0)
+
+
+def test_rolling_windows_enter_waiting_and_resume_at_exact_boundary(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "滚动窗口", now=now)
+    for index in range(40):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=NavigationKind.SEARCH,
+            sequence=index,
+            called_at=now - timedelta(hours=3),
+        )
+    for index in range(40, 60):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=NavigationKind.SEARCH,
+            sequence=index,
+            called_at=now - timedelta(hours=1),
+        )
+    safety = SafetyRepository(connection)
+
+    waiting = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-window-blocked",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+
+    expected_resume = now + timedelta(hours=21)
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at == expected_resume
+    assert connection.execute(
+        "SELECT count(*) FROM budget_event WHERE reservation_id = 'search-window-blocked'"
+    ).fetchone()[0] == 0
+    waiting_job = ResearchRepository(connection).get_job(job.job_id)
+    assert waiting_job is not None
+    assert waiting_job.state is TaskState.WAITING_BUDGET
+    assert waiting_job.blocked_from_state is TaskState.COLLECTING_SEARCH
+    assert waiting_job.resume_at == expected_resume
+    with pytest.raises(BudgetWaitingError) as early:
+        safety.resume_waiting_job(
+            job.job_id,
+            expected_revision=waiting.job_revision,
+            now=expected_resume - timedelta(milliseconds=1),
+        )
+    assert early.value.resume_at == expected_resume
+
+    resumed = safety.resume_waiting_job(
+        job.job_id,
+        expected_revision=waiting.job_revision,
+        now=expected_resume,
+    )
+    assert resumed.state is TaskState.COLLECTING_SEARCH
+    assert resumed.revision == waiting.job_revision + 1
+    granted = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-at-boundary",
+        expected_job_revision=resumed.revision,
+        now=expected_resume,
+    )
+    assert granted.status is ReservationStatus.GRANTED
+    safety.cancel_without_call("search-at-boundary")
+
+
+def test_two_hour_boundary_is_half_open_and_cancelled_events_do_not_count(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "两小时边界", now=now)
+    for index in range(20):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=NavigationKind.SEARCH,
+            sequence=index,
+            called_at=now - timedelta(hours=2),
+        )
+    safety = SafetyRepository(connection)
+    at_boundary = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-half-open",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+    assert at_boundary.status is ReservationStatus.GRANTED
+    safety.cancel_without_call("search-half-open")
+
+    connection.execute("DELETE FROM budget_event")
+    for index in range(20):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=NavigationKind.SEARCH,
+            sequence=100 + index,
+            called_at=now - timedelta(hours=2) + timedelta(milliseconds=1),
+        )
+    just_inside = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "search-inside-window",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+    assert just_inside.status is ReservationStatus.WAITING
+    assert just_inside.resume_at == now + timedelta(milliseconds=1)
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "two_hour_limit"),
+    [
+        (NavigationKind.SEARCH, TaskState.COLLECTING_SEARCH, 20),
+        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 40),
+        (NavigationKind.SELLER, TaskState.ENRICHING, 10),
+    ],
+)
+def test_each_navigation_kind_enforces_its_two_hour_limit(
+    safety_database: tuple[sqlite3.Connection, Path],
+    kind: NavigationKind,
+    state: TaskState,
+    two_hour_limit: int,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, f"两小时-{kind.value}", now=now, state=state)
+    called_at = now - timedelta(hours=1)
+    for index in range(two_hour_limit):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=kind,
+            sequence=index,
+            called_at=called_at,
+        )
+
+    waiting = SafetyRepository(connection).reserve(
+        job.job_id,
+        kind,
+        f"two-hour-limit-{kind.value}",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at == now + timedelta(hours=1)
+
+
+def test_detail_rolling_day_limit_is_120_calls(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "详情每日预算",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    called_at = now - timedelta(hours=3)
+    for index in range(120):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=NavigationKind.DETAIL,
+            sequence=index,
+            called_at=called_at,
+        )
+
+    waiting = SafetyRepository(connection).reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        "detail-daily-limit",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at == now + timedelta(hours=21)
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "minimum", "maximum"),
+    [
+        (NavigationKind.SEARCH, TaskState.COLLECTING_SEARCH, 15, 30),
+        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 15, 30),
+        (NavigationKind.SELLER, TaskState.ENRICHING, 20, 40),
+    ],
+)
+def test_each_navigation_kind_uses_its_fixed_interval_range(
+    safety_database: tuple[sqlite3.Connection, Path],
+    kind: NavigationKind,
+    state: TaskState,
+    minimum: int,
+    maximum: int,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, f"间隔-{kind.value}", now=now, state=state)
+    called_at = now - timedelta(seconds=1)
+    _insert_historical_call(
+        connection,
+        job_id=job.job_id,
+        kind=kind,
+        sequence=1,
+        called_at=called_at,
+    )
+
+    waiting = SafetyRepository(connection).reserve(
+        job.job_id,
+        kind,
+        f"interval-{kind.value}",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+
+    assert waiting.resume_at is not None
+    delay = (waiting.resume_at - called_at).total_seconds()
+    assert minimum <= delay <= maximum
+
+
+@pytest.mark.parametrize(
+    (
+        "previous_kind",
+        "previous_state",
+        "next_kind",
+        "next_state",
+        "minimum",
+        "maximum",
+    ),
+    [
+        (
+            NavigationKind.SEARCH,
+            TaskState.COLLECTING_SEARCH,
+            NavigationKind.DETAIL,
+            TaskState.COLLECTING_DETAILS,
+            15,
+            30,
+        ),
+        (
+            NavigationKind.DETAIL,
+            TaskState.COLLECTING_DETAILS,
+            NavigationKind.SELLER,
+            TaskState.ENRICHING,
+            20,
+            40,
+        ),
+        (
+            NavigationKind.SELLER,
+            TaskState.ENRICHING,
+            NavigationKind.SEARCH,
+            TaskState.COLLECTING_SEARCH,
+            15,
+            30,
+        ),
+    ],
+)
+def test_fixed_interval_is_global_across_navigation_kinds(
+    safety_database: tuple[sqlite3.Connection, Path],
+    previous_kind: NavigationKind,
+    previous_state: TaskState,
+    next_kind: NavigationKind,
+    next_state: TaskState,
+    minimum: int,
+    maximum: int,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    previous_job = _create_active_job(
+        connection,
+        f"前序-{previous_kind.value}",
+        now=now,
+        state=previous_state,
+    )
+    _insert_historical_call(
+        connection,
+        job_id=previous_job.job_id,
+        kind=previous_kind,
+        sequence=1,
+        called_at=now,
+    )
+    next_job = _create_active_job(
+        connection,
+        f"后续-{previous_kind.value}-{next_kind.value}",
+        now=now,
+        state=next_state,
+    )
+
+    waiting = SafetyRepository(connection).reserve(
+        next_job.job_id,
+        next_kind,
+        f"cross-kind-{previous_kind.value}-{next_kind.value}",
+        expected_job_revision=next_job.revision,
+        now=now,
+    )
+
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at is not None
+    delay = (waiting.resume_at - now).total_seconds()
+    assert minimum <= delay <= maximum
+
+
+@pytest.mark.parametrize(
+    ("kind", "state", "batch_size", "cooldown_seconds"),
+    [
+        (NavigationKind.SEARCH, TaskState.COLLECTING_SEARCH, 10, 300),
+        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 20, 600),
+        (NavigationKind.SELLER, TaskState.ENRICHING, 5, 300),
+    ],
+)
+def test_each_navigation_kind_applies_its_batch_cooldown(
+    safety_database: tuple[sqlite3.Connection, Path],
+    kind: NavigationKind,
+    state: TaskState,
+    batch_size: int,
+    cooldown_seconds: int,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, f"批次-{kind.value}", now=now, state=state)
+    called_at = now - timedelta(seconds=1)
+    for index in range(batch_size):
+        _insert_historical_call(
+            connection,
+            job_id=job.job_id,
+            kind=kind,
+            sequence=index,
+            called_at=called_at,
+        )
+
+    waiting = SafetyRepository(connection).reserve(
+        job.job_id,
+        kind,
+        f"batch-cooldown-{kind.value}",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+
+    assert waiting.resume_at == called_at + timedelta(seconds=cooldown_seconds)
+
+
+def test_fixed_interval_batch_cooldown_and_seller_task_cap(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    search_job = _create_active_job(connection, "搜索冷却", now=now)
+    for index in range(10):
+        _insert_historical_call(
+            connection,
+            job_id=search_job.job_id,
+            kind=NavigationKind.SEARCH,
+            sequence=index,
+            called_at=now - timedelta(seconds=1),
+        )
+    safety = SafetyRepository(connection)
+    search_wait = safety.reserve(
+        search_job.job_id,
+        NavigationKind.SEARCH,
+        "search-cooldown",
+        expected_job_revision=search_job.revision,
+        now=now,
+    )
+    assert search_wait.resume_at == now - timedelta(seconds=1) + timedelta(minutes=5)
+
+    detail_job = _create_active_job(connection, "详情间隔", now=now, state=TaskState.COLLECTING_DETAILS)
+    _insert_historical_call(
+        connection,
+        job_id=detail_job.job_id,
+        kind=NavigationKind.DETAIL,
+        sequence=1,
+        called_at=now - timedelta(seconds=1),
+    )
+    detail_wait = safety.reserve(
+        detail_job.job_id,
+        NavigationKind.DETAIL,
+        "detail-interval",
+        expected_job_revision=detail_job.revision,
+        now=now,
+    )
+    assert detail_wait.resume_at is not None
+    detail_delay = (detail_wait.resume_at - (now - timedelta(seconds=1))).total_seconds()
+    assert 15 <= detail_delay <= 30
+
+    seller_job = _create_active_job(connection, "卖家硬上限", now=now, state=TaskState.ENRICHING)
+    for index in range(20):
+        _insert_historical_call(
+            connection,
+            job_id=seller_job.job_id,
+            kind=NavigationKind.SELLER,
+            sequence=index,
+            called_at=now - timedelta(days=2, minutes=index),
+        )
+    exhausted = safety.reserve(
+        seller_job.job_id,
+        NavigationKind.SELLER,
+        "seller-over-task-cap",
+        expected_job_revision=seller_job.revision,
+        now=now,
+    )
+    assert exhausted.status is ReservationStatus.TASK_EXHAUSTED
+    unchanged = ResearchRepository(connection).get_job(seller_job.job_id)
+    assert unchanged is not None and unchanged.state is TaskState.ENRICHING
+
+    other_job = _create_active_job(connection, "另一卖家任务", now=now, state=TaskState.ENRICHING)
+    other_granted = safety.reserve(
+        other_job.job_id,
+        NavigationKind.SELLER,
+        "seller-other-job",
+        expected_job_revision=other_job.revision,
+        now=now + timedelta(seconds=41),
+    )
+    assert other_granted.status is ReservationStatus.GRANTED
+    safety.cancel_without_call("seller-other-job")
+
+
+def test_concurrent_reserve_and_authorize_allow_only_one_platform_call(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    config.paths.ensure_directories()
+    initial = initialize_database(config.paths.database_path)
+    try:
+        now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+        job = _create_active_job(initial, "并发预算", now=now)
+    finally:
+        initial.close()
+    barrier = Barrier(8)
+
+    def reserve_once(index: int) -> tuple[str, str]:
+        connection = initialize_database(config.paths.database_path)
+        try:
+            barrier.wait(timeout=10)
+            reservation_id = f"concurrent-{index}"
+            try:
+                decision = SafetyRepository(connection).reserve(
+                    job.job_id,
+                    NavigationKind.SEARCH,
+                    reservation_id,
+                    expected_job_revision=job.revision,
+                    now=now,
+                )
+                return decision.status.value, reservation_id
+            except PlatformCallBusyError:
+                return "busy", reservation_id
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        reserve_results = list(executor.map(reserve_once, range(8)))
+    granted_ids = [reservation_id for status, reservation_id in reserve_results if status == "granted"]
+    assert len(granted_ids) == 1
+    assert [status for status, _ in reserve_results].count("busy") == 7
+    granted_id = granted_ids[0]
+
+    authorize_barrier = Barrier(8)
+
+    def authorize_once(_: int) -> str:
+        connection = initialize_database(config.paths.database_path)
+        try:
+            authorize_barrier.wait(timeout=10)
+            try:
+                SafetyRepository(connection).authorize_platform_call(granted_id, now=now)
+                return "authorized"
+            except ReservationUsedError:
+                return "used"
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        authorize_results = list(executor.map(authorize_once, range(8)))
+    assert authorize_results.count("authorized") == 1
+    assert authorize_results.count("used") == 7
+
+    final = initialize_database(config.paths.database_path)
+    try:
+        row = final.execute(
+            "SELECT outcome, platform_called_at FROM budget_event WHERE reservation_id = ?",
+            (granted_id,),
+        ).fetchone()
+        assert row is not None
+        assert str(row["outcome"]) == ReservationOutcome.PLATFORM_CALLED.value
+        assert row["platform_called_at"] is not None
+        SafetyRepository(final).finish_call(granted_id, CompletionOutcome.COMPLETED)
+    finally:
+        final.close()
+
+
+@pytest.mark.asyncio
+async def test_login_and_research_calls_share_one_persistent_platform_slot(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    safety = SafetyRepository(connection)
+    research_job = _create_active_job(connection, "研究占用单飞", now=now)
+    decision = safety.reserve(
+        research_job.job_id,
+        NavigationKind.SEARCH,
+        "research-holds-slot",
+        expected_job_revision=research_job.revision,
+        now=now,
+    )
+    assert decision.status is ReservationStatus.GRANTED
+    operation_calls = 0
+
+    async def login_operation() -> NavigationResponse[str]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value="state", evidence=ResponseEvidence())
+
+    with pytest.raises(PlatformCallBusyError):
+        await GuardedLoginNavigator(safety).execute(
+            operation_key="login-blocked-by-research",
+            operation=login_operation,
+            persist_success=lambda _value: None,
+            now=now,
+        )
+    assert operation_calls == 0
+    safety.cancel_without_call("research-holds-slot")
+
+    login_started = asyncio.Event()
+    release_login = asyncio.Event()
+    persisted: list[str] = []
+
+    async def held_login_operation() -> NavigationResponse[str]:
+        nonlocal operation_calls
+        operation_calls += 1
+        login_started.set()
+        await release_login.wait()
+        return NavigationResponse(value="saved-state", evidence=ResponseEvidence())
+
+    login_task = asyncio.create_task(
+        GuardedLoginNavigator(safety).execute(
+            operation_key="login-holds-slot",
+            operation=held_login_operation,
+            persist_success=persisted.append,
+            now=now + timedelta(seconds=31),
+        )
+    )
+    await login_started.wait()
+    other_job = _create_active_job(connection, "登录期间研究被阻止", now=now)
+    with pytest.raises(PlatformCallBusyError):
+        safety.reserve(
+            other_job.job_id,
+            NavigationKind.SEARCH,
+            "research-blocked-by-login",
+            expected_job_revision=other_job.revision,
+            now=now + timedelta(seconds=31),
+        )
+    release_login.set()
+    assert await login_task == "saved-state"
+    assert operation_calls == 1
+    assert persisted == ["saved-state"]
+    gate = connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    assert gate is not None and gate["active_operation_id"] is None
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.asyncio
+async def test_login_target_risk_pauses_globally_without_consuming_navigation_budget(
+    safety_database: tuple[sqlite3.Connection, Path],
+    status: int,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    queued_job = _create_active_job(
+        connection,
+        f"登录目标风险-{status}",
+        now=now,
+        state=TaskState.QUEUED,
+    )
+    safety = SafetyRepository(connection)
+    operation_calls = 0
+    persisted: list[str | None] = []
+
+    async def risky_login() -> NavigationResponse[str | None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence(http_status=status))
+
+    with pytest.raises(RiskPausedError, match="登录入口"):
+        await GuardedLoginNavigator(safety).execute(
+            operation_key=f"login-risk-{status}",
+            operation=risky_login,
+            persist_success=persisted.append,
+            now=now,
+        )
+    assert operation_calls == 1
+    assert persisted == []
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+    event = connection.execute(
+        "SELECT job_id, event_kind, safe_details_json FROM risk_event"
+    ).fetchone()
+    assert event is not None
+    assert event["job_id"] is None
+    assert str(event["event_kind"]) == f"http_{status}"
+    assert json.loads(str(event["safe_details_json"]))["navigation_kind"] == "login"
+    paused_job = ResearchRepository(connection).get_job(queued_job.job_id)
+    assert paused_job is not None and paused_job.state is TaskState.PAUSED_RISK
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+
+    async def must_not_run() -> NavigationResponse[str]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value="unexpected", evidence=ResponseEvidence())
+
+    with pytest.raises(RiskPausedError):
+        await GuardedLoginNavigator(safety).execute(
+            operation_key=f"login-after-login-risk-{status}",
+            operation=must_not_run,
+            persist_success=lambda _value: None,
+            now=now + timedelta(minutes=1),
+        )
+    assert operation_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_login_persistence_failure_releases_slot_without_clearing_login_pause(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "登录保存失败", now=now)
+    safety = SafetyRepository(connection)
+
+    async def login_required() -> NavigationResponse[None]:
+        return NavigationResponse(
+            value=None,
+            evidence=ResponseEvidence(login_route=LoginRouteSignal.PASSPORT_HOST),
+        )
+
+    with pytest.raises(LoginPausedError):
+        await GuardedPlatformNavigator(safety).execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="login-save-failure-trigger",
+            operation=login_required,
+            now=now,
+        )
+
+    async def successful_capture() -> NavigationResponse[str]:
+        return NavigationResponse(value="state", evidence=ResponseEvidence())
+
+    def fail_persistence(_value: str) -> None:
+        raise SafePlatformOperationError("已脱敏的保存失败")
+
+    with pytest.raises(SafePlatformOperationError, match="已脱敏"):
+        await GuardedLoginNavigator(safety).execute(
+            operation_key="login-save-failed",
+            operation=successful_capture,
+            persist_success=fail_persistence,
+            now=now + timedelta(minutes=1),
+        )
+    assert safety.get_pause_snapshot().login_paused is True
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+    paused_job = ResearchRepository(connection).get_job(job.job_id)
+    assert paused_job is not None and paused_job.state is TaskState.PAUSED_LOGIN
+
+
+@pytest.mark.asyncio
+async def test_guarded_navigator_persists_risk_and_prevents_all_later_calls_after_restart(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, database_path = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    trigger_job = _create_active_job(connection, "触发风控", now=now)
+    queued_job = _create_active_job(connection, "排队任务", now=now)
+    safety = SafetyRepository(connection)
+    navigator = GuardedPlatformNavigator(safety)
+    call_count = 0
+    sentinel = "UNIQUE_RAW_RESPONSE_SECRET"
+
+    async def trigger_risk() -> NavigationResponse[str]:
+        nonlocal call_count
+        call_count += 1
+        return NavigationResponse(
+            value=sentinel,
+            evidence=ResponseEvidence(http_status=429),
+        )
+
+    with pytest.raises(RiskPausedError, match="停止后续平台外呼") as paused_error:
+        await navigator.execute(
+            job_id=trigger_job.job_id,
+            expected_job_revision=trigger_job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="risk-trigger",
+            operation=trigger_risk,
+            now=now,
+        )
+    assert sentinel not in str(paused_error.value)
+    assert call_count == 1
+    snapshot = safety.get_pause_snapshot()
+    assert snapshot.risk_paused is True
+    assert snapshot.login_paused is False
+    assert snapshot.risk_reason == RiskKind.HTTP_429.value
+    assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 1
+    event = connection.execute("SELECT event_kind, safe_details_json FROM risk_event").fetchone()
+    assert event is not None
+    assert str(event["event_kind"]) == RiskKind.HTTP_429.value
+    assert sentinel not in str(event["safe_details_json"])
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'risk-trigger'"
+    ).fetchone()[0] == ReservationOutcome.FAILED.value
+    paused_states = {
+        str(row["state"])
+        for row in connection.execute(
+            "SELECT state FROM research_job WHERE job_id IN (?, ?)",
+            (trigger_job.job_id, queued_job.job_id),
+        )
+    }
+    assert paused_states == {TaskState.PAUSED_RISK.value}
+
+    async def must_not_run() -> NavigationResponse[str]:
+        nonlocal call_count
+        call_count += 1
+        return NavigationResponse(value="unexpected", evidence=ResponseEvidence())
+
+    with pytest.raises(RiskPausedError):
+        await navigator.execute(
+            job_id=queued_job.job_id,
+            expected_job_revision=queued_job.revision,
+            kind=NavigationKind.DETAIL,
+            operation_key="after-risk-same-process",
+            operation=must_not_run,
+            now=now + timedelta(minutes=1),
+    )
+    assert call_count == 1
+    with pytest.raises(RiskPausedError):
+        await GuardedLoginNavigator(safety).execute(
+            operation_key="login-after-risk",
+            operation=must_not_run,
+            persist_success=lambda _value: None,
+            now=now + timedelta(minutes=1),
+        )
+    assert safety.get_pause_snapshot().risk_paused is True
+
+    reopened = initialize_database(database_path)
+    try:
+        restarted_navigator = GuardedPlatformNavigator(SafetyRepository(reopened))
+        with pytest.raises(RiskPausedError):
+            await restarted_navigator.execute(
+                job_id=queued_job.job_id,
+                expected_job_revision=queued_job.revision,
+                kind=NavigationKind.SELLER,
+                operation_key="after-risk-restart",
+                operation=must_not_run,
+                now=now + timedelta(minutes=2),
+            )
+    finally:
+        reopened.close()
+    assert call_count == 1
+    database_dump = "\n".join(connection.iterdump())
+    assert sentinel not in database_dump
+
+    cancelled = ResearchRepository(connection).cancel_job(queued_job.job_id, now=now + timedelta(minutes=3))
+    assert cancelled.state is TaskState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_global_risk_pause_preserves_nested_budget_wait_checkpoint(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    waiting_job = _create_active_job(
+        connection,
+        "等待预算后遇到全局风险",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    _insert_historical_call(
+        connection,
+        job_id=waiting_job.job_id,
+        kind=NavigationKind.DETAIL,
+        sequence=1,
+        called_at=now - timedelta(seconds=1),
+    )
+    safety = SafetyRepository(connection)
+    waiting = safety.reserve(
+        waiting_job.job_id,
+        NavigationKind.DETAIL,
+        "nested-budget-wait",
+        expected_job_revision=waiting_job.revision,
+        now=now,
+    )
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at is not None
+
+    trigger_time = now + timedelta(seconds=31)
+    trigger_job = _create_active_job(connection, "另一个任务触发风险", now=trigger_time)
+    navigator = GuardedPlatformNavigator(safety)
+
+    async def risk_response() -> NavigationResponse[None]:
+        return NavigationResponse(value=None, evidence=ResponseEvidence(http_status=429))
+
+    with pytest.raises(RiskPausedError):
+        await navigator.execute(
+            job_id=trigger_job.job_id,
+            expected_job_revision=trigger_job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="risk-while-other-job-waits",
+            operation=risk_response,
+            now=trigger_time,
+        )
+
+    paused_waiting_job = ResearchRepository(connection).get_job(waiting_job.job_id)
+    assert paused_waiting_job is not None
+    assert paused_waiting_job.state is TaskState.PAUSED_RISK
+    assert paused_waiting_job.blocked_from_state is TaskState.COLLECTING_DETAILS
+    assert paused_waiting_job.resume_at == waiting.resume_at
+    assert paused_waiting_job.coverage_conclusion == "平台风险导致当前覆盖不完整。"
+    with pytest.raises(RiskPausedError):
+        safety.resume_waiting_job(
+            waiting_job.job_id,
+            expected_revision=paused_waiting_job.revision,
+            now=trigger_time + timedelta(hours=1),
+        )
+
+
+@pytest.mark.parametrize(
+    "business_code",
+    [
+        BusinessCode.USER_VALIDATE,
+        BusinessCode.RGV587,
+        BusinessCode.ILLEGAL_ACCESS,
+    ],
+)
+@pytest.mark.asyncio
+async def test_business_risk_persists_only_exact_whitelisted_details(
+    safety_database: tuple[sqlite3.Connection, Path],
+    business_code: BusinessCode,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, f"业务风控-{business_code.value}", now=now)
+    safety = SafetyRepository(connection)
+    navigator = GuardedPlatformNavigator(safety)
+    sentinel = f"RAW_MESSAGE_SECRET_{business_code.value}"
+    codes = extract_known_business_codes([f"{business_code.value}::{sentinel}"])
+
+    async def business_risk() -> NavigationResponse[str]:
+        return NavigationResponse(
+            value=sentinel,
+            evidence=ResponseEvidence(business_codes=codes),
+        )
+
+    with pytest.raises(RiskPausedError):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key=f"business-risk-{business_code.value}",
+            operation=business_risk,
+            now=now,
+        )
+
+    row = connection.execute("SELECT safe_details_json FROM risk_event").fetchone()
+    assert row is not None
+    details_object: object = json.loads(str(row["safe_details_json"]))
+    details = cast(dict[str, object], details_object)
+    assert details == {
+        "business_code": business_code.value,
+        "detector_id": DetectorId.EXACT_BUSINESS_CODE.value,
+        "event_kind": RiskKind.BUSINESS_RISK.value,
+        "navigation_kind": NavigationKind.SEARCH.value,
+    }
+    assert sentinel not in "\n".join(connection.iterdump())
+
+
+@pytest.mark.asyncio
+async def test_login_pause_only_clears_after_explicit_success_and_never_clears_risk(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, database_path = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "登录失效", now=now)
+    safety = SafetyRepository(connection)
+    navigator = GuardedPlatformNavigator(safety)
+    sentinel = "URL_QUERY_SECRET"
+
+    async def login_redirect() -> NavigationResponse[None]:
+        return NavigationResponse(
+            value=None,
+            evidence=ResponseEvidence(
+                login_route=login_route_from_url(
+                    f"https://passport.goofish.com/mini_login.htm?secret={sentinel}"
+                )
+            ),
+        )
+
+    with pytest.raises(LoginPausedError):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="login-expired",
+            operation=login_redirect,
+            now=now,
+        )
+    paused_job = ResearchRepository(connection).get_job(job.job_id)
+    assert paused_job is not None
+    assert paused_job.state is TaskState.PAUSED_LOGIN
+    assert paused_job.blocked_from_state is TaskState.COLLECTING_SEARCH
+    assert safety.get_pause_snapshot().login_paused is True
+    assert safety.get_pause_snapshot().risk_paused is False
+    with pytest.raises(RepositoryError, match="专用流程"):
+        ResearchRepository(connection).compare_and_set_job_state(
+            job.job_id,
+            expected_state=TaskState.PAUSED_LOGIN,
+            expected_revision=paused_job.revision,
+            target_state=TaskState.COLLECTING_SEARCH,
+        )
+
+    blocked_call_count = 0
+
+    async def must_not_run_before_login() -> NavigationResponse[None]:
+        nonlocal blocked_call_count
+        blocked_call_count += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    with pytest.raises(LoginPausedError):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=paused_job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="login-paused-same-process",
+            operation=must_not_run_before_login,
+            now=now + timedelta(seconds=31),
+        )
+    reopened = initialize_database(database_path)
+    try:
+        with pytest.raises(LoginPausedError):
+            await GuardedPlatformNavigator(SafetyRepository(reopened)).execute(
+                job_id=job.job_id,
+                expected_job_revision=paused_job.revision,
+                kind=NavigationKind.SEARCH,
+                operation_key="login-paused-after-restart",
+                operation=must_not_run_before_login,
+                now=now + timedelta(seconds=31),
+            )
+    finally:
+        reopened.close()
+    assert blocked_call_count == 0
+
+    persisted_states: list[str] = []
+
+    async def successful_login() -> NavigationResponse[str]:
+        return NavigationResponse(value="encrypted-state", evidence=ResponseEvidence())
+
+    budget_count_before_login = int(
+        connection.execute("SELECT count(*) FROM budget_event").fetchone()[0]
+    )
+    saved_state = await GuardedLoginNavigator(safety).execute(
+        operation_key="explicit-login-success",
+        operation=successful_login,
+        persist_success=persisted_states.append,
+        now=now + timedelta(minutes=1),
+    )
+    restored_job = ResearchRepository(connection).get_job(job.job_id)
+    assert saved_state == "encrypted-state"
+    assert persisted_states == ["encrypted-state"]
+    assert int(connection.execute("SELECT count(*) FROM budget_event").fetchone()[0]) == (
+        budget_count_before_login
+    )
+    assert restored_job is not None
+    assert restored_job.state is TaskState.COLLECTING_SEARCH
+    assert restored_job.blocked_from_state is None
+    assert safety.get_pause_snapshot().login_paused is False
+    assert safety.get_pause_snapshot().risk_paused is False
+    assert sentinel not in "\n".join(connection.iterdump())
+
+
+@pytest.mark.asyncio
+async def test_login_recovery_from_another_connection_preserves_nested_budget_wait(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, database_path = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    waiting_job = _create_active_job(
+        connection,
+        "登录暂停前等待预算",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    _insert_historical_call(
+        connection,
+        job_id=waiting_job.job_id,
+        kind=NavigationKind.DETAIL,
+        sequence=1,
+        called_at=now - timedelta(seconds=1),
+    )
+    safety = SafetyRepository(connection)
+    waiting = safety.reserve(
+        waiting_job.job_id,
+        NavigationKind.DETAIL,
+        "login-nested-wait",
+        expected_job_revision=waiting_job.revision,
+        now=now,
+    )
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at is not None
+
+    trigger_time = now + timedelta(seconds=31)
+    trigger_job = _create_active_job(connection, "另一任务登录失效", now=trigger_time)
+    navigator = GuardedPlatformNavigator(safety)
+
+    async def login_required() -> NavigationResponse[None]:
+        return NavigationResponse(
+            value=None,
+            evidence=ResponseEvidence(business_codes=(BusinessCode.SESSION_EXPIRED,)),
+        )
+
+    with pytest.raises(LoginPausedError):
+        await navigator.execute(
+            job_id=trigger_job.job_id,
+            expected_job_revision=trigger_job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="login-pause-while-other-job-waits",
+            operation=login_required,
+            now=trigger_time,
+        )
+
+    reopened = initialize_database(database_path)
+    try:
+        restarted_safety = SafetyRepository(reopened)
+
+        async def successful_relogin() -> NavigationResponse[str]:
+            return NavigationResponse(value="saved", evidence=ResponseEvidence())
+
+        assert await GuardedLoginNavigator(restarted_safety).execute(
+            operation_key="nested-wait-login-success",
+            operation=successful_relogin,
+            persist_success=lambda _value: None,
+            now=trigger_time,
+        ) == "saved"
+        restored_waiting = ResearchRepository(reopened).get_job(waiting_job.job_id)
+        assert restored_waiting is not None
+        assert restored_waiting.state is TaskState.WAITING_BUDGET
+        assert restored_waiting.blocked_from_state is TaskState.COLLECTING_DETAILS
+        assert restored_waiting.resume_at == waiting.resume_at
+        assert restored_waiting.pause_reason == "达到固定安全等待窗口"
+
+        resumed = restarted_safety.resume_waiting_job(
+            waiting_job.job_id,
+            expected_revision=restored_waiting.revision,
+            now=trigger_time,
+        )
+        assert resumed.state is TaskState.COLLECTING_DETAILS
+    finally:
+        reopened.close()
+
+
+def test_plain_budget_wait_survives_restart_and_resumes_only_at_deadline(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, database_path = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "普通预算等待重启恢复",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    _insert_historical_call(
+        connection,
+        job_id=job.job_id,
+        kind=NavigationKind.DETAIL,
+        sequence=1,
+        called_at=now - timedelta(seconds=1),
+    )
+    waiting = SafetyRepository(connection).reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        "plain-budget-wait",
+        expected_job_revision=job.revision,
+        now=now,
+    )
+    assert waiting.status is ReservationStatus.WAITING
+    assert waiting.resume_at is not None
+
+    reopened = initialize_database(database_path)
+    try:
+        restarted_safety = SafetyRepository(reopened)
+        restarted_job = ResearchRepository(reopened).get_job(job.job_id)
+        assert restarted_job is not None
+        assert restarted_job.state is TaskState.WAITING_BUDGET
+        assert restarted_job.blocked_from_state is TaskState.COLLECTING_DETAILS
+        assert restarted_job.resume_at == waiting.resume_at
+        with pytest.raises(BudgetWaitingError):
+            restarted_safety.resume_waiting_job(
+                job.job_id,
+                expected_revision=restarted_job.revision,
+                now=waiting.resume_at - timedelta(milliseconds=1),
+            )
+        resumed = restarted_safety.resume_waiting_job(
+            job.job_id,
+            expected_revision=restarted_job.revision,
+            now=waiting.resume_at,
+        )
+        assert resumed.state is TaskState.COLLECTING_DETAILS
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_transport_exception_is_redacted_and_counted_as_failed_call(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "传输异常",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    safety = SafetyRepository(connection)
+    navigator = GuardedPlatformNavigator(safety)
+    sentinel = "COOKIE_AND_RESPONSE_SECRET"
+
+    async def broken_transport() -> NavigationResponse[None]:
+        raise RuntimeError(sentinel)
+
+    with pytest.raises(PlatformNavigationError, match="原始异常已丢弃") as error:
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.DETAIL,
+            operation_key="transport-failed",
+            operation=broken_transport,
+            now=now,
+        )
+    assert sentinel not in str(error.value)
+    row = connection.execute(
+        "SELECT outcome, platform_called_at FROM budget_event WHERE reservation_id = 'transport-failed'"
+    ).fetchone()
+    assert row is not None
+    assert str(row["outcome"]) == ReservationOutcome.FAILED.value
+    assert row["platform_called_at"] is not None
+    assert sentinel not in "\n".join(connection.iterdump())
+
+
+@pytest.mark.asyncio
+async def test_malformed_transport_result_releases_inflight_and_fails_process_closed(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "畸形传输结果", now=now)
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    navigator = GuardedPlatformNavigator(safety)
+
+    async def malformed_transport() -> NavigationResponse[None]:
+        return cast(NavigationResponse[None], None)
+
+    with pytest.raises(SafetyStorageError, match="传输证据无效"):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="malformed-transport",
+            operation=malformed_transport,
+            now=now,
+        )
+
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'malformed-transport'"
+    ).fetchone()[0] == ReservationOutcome.FAILED.value
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+    next_job = _create_active_job(connection, "畸形后续任务", now=now)
+    with pytest.raises(SafetyStorageError, match="当前进程"):
+        SafetyRepository(connection, process_latch=process_latch).reserve(
+            next_job.job_id,
+            NavigationKind.SEARCH,
+            "after-malformed",
+            expected_job_revision=next_job.revision,
+            now=now + timedelta(seconds=31),
+        )
+
+
+def test_naive_times_are_rejected_and_no_risk_clear_api_is_exposed(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    aware_now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "时区检查", now=aware_now)
+    safety = SafetyRepository(connection)
+    with pytest.raises(SafetyInputError, match="时区"):
+        safety.reserve(
+            job.job_id,
+            NavigationKind.SEARCH,
+            "naive-time",
+            expected_job_revision=job.revision,
+            now=datetime(2026, 7, 11, 6, 0),
+        )
+    assert not hasattr(safety, "clear_risk")
+    assert not hasattr(safety, "resume_risk")
+    assert not hasattr(safety, "clear_login_pause_after_success")
+
+
+def test_session_owns_playwright_and_all_other_modules_use_guarded_navigation() -> None:
+    source_root = Path(__file__).parents[2] / "src" / "xianyu_shopping_assistant"
+    for path in source_root.rglob("*.py"):
+        if path.name == "session.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                assert all(not alias.name.startswith("playwright") for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module is None or not node.module.startswith("playwright")
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in {"goto", "reload", "go_back", "open_page"}

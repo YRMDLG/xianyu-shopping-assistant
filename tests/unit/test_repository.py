@@ -258,7 +258,7 @@ def test_job_and_candidate_cursors_traverse_complete_datasets(
 def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(
     repository: tuple[ResearchRepository, sqlite3.Connection, Path],
 ) -> None:
-    repo, _, _ = repository
+    repo, connection, _ = repository
     now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
     job = repo.create_or_reuse_job(ResearchRequest(original_keyword="检查点"), now=now).job
 
@@ -295,21 +295,33 @@ def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(
             expected_revision=job.revision,
             target_state=TaskState.COLLECTING_DETAILS,
         )
-    with pytest.raises(RepositoryError, match="状态已变化"):
+    with pytest.raises(RepositoryError, match="安全闸门"):
         repo.compare_and_set_job_state(
             job.job_id,
             expected_state=TaskState.COLLECTING_SEARCH,
             expected_revision=collecting.revision,
             target_state=TaskState.WAITING_BUDGET,
         )
-    paused = repo.compare_and_set_job_state(
-        job.job_id,
-        expected_state=TaskState.COLLECTING_SEARCH,
-        expected_revision=collecting.revision + 1,
-        target_state=TaskState.PAUSED_RISK,
-        pause_reason="检测到挑战页",
-        now=now + timedelta(minutes=1),
+    with pytest.raises(RepositoryError, match="安全闸门"):
+        repo.compare_and_set_job_state(
+            job.job_id,
+            expected_state=TaskState.COLLECTING_SEARCH,
+            expected_revision=collecting.revision + 1,
+            target_state=TaskState.PAUSED_RISK,
+            pause_reason="检测到挑战页",
+            now=now + timedelta(minutes=1),
+        )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'paused_risk', blocked_from_state = 'collecting_search',
+            pause_reason = '检测到挑战页', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (job.job_id,),
     )
+    paused = repo.get_job(job.job_id)
+    assert paused is not None
     assert paused.state is TaskState.PAUSED_RISK
     with pytest.raises(RepositoryError, match="诊断流程"):
         repo.compare_and_set_job_state(
@@ -321,6 +333,61 @@ def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(
     cancelled = repo.cancel_job(job.job_id, now=now + timedelta(minutes=2))
     assert cancelled.state is TaskState.CANCELLED
     assert cancelled.cancel_requested is True
+
+
+@pytest.mark.parametrize(
+    ("state", "blocked_from_state", "resume_offset"),
+    [
+        (TaskState.WAITING_BUDGET, "collecting_search", timedelta(hours=1)),
+        (TaskState.PAUSED_LOGIN, "queued", None),
+        (TaskState.PAUSED_RISK, "queued", None),
+        (TaskState.COLLECTING_DETAILS, None, None),
+        (TaskState.FAILED, None, None),
+        (TaskState.CANCELLED, None, None),
+    ],
+)
+def test_candidates_remain_local_readable_during_safety_managed_states(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+    state: TaskState,
+    blocked_from_state: str | None,
+    resume_offset: timedelta | None,
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword=f"暂停本地读取-{state.value}"),
+        now=now,
+    ).job
+    query_id = repo.get_query_checkpoints(job.job_id)[0].query_id
+    timestamp = now.isoformat(timespec="milliseconds")
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (f"item-{state.value}", timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', ?, ?)
+        """,
+        (job.job_id, f"item-{state.value}", query_id, timestamp, timestamp),
+    )
+    resume_at = None if resume_offset is None else (now + resume_offset).isoformat(timespec="milliseconds")
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = ?, blocked_from_state = ?, resume_at = ?, revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (state.value, blocked_from_state, resume_at, job.job_id),
+    )
+    budget_events_before = int(connection.execute("SELECT count(*) FROM budget_event").fetchone()[0])
+
+    page = repo.list_candidates(job.job_id)
+
+    assert page.total == 1
+    assert [candidate.item_id for candidate in page.items] == [f"item-{state.value}"]
+    assert int(connection.execute("SELECT count(*) FROM budget_event").fetchone()[0]) == budget_events_before
 
 
 def test_two_connections_cannot_commit_the_same_revision(tmp_path: Path) -> None:
@@ -485,6 +552,33 @@ def test_cleanup_removes_only_expired_terminal_data_and_never_marks_sold(
         job = repo.create_or_reuse_job(ResearchRequest(original_keyword=keyword), now=old_time).job
         if state is TaskState.CANCELLED:
             return repo.cancel_job(job.job_id, now=old_time).job_id
+        if state in {TaskState.WAITING_BUDGET, TaskState.PAUSED_LOGIN, TaskState.PAUSED_RISK}:
+            blocked_from_state = (
+                "collecting_search" if state is TaskState.WAITING_BUDGET else "queued"
+            )
+            resume_at = (
+                (old_time + timedelta(hours=1)).isoformat(timespec="milliseconds")
+                if state is TaskState.WAITING_BUDGET
+                else None
+            )
+            connection.execute(
+                """
+                UPDATE research_job
+                SET state = ?, blocked_from_state = ?, resume_at = ?, started_at = ?,
+                    updated_at = ?, pause_reason = '保留中的本地状态',
+                    revision = revision + 1
+                WHERE job_id = ?
+                """,
+                (
+                    state.value,
+                    blocked_from_state,
+                    resume_at,
+                    old_time.isoformat(timespec="milliseconds"),
+                    old_time.isoformat(timespec="milliseconds"),
+                    job.job_id,
+                ),
+            )
+            return job.job_id
         return repo.compare_and_set_job_state(
             job.job_id,
             expected_state=TaskState.QUEUED,

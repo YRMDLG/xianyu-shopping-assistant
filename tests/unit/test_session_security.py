@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import cast
@@ -13,6 +13,7 @@ from playwright.async_api import (
     BrowserContext,
     Page,
     Playwright,
+    Response,
     StorageState,
 )
 from playwright.async_api import (
@@ -23,6 +24,12 @@ from playwright.async_api import (
 )
 
 import xianyu_shopping_assistant.session as session_module
+from xianyu_shopping_assistant.safety import (
+    ChallengeMarker,
+    NavigationKind,
+    NavigationResponse,
+    ResponseEvidence,
+)
 from xianyu_shopping_assistant.session import (
     BrowserBackend,
     BrowserSessionError,
@@ -32,8 +39,10 @@ from xianyu_shopping_assistant.session import (
     LoginConfirmationError,
     LoginPageError,
     LoginRequiredError,
+    LoginSafetyNavigator,
     LoginState,
     LoginTimeoutError,
+    PlatformSafetyNavigator,
     PlaywrightChromeBackend,
     SessionPlatformError,
     SessionStateError,
@@ -236,19 +245,78 @@ def test_encrypted_store_failures_keep_old_ciphertext_and_remove_temp_files(
     assert "不应泄露" not in str(unprotect_error.value)
 
 
-class _FakePage:
-    def __init__(self, context: _FakeContext | None = None) -> None:
-        self.context = cast(BrowserContext, context)
-        self.goto_calls: list[tuple[str, dict[str, object]]] = []
+class _FakeRequest:
+    def __init__(self, resource_type: str) -> None:
+        self.resource_type = resource_type
 
-    async def goto(self, url: str, **kwargs: object) -> None:
+
+class _FakeResponse:
+    def __init__(self, status: int, frame: object, resource_type: str = "document") -> None:
+        self.status = status
+        self.frame = frame
+        self.request = _FakeRequest(resource_type)
+
+
+class _FakeVisibilityLocator:
+    def __init__(self, visible: bool) -> None:
+        self._visible = visible
+
+    @property
+    def first(self) -> _FakeVisibilityLocator:
+        return self
+
+    async def is_visible(self) -> bool:
+        return self._visible
+
+
+class _FakePage:
+    def __init__(
+        self,
+        context: _FakeContext | None = None,
+        target_status: int | None = None,
+        visible_selectors: frozenset[str] = frozenset(),
+    ) -> None:
+        self.context = cast(BrowserContext, context)
+        self.main_frame = object()
+        self.goto_calls: list[tuple[str, dict[str, object]]] = []
+        self.target_response = (
+            None
+            if target_status is None
+            else cast(Response, _FakeResponse(target_status, self.main_frame))
+        )
+        self.visible_selectors = set(visible_selectors)
+        self.response_listeners: list[Callable[[Response], None]] = []
+
+    async def goto(self, url: str, **kwargs: object) -> Response | None:
         self.goto_calls.append((url, kwargs))
+        return self.target_response
+
+    def locator(self, selector: str) -> _FakeVisibilityLocator:
+        return _FakeVisibilityLocator(selector in self.visible_selectors)
+
+    def on(self, event: str, handler: Callable[[Response], None]) -> None:
+        assert event == "response"
+        self.response_listeners.append(handler)
+
+    def remove_listener(self, event: str, handler: Callable[[Response], None]) -> None:
+        assert event == "response"
+        self.response_listeners.remove(handler)
+
+    def emit_response(self, status: int, *, resource_type: str = "document") -> None:
+        response = cast(Response, _FakeResponse(status, self.main_frame, resource_type))
+        for listener in tuple(self.response_listeners):
+            listener(response)
 
 
 class _FakeContext:
-    def __init__(self, state: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        state: Mapping[str, object],
+        target_status: int | None = None,
+        visible_selectors: frozenset[str] = frozenset(),
+    ) -> None:
         self.state = state
-        self.page = _FakePage(self)
+        self.page = _FakePage(self, target_status, visible_selectors)
         self.storage_state_calls: list[dict[str, object]] = []
         self.closed = False
 
@@ -314,8 +382,10 @@ def _install_fake_playwright(
     state: Mapping[str, object],
     *,
     launch_error: PlaywrightError | None = None,
+    target_status: int | None = None,
+    visible_selectors: frozenset[str] = frozenset(),
 ) -> tuple[_FakeContext, _FakeBrowser, _FakeChromium, _FakePlaywrightManager]:
-    context = _FakeContext(state)
+    context = _FakeContext(state, target_status, visible_selectors)
     browser = _FakeBrowser(context)
     chromium = _FakeChromium(browser, launch_error)
     manager = _FakePlaywrightManager(_FakePlaywright(chromium))
@@ -345,7 +415,8 @@ async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_st
     context, browser, chromium, manager = _install_fake_playwright(monkeypatch, _valid_state("browser"))
     backend = PlaywrightChromeBackend(login_probe=_successful_probe)
 
-    captured = await backend.capture_login_state(timeout_seconds=3)
+    captured_response = await backend.capture_login_state(timeout_seconds=3)
+    captured = captured_response.value
 
     assert chromium.launch_calls == [{"channel": "chrome", "headless": False}]
     assert browser.new_context_calls == [{}]
@@ -354,6 +425,7 @@ async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_st
     ]
     assert context.storage_state_calls == [{"indexed_db": False}]
     assert captured == StorageStateModel.from_mapping(_valid_state("browser"))
+    assert captured_response.evidence == ResponseEvidence()
     assert context.closed is True
     assert browser.closed is True
     assert manager.entered is True and manager.exited is True
@@ -362,6 +434,7 @@ async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_st
         monkeypatch,
         _valid_state("restored"),
     )
+    assert captured is not None
     async with backend.open_page(captured) as page:
         assert page is cast(Page, restored_context.page)
     assert restored_chromium.launch_calls == [{"channel": "chrome", "headless": False}]
@@ -371,6 +444,143 @@ async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_st
     assert restored_context.closed is True
     assert restored_browser.closed is True
     assert restored_manager.exited is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_status", [403, 429])
+async def test_playwright_backend_returns_target_risk_without_reading_login_state(
+    monkeypatch: pytest.MonkeyPatch,
+    target_status: int,
+) -> None:
+    probe_calls = 0
+
+    async def probe_must_not_run(page: Page, timeout_seconds: int) -> bool:
+        nonlocal probe_calls
+        del page, timeout_seconds
+        probe_calls += 1
+        return True
+
+    context, _, _, _ = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("target-risk"),
+        target_status=target_status,
+    )
+
+    response = await PlaywrightChromeBackend(login_probe=probe_must_not_run).capture_login_state(3)
+
+    assert response.value is None
+    assert response.evidence == ResponseEvidence(http_status=target_status)
+    assert probe_calls == 0
+    assert context.storage_state_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selector", "expected_marker"),
+    [
+        ("#baxia-dialog-content, div.baxia-dialog-mask", ChallengeMarker.BAXIA_DIALOG),
+        ("div.J_MIDDLEWARE_FRAME_WIDGET", ChallengeMarker.MIDDLEWARE_FRAME),
+    ],
+)
+async def test_playwright_backend_reports_only_visible_known_challenge_controls(
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+    expected_marker: ChallengeMarker,
+) -> None:
+    probe_calls = 0
+
+    async def probe_must_not_run(page: Page, timeout_seconds: int) -> bool:
+        nonlocal probe_calls
+        del page, timeout_seconds
+        probe_calls += 1
+        return True
+
+    context, _, _, _ = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("visible-challenge"),
+        target_status=200,
+        visible_selectors=frozenset({selector}),
+    )
+
+    response = await PlaywrightChromeBackend(login_probe=probe_must_not_run).capture_login_state(3)
+
+    assert response.value is None
+    assert response.evidence.visible_challenge is expected_marker
+    assert probe_calls == 0
+    assert context.storage_state_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("risk_kind", ["document_429", "visible_challenge"])
+async def test_playwright_backend_monitors_risk_throughout_qr_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    risk_kind: str,
+) -> None:
+    probe_started = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def waiting_probe(page: Page, timeout_seconds: int) -> bool:
+        del page, timeout_seconds
+        probe_started.set()
+        await probe_release.wait()
+        return True
+
+    context, _, _, _ = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("risk-during-wait"),
+        target_status=200,
+    )
+    monkeypatch.setattr(session_module, "LOGIN_RISK_POLL_SECONDS", 0.01)
+    capture_task = asyncio.create_task(
+        PlaywrightChromeBackend(login_probe=waiting_probe).capture_login_state(3)
+    )
+    await probe_started.wait()
+    if risk_kind == "document_429":
+        context.page.emit_response(429)
+    else:
+        context.page.visible_selectors.add("div.J_MIDDLEWARE_FRAME_WIDGET")
+
+    response = await asyncio.wait_for(capture_task, timeout=1)
+
+    assert response.value is None
+    if risk_kind == "document_429":
+        assert response.evidence == ResponseEvidence(http_status=429)
+    else:
+        assert response.evidence.visible_challenge is ChallengeMarker.MIDDLEWARE_FRAME
+    assert context.storage_state_calls == []
+    assert context.page.response_listeners == []
+
+
+@pytest.mark.asyncio
+async def test_playwright_backend_ignores_subresource_429_during_qr_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe_started = asyncio.Event()
+    probe_release = asyncio.Event()
+
+    async def waiting_probe(page: Page, timeout_seconds: int) -> bool:
+        del page, timeout_seconds
+        probe_started.set()
+        await probe_release.wait()
+        return True
+
+    context, _, _, _ = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("subresource-risk"),
+        target_status=200,
+    )
+    capture_task = asyncio.create_task(
+        PlaywrightChromeBackend(login_probe=waiting_probe).capture_login_state(3)
+    )
+    await probe_started.wait()
+    context.page.emit_response(429, resource_type="fetch")
+    probe_release.set()
+
+    response = await asyncio.wait_for(capture_task, timeout=1)
+
+    assert response.value == StorageStateModel.from_mapping(_valid_state("subresource-risk"))
+    assert response.evidence == ResponseEvidence(http_status=200)
+    assert context.page.response_listeners == []
 
 
 @pytest.mark.asyncio
@@ -488,18 +698,58 @@ class _FakeBackend:
         self.release: asyncio.Event | None = None
         self.page = cast(Page, object())
 
-    async def capture_login_state(self, _timeout_seconds: int) -> StorageStateModel:
+    async def capture_login_state(
+        self,
+        _timeout_seconds: int,
+    ) -> NavigationResponse[StorageStateModel | None]:
         self.capture_calls += 1
         if self.started is not None:
             self.started.set()
         if self.release is not None:
             await self.release.wait()
-        return self.state
+        return NavigationResponse(value=self.state, evidence=ResponseEvidence())
 
     @asynccontextmanager
     async def open_page(self, state: StorageStateModel) -> AsyncGenerator[Page, None]:
         self.open_states.append(state)
         yield self.page
+
+
+class _FakeLoginNavigator:
+    def __init__(self) -> None:
+        self.operation_keys: list[str] = []
+        self.persist_calls = 0
+
+    async def execute[T](
+        self,
+        *,
+        operation_key: str,
+        operation: Callable[[], Awaitable[NavigationResponse[T]]],
+        persist_success: Callable[[T], None],
+    ) -> T:
+        self.operation_keys.append(operation_key)
+        response = await operation()
+        persist_success(response.value)
+        self.persist_calls += 1
+        return response.value
+
+
+class _FakePlatformNavigator:
+    def __init__(self) -> None:
+        self.operation_keys: list[str] = []
+
+    async def execute[T](
+        self,
+        *,
+        job_id: str,
+        expected_job_revision: int,
+        kind: NavigationKind,
+        operation_key: str,
+        operation: Callable[[], Awaitable[NavigationResponse[T]]],
+    ) -> T:
+        del job_id, expected_job_revision, kind
+        self.operation_keys.append(operation_key)
+        return (await operation()).value
 
 
 @pytest.mark.asyncio
@@ -511,7 +761,14 @@ async def test_chrome_login_session_requires_confirmation_and_restores_only_encr
         _ReversingProtector(),
     )
     backend = _FakeBackend(StorageStateModel.from_mapping(_valid_state("manager")))
-    login = ChromeLoginSession(store, cast(BrowserBackend, backend))
+    navigator = _FakeLoginNavigator()
+    platform_navigator = _FakePlatformNavigator()
+    login = ChromeLoginSession(
+        store,
+        cast(BrowserBackend, backend),
+        cast(LoginSafetyNavigator, navigator),
+        cast(PlatformSafetyNavigator, platform_navigator),
+    )
 
     assert login.status() is LoginState.NOT_LOGGED_IN
     assert backend.capture_calls == 0
@@ -525,8 +782,22 @@ async def test_chrome_login_session_requires_confirmation_and_restores_only_encr
     assert result.state is LoginState.SAVED
     assert "登录" in result.message
     assert login.status() is LoginState.SAVED
-    async with login.authenticated_page() as page:
-        assert page is backend.page
+    assert navigator.persist_calls == 1
+    assert len(navigator.operation_keys) == 1
+    assert navigator.operation_keys[0].startswith("login-")
+
+    async def inspect_page(page: Page) -> NavigationResponse[Page]:
+        return NavigationResponse(value=page, evidence=ResponseEvidence())
+
+    page = await login.execute_authenticated(
+        job_id="a" * 32,
+        expected_job_revision=0,
+        kind=NavigationKind.SEARCH,
+        operation_key="guarded-page",
+        operation=inspect_page,
+    )
+    assert page is backend.page
+    assert platform_navigator.operation_keys == ["guarded-page"]
     assert backend.open_states == [backend.state]
 
 
@@ -541,11 +812,24 @@ async def test_chrome_login_session_rejects_missing_state_and_concurrent_login(
     backend = _FakeBackend(StorageStateModel.from_mapping(_valid_state("concurrent")))
     backend.started = asyncio.Event()
     backend.release = asyncio.Event()
-    login = ChromeLoginSession(store, cast(BrowserBackend, backend))
+    login = ChromeLoginSession(
+        store,
+        cast(BrowserBackend, backend),
+        cast(LoginSafetyNavigator, _FakeLoginNavigator()),
+        cast(PlatformSafetyNavigator, _FakePlatformNavigator()),
+    )
+
+    async def missing_state_operation(_page: Page) -> NavigationResponse[None]:
+        pytest.fail("缺少登录态时不应打开页面")
 
     with pytest.raises(LoginRequiredError):
-        async with login.authenticated_page():
-            pytest.fail("缺少登录态时不应打开页面")
+        await login.execute_authenticated(
+            job_id="b" * 32,
+            expected_job_revision=0,
+            kind=NavigationKind.SEARCH,
+            operation_key="missing-state",
+            operation=missing_state_operation,
+        )
 
     first_login = asyncio.create_task(login.open_login(confirm=True))
     await backend.started.wait()
@@ -566,12 +850,19 @@ async def test_login_save_failure_does_not_replace_previous_state(tmp_path: Path
     old_ciphertext = state_path.read_bytes()
     protector.fail_protect = True
     backend = _FakeBackend(StorageStateModel.from_mapping(_valid_state("new-login")))
-    login = ChromeLoginSession(store, cast(BrowserBackend, backend))
+    navigator = _FakeLoginNavigator()
+    login = ChromeLoginSession(
+        store,
+        cast(BrowserBackend, backend),
+        cast(LoginSafetyNavigator, navigator),
+        cast(PlatformSafetyNavigator, _FakePlatformNavigator()),
+    )
 
     with pytest.raises(SessionStateError, match="旧状态保持不变"):
         await login.open_login(confirm=True)
 
     assert state_path.read_bytes() == old_ciphertext
+    assert navigator.persist_calls == 0
 
 
 def test_session_source_contains_no_cookie_injection_profile_or_fingerprint_bypass() -> None:
@@ -590,3 +881,5 @@ def test_session_source_contains_no_cookie_injection_profile_or_fingerprint_bypa
     )
 
     assert all(fragment not in source for fragment in forbidden)
+    assert "def authenticated_page" not in source
+    assert "def execute_authenticated" in source
