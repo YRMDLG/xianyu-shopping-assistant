@@ -56,6 +56,188 @@ def connection(tmp_path: Path) -> Iterator[sqlite3.Connection]:
         database.close()
 
 
+@pytest.fixture
+def v3_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[sqlite3.Connection]:
+    """创建一个真实执行到 v3 后停止的旧数据库。"""
+    database_path = tmp_path / "legacy-v3.sqlite3"
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    database = open_database(database_path)
+    migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
+    try:
+        with monkeypatch.context() as migration_context:
+            migration_context.setattr(storage, "_MIGRATIONS", migrations[:3])
+            migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 3)
+            apply_migrations(database)
+        assert get_schema_version(database) == 3
+        assert [
+            int(row[0])
+            for row in database.execute("SELECT version FROM schema_migration ORDER BY version")
+        ] == [1, 2, 3]
+        yield database
+    finally:
+        database.close()
+
+
+_LEGACY_NOW = "2026-07-11T05:30:00+00:00"
+
+
+def _insert_v3_job(
+    database: sqlite3.Connection,
+    *,
+    job_id: str,
+    state: str,
+    coverage_state: str = "collecting",
+    blocked_from_state: str | None = None,
+    resume_at: str | None = None,
+) -> int:
+    database.execute(
+        """
+        INSERT INTO research_job(
+            job_id, normalized_request_hash, original_keyword, state, coverage_state,
+            created_at, updated_at, blocked_from_state, resume_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            job_id * 2,
+            f"旧任务-{job_id}",
+            state,
+            coverage_state,
+            _LEGACY_NOW,
+            _LEGACY_NOW,
+            blocked_from_state,
+            resume_at,
+        ),
+    )
+    query_state = "collecting" if state == "collecting_search" else "completed"
+    query_coverage = "collecting" if query_state == "collecting" else "complete"
+    query_id = database.execute(
+        """
+        INSERT INTO query_variant(
+            job_id, position, keyword, state, coverage_state, started_at, finished_at
+        ) VALUES (?, 1, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            f"旧关键词-{job_id}",
+            query_state,
+            query_coverage,
+            _LEGACY_NOW,
+            None if query_state == "collecting" else _LEGACY_NOW,
+        ),
+    ).lastrowid
+    assert query_id is not None
+    return query_id
+
+
+def _seed_v3_research_operation(
+    database: sqlite3.Connection,
+    *,
+    kind: str,
+    phase: str,
+) -> tuple[str, int]:
+    state_by_kind = {
+        "search": "collecting_search",
+        "detail": "collecting_details",
+        "seller": "enriching",
+    }
+    job_id = {"search": "4", "detail": "5", "seller": "6"}[kind] * 32
+    query_id = _insert_v3_job(
+        database,
+        job_id=job_id,
+        state=state_by_kind[kind],
+    )
+    platform_called_at = _LEGACY_NOW if phase == "platform_called" else None
+    budget_event_id = database.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES (?, ?, ?, ?, ?, ?, 0)
+        """,
+        (
+            f"legacy-{kind}-{phase}",
+            job_id,
+            kind,
+            _LEGACY_NOW,
+            platform_called_at,
+            phase,
+        ),
+    ).lastrowid
+    assert budget_event_id is not None
+
+    if kind == "detail":
+        database.execute(
+            "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            ("legacy-item", _LEGACY_NOW, _LEGACY_NOW),
+        )
+        database.execute(
+            """
+            INSERT INTO research_item(
+                job_id, item_id, first_query_id, relevance, first_seen_at, last_seen_at
+            ) VALUES (?, 'legacy-item', ?, 'relevant', ?, ?)
+            """,
+            (job_id, query_id, _LEGACY_NOW, _LEGACY_NOW),
+        )
+        database.execute(
+            """
+            INSERT INTO detail_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at
+            ) VALUES (?, 'legacy-item', ?, 1, ?, ?, ?)
+            """,
+            (
+                job_id,
+                budget_event_id,
+                "started" if phase == "platform_called" else "reserved",
+                _LEGACY_NOW,
+                platform_called_at,
+            ),
+        )
+    elif kind == "seller":
+        database.execute(
+            "INSERT INTO seller(seller_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            ("legacy-seller", _LEGACY_NOW, _LEGACY_NOW),
+        )
+        database.execute(
+            """
+            INSERT INTO seller_attempt(
+                job_id, seller_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at
+            ) VALUES (?, 'legacy-seller', ?, 1, ?, ?, ?)
+            """,
+            (
+                job_id,
+                budget_event_id,
+                "started" if phase == "platform_called" else "reserved",
+                _LEGACY_NOW,
+                platform_called_at,
+            ),
+        )
+
+    database.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = ?, active_operation_kind = ?,
+            active_operation_phase = ?, active_job_id = ?, active_acquired_at = ?,
+            active_called_at = ?
+        WHERE singleton_id = 1
+        """,
+        (
+            f"legacy-{kind}-{phase}",
+            kind,
+            phase,
+            job_id,
+            _LEGACY_NOW,
+            platform_called_at,
+        ),
+    )
+    return job_id, budget_event_id
+
+
 def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection: sqlite3.Connection) -> None:
     tables = {
         str(row[0])
@@ -75,7 +257,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 3
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 4
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
         for row in connection.execute(
@@ -86,6 +268,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         (1, "initial_research_schema", 64),
         (2, "add_job_revision", 64),
         (3, "add_persistent_safety_gates", 64),
+        (4, "add_worker_fencing_and_recovery_quarantine", 64),
     ]
     job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
     query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
@@ -98,7 +281,9 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     login_row = connection.execute(
         """
         SELECT singleton_id, login_paused, active_operation_id, active_operation_kind,
-               active_operation_phase, active_job_id, active_acquired_at, active_called_at
+               active_operation_phase, active_job_id, active_acquired_at, active_called_at,
+               active_worker_owner_id, active_fencing_token,
+               quarantine_until, quarantine_reason
         FROM platform_gate
         """
     ).fetchone()
@@ -113,6 +298,10 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
             "active_job_id",
             "active_acquired_at",
             "active_called_at",
+            "active_worker_owner_id",
+            "active_fencing_token",
+            "quarantine_until",
+            "quarantine_reason",
         )
     )
     indexes = {
@@ -154,7 +343,7 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 3
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
 
 
@@ -261,10 +450,862 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
             "legacy-reserved": "cancelled_without_call",
             "legacy-called": "failed",
         }
-        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 3
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 4
         assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
     finally:
         database.close()
+
+
+def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
+    v3_connection: sqlite3.Connection,
+) -> None:
+    budget_columns_before = {
+        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(budget_event)")
+    }
+    gate_columns_before = {
+        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")
+    }
+    assert {"worker_owner_id", "worker_fencing_token"}.isdisjoint(budget_columns_before)
+    assert {
+        "active_worker_owner_id",
+        "active_fencing_token",
+        "quarantine_until",
+        "quarantine_reason",
+    }.isdisjoint(gate_columns_before)
+
+    apply_migrations(v3_connection)
+
+    budget_columns_after = {
+        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(budget_event)")
+    }
+    gate_columns_after = {
+        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")
+    }
+    assert {"worker_owner_id", "worker_fencing_token"} <= budget_columns_after
+    assert {
+        "active_worker_owner_id",
+        "active_fencing_token",
+        "quarantine_until",
+        "quarantine_reason",
+    } <= gate_columns_after
+    assert get_schema_version(v3_connection) == 4
+    assert [
+        (int(row["version"]), str(row["name"]))
+        for row in v3_connection.execute(
+            "SELECT version, name FROM schema_migration ORDER BY version"
+        )
+    ] == [
+        (1, "initial_research_schema"),
+        (2, "add_job_revision"),
+        (3, "add_persistent_safety_gates"),
+        (4, "add_worker_fencing_and_recovery_quarantine"),
+    ]
+    apply_migrations(v3_connection)
+    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
+
+
+@pytest.mark.parametrize("kind", ["search", "detail", "seller"])
+@pytest.mark.parametrize("phase", ["reserved", "platform_called"])
+def test_v3_research_inflight_is_conservatively_settled(
+    v3_connection: sqlite3.Connection,
+    kind: str,
+    phase: str,
+) -> None:
+    job_id, budget_event_id = _seed_v3_research_operation(
+        v3_connection,
+        kind=kind,
+        phase=phase,
+    )
+
+    apply_migrations(v3_connection)
+
+    budget_row = v3_connection.execute(
+        """
+        SELECT outcome, worker_owner_id, worker_fencing_token
+        FROM budget_event WHERE budget_event_id = ?
+        """,
+        (budget_event_id,),
+    ).fetchone()
+    gate_row = v3_connection.execute(
+        """
+        SELECT active_operation_id, active_operation_kind, active_operation_phase,
+               active_job_id, active_acquired_at, active_called_at,
+               active_worker_owner_id, active_fencing_token,
+               quarantine_until, quarantine_reason
+        FROM platform_gate WHERE singleton_id = 1
+        """
+    ).fetchone()
+    job_row = v3_connection.execute(
+        """
+        SELECT state, coverage_state, coverage_conclusion, finished_at
+        FROM research_job WHERE job_id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    assert budget_row is not None
+    assert gate_row is not None
+    assert job_row is not None
+    expected_outcome = "failed" if phase == "platform_called" else "cancelled_without_call"
+    assert str(budget_row["outcome"]) == expected_outcome
+    assert budget_row["worker_owner_id"] is None
+    assert budget_row["worker_fencing_token"] is None
+    assert all(
+        gate_row[column] is None
+        for column in (
+            "active_operation_id",
+            "active_operation_kind",
+            "active_operation_phase",
+            "active_job_id",
+            "active_acquired_at",
+            "active_called_at",
+            "active_worker_owner_id",
+            "active_fencing_token",
+        )
+    )
+
+    if phase == "platform_called":
+        assert (str(job_row["state"]), str(job_row["coverage_state"])) == (
+            "partial",
+            "partial",
+        )
+        assert "结果未知且禁止自动重放" in str(job_row["coverage_conclusion"])
+        assert job_row["finished_at"] is not None
+        assert gate_row["quarantine_until"] is not None
+        assert str(gate_row["quarantine_reason"]) == "legacy_inflight_recovery"
+        quarantine_seconds = float(
+            v3_connection.execute(
+                """
+                SELECT (julianday(quarantine_until) - julianday(updated_at)) * 86400
+                FROM platform_gate WHERE singleton_id = 1
+                """
+            ).fetchone()[0]
+        )
+        assert 239 <= quarantine_seconds <= 241
+    else:
+        expected_state = {
+            "search": "collecting_search",
+            "detail": "collecting_details",
+            "seller": "enriching",
+        }[kind]
+        assert str(job_row["state"]) == expected_state
+        assert job_row["finished_at"] is None
+        assert gate_row["quarantine_until"] is None
+        assert gate_row["quarantine_reason"] is None
+
+    if kind == "search":
+        query_row = v3_connection.execute(
+            "SELECT state, coverage_state, stop_reason FROM query_variant WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        assert query_row is not None
+        if phase == "platform_called":
+            assert (
+                str(query_row["state"]),
+                str(query_row["coverage_state"]),
+                str(query_row["stop_reason"]),
+            ) == ("partial", "partial", "fetch_error")
+        else:
+            assert (str(query_row["state"]), str(query_row["coverage_state"])) == (
+                "collecting",
+                "collecting",
+            )
+            assert query_row["stop_reason"] is None
+    elif kind == "detail":
+        attempt_row = v3_connection.execute(
+            """
+            SELECT status, started_at, finished_at, error_code
+            FROM detail_attempt WHERE budget_event_id = ?
+            """,
+            (budget_event_id,),
+        ).fetchone()
+        assert attempt_row is not None
+        assert str(attempt_row["status"]) == (
+            "permanent_failure" if phase == "platform_called" else "cancelled"
+        )
+        assert attempt_row["started_at"] is not None
+        assert attempt_row["finished_at"] is not None
+        assert str(attempt_row["error_code"]) == (
+            "worker_crash_after_platform_call"
+            if phase == "platform_called"
+            else "worker_crash_before_platform_call"
+        )
+    else:
+        attempt_row = v3_connection.execute(
+            """
+            SELECT status, started_at, finished_at, error_code
+            FROM seller_attempt WHERE budget_event_id = ?
+            """,
+            (budget_event_id,),
+        ).fetchone()
+        assert attempt_row is not None
+        assert str(attempt_row["status"]) == (
+            "permanent_failure" if phase == "platform_called" else "cancelled"
+        )
+        assert attempt_row["started_at"] is not None
+        assert attempt_row["finished_at"] is not None
+        assert str(attempt_row["error_code"]) == (
+            "worker_crash_after_platform_call"
+            if phase == "platform_called"
+            else "worker_crash_before_platform_call"
+        )
+    assert tuple(v3_connection.execute("PRAGMA foreign_key_check")) == ()
+
+
+@pytest.mark.parametrize("phase", ["reserved", "platform_called"])
+def test_v3_orphan_inflight_is_settled_without_replay(
+    v3_connection: sqlite3.Connection,
+    phase: str,
+) -> None:
+    job_id = "a" * 32
+    _insert_v3_job(
+        v3_connection,
+        job_id=job_id,
+        state="collecting_details",
+    )
+    v3_connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES ('orphan-inflight', ?, 'detail', ?, ?, ?, 0)
+        """,
+        (
+            job_id,
+            _LEGACY_NOW,
+            _LEGACY_NOW if phase == "platform_called" else None,
+            phase,
+        ),
+    )
+
+    apply_migrations(v3_connection)
+
+    budget_row = v3_connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'orphan-inflight'"
+    ).fetchone()
+    job_row = v3_connection.execute(
+        "SELECT state, coverage_state, coverage_conclusion FROM research_job WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    gate_row = v3_connection.execute(
+        "SELECT quarantine_until, quarantine_reason FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    assert budget_row is not None
+    assert job_row is not None
+    assert gate_row is not None
+    if phase == "platform_called":
+        assert str(budget_row["outcome"]) == "failed"
+        assert (str(job_row["state"]), str(job_row["coverage_state"])) == (
+            "partial",
+            "partial",
+        )
+        assert "无法归属的已调用账本" in str(job_row["coverage_conclusion"])
+        assert gate_row["quarantine_until"] is not None
+        assert str(gate_row["quarantine_reason"]) == "legacy_inflight_recovery"
+    else:
+        assert str(budget_row["outcome"]) == "cancelled_without_call"
+        assert str(job_row["state"]) == "collecting_details"
+        assert job_row["coverage_conclusion"] is None
+        assert gate_row["quarantine_until"] is None
+        assert gate_row["quarantine_reason"] is None
+
+
+@pytest.mark.parametrize("kind", ["detail", "seller"])
+def test_v3_committed_success_checkpoint_wins_over_stale_platform_called_ledger(
+    v3_connection: sqlite3.Connection,
+    kind: str,
+) -> None:
+    job_id = ("1" if kind == "detail" else "2") * 32
+    query_id = _insert_v3_job(
+        v3_connection,
+        job_id=job_id,
+        state="collecting_details" if kind == "detail" else "enriching",
+    )
+    item_id = f"successful-{kind}-item"
+    v3_connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (item_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    v3_connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job_id, item_id, query_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+
+    seller_id: str | None = None
+    if kind == "seller":
+        seller_id = "successful-seller"
+        v3_connection.execute(
+            "INSERT INTO seller(seller_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            (seller_id, _LEGACY_NOW, _LEGACY_NOW),
+        )
+        detail_budget_id = v3_connection.execute(
+            """
+            INSERT INTO budget_event(
+                reservation_id, job_id, navigation_kind, reserved_at,
+                platform_called_at, outcome, job_revision
+            ) VALUES ('completed-detail-before-seller', ?, 'detail', ?, ?, 'completed', 0)
+            """,
+            (job_id, _LEGACY_NOW, _LEGACY_NOW),
+        ).lastrowid
+        assert detail_budget_id is not None
+        detail_attempt_id = v3_connection.execute(
+            """
+            INSERT INTO detail_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at, finished_at
+            ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+            """,
+            (
+                job_id,
+                item_id,
+                detail_budget_id,
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+            ),
+        ).lastrowid
+        assert detail_attempt_id is not None
+        v3_connection.execute(
+            """
+            INSERT INTO item_detail(
+                job_id, item_id, attempt_id, seller_id, collected_at,
+                title, price_cents, description, detail_snapshot_json
+            ) VALUES (?, ?, ?, ?, ?, '已提交详情', 10000, '已提交描述', '{}')
+            """,
+            (job_id, item_id, detail_attempt_id, seller_id, _LEGACY_NOW),
+        )
+        v3_connection.execute(
+            """
+            INSERT INTO candidate_enrichment(
+                job_id, item_id, shortlist_rank, seller_requested, seller_status,
+                requested_at, updated_at
+            ) VALUES (?, ?, 1, 1, 'succeeded', ?, ?)
+            """,
+            (job_id, item_id, _LEGACY_NOW, _LEGACY_NOW),
+        )
+
+    active_budget_id = v3_connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES (?, ?, ?, ?, ?, 'platform_called', 0)
+        """,
+        (
+            f"successful-{kind}-operation",
+            job_id,
+            kind,
+            _LEGACY_NOW,
+            _LEGACY_NOW,
+        ),
+    ).lastrowid
+    assert active_budget_id is not None
+
+    if kind == "detail":
+        active_attempt_id = v3_connection.execute(
+            """
+            INSERT INTO detail_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at, finished_at
+            ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+            """,
+            (
+                job_id,
+                item_id,
+                active_budget_id,
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+            ),
+        ).lastrowid
+        assert active_attempt_id is not None
+        v3_connection.execute(
+            """
+            INSERT INTO item_detail(
+                job_id, item_id, attempt_id, collected_at, title,
+                price_cents, description, detail_snapshot_json
+            ) VALUES (?, ?, ?, ?, '已提交详情', 10000, '已提交描述', '{}')
+            """,
+            (job_id, item_id, active_attempt_id, _LEGACY_NOW),
+        )
+    else:
+        assert seller_id is not None
+        active_attempt_id = v3_connection.execute(
+            """
+            INSERT INTO seller_attempt(
+                job_id, seller_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at, finished_at
+            ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+            """,
+            (
+                job_id,
+                seller_id,
+                active_budget_id,
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+            ),
+        ).lastrowid
+        assert active_attempt_id is not None
+        v3_connection.execute(
+            """
+            INSERT INTO seller_snapshot(
+                seller_attempt_id, job_id, seller_id, display_name,
+                public_metrics_json, collected_at
+            ) VALUES (?, ?, ?, '已提交卖家', '{}', ?)
+            """,
+            (active_attempt_id, job_id, seller_id, _LEGACY_NOW),
+        )
+
+    v3_connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = ?, active_operation_kind = ?,
+            active_operation_phase = 'platform_called', active_job_id = ?,
+            active_acquired_at = ?, active_called_at = ?
+        WHERE singleton_id = 1
+        """,
+        (
+            f"successful-{kind}-operation",
+            kind,
+            job_id,
+            _LEGACY_NOW,
+            _LEGACY_NOW,
+        ),
+    )
+
+    apply_migrations(v3_connection)
+
+    budget_row = v3_connection.execute(
+        "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+        (active_budget_id,),
+    ).fetchone()
+    job_row = v3_connection.execute(
+        "SELECT state, coverage_state, coverage_conclusion FROM research_job WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    assert budget_row is not None
+    assert job_row is not None
+    assert str(budget_row["outcome"]) == "completed"
+    assert (str(job_row["state"]), str(job_row["coverage_state"])) == (
+        "collecting_details" if kind == "detail" else "enriching",
+        "collecting",
+    )
+    assert job_row["coverage_conclusion"] is None
+
+    if kind == "detail":
+        attempt_row = v3_connection.execute(
+            """
+            SELECT status, error_code FROM detail_attempt WHERE attempt_id = ?
+            """,
+            (active_attempt_id,),
+        ).fetchone()
+        parent_row = v3_connection.execute(
+            "SELECT detail_status FROM research_item WHERE job_id = ? AND item_id = ?",
+            (job_id, item_id),
+        ).fetchone()
+        assert attempt_row is not None
+        assert parent_row is not None
+        assert (str(attempt_row["status"]), attempt_row["error_code"]) == (
+            "succeeded",
+            None,
+        )
+        assert str(parent_row["detail_status"]) == "succeeded"
+        assert v3_connection.execute(
+            "SELECT count(*) FROM item_detail WHERE attempt_id = ?",
+            (active_attempt_id,),
+        ).fetchone()[0] == 1
+    else:
+        attempt_row = v3_connection.execute(
+            "SELECT status, error_code FROM seller_attempt WHERE seller_attempt_id = ?",
+            (active_attempt_id,),
+        ).fetchone()
+        parent_row = v3_connection.execute(
+            "SELECT seller_status FROM candidate_enrichment WHERE job_id = ? AND item_id = ?",
+            (job_id, item_id),
+        ).fetchone()
+        assert attempt_row is not None
+        assert parent_row is not None
+        assert (str(attempt_row["status"]), attempt_row["error_code"]) == (
+            "succeeded",
+            None,
+        )
+        assert str(parent_row["seller_status"]) == "succeeded"
+        assert v3_connection.execute(
+            "SELECT count(*) FROM seller_snapshot WHERE seller_attempt_id = ?",
+            (active_attempt_id,),
+        ).fetchone()[0] == 1
+
+
+def test_v3_search_page_is_preserved_but_unknown_platform_call_stays_partial(
+    v3_connection: sqlite3.Connection,
+) -> None:
+    job_id = "3" * 32
+    query_id = _insert_v3_job(
+        v3_connection,
+        job_id=job_id,
+        state="collecting_search",
+    )
+    v3_connection.execute(
+        """
+        UPDATE query_variant
+        SET page_count = 1, raw_item_count = 2, unique_item_count = 2,
+            relevant_item_count = 1
+        WHERE query_id = ?
+        """,
+        (query_id,),
+    )
+    v3_connection.execute(
+        """
+        INSERT INTO search_page(
+            query_id, page_number, content_fingerprint, raw_item_count,
+            new_item_count, platform_item_count, source,
+            parsed_snapshot_json, fetched_at
+        ) VALUES (?, 1, ?, 2, 2, 100, 'network_response',
+                  '{"items":["已提交页面"]}', ?)
+        """,
+        (query_id, "9" * 64, _LEGACY_NOW),
+    )
+    v3_connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES ('search-after-page-checkpoint', ?, 'search', ?, ?, 'platform_called', 0)
+        """,
+        (job_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    v3_connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = 'search-after-page-checkpoint',
+            active_operation_kind = 'search',
+            active_operation_phase = 'platform_called', active_job_id = ?,
+            active_acquired_at = ?, active_called_at = ?
+        WHERE singleton_id = 1
+        """,
+        (job_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+
+    apply_migrations(v3_connection)
+
+    page_row = v3_connection.execute(
+        """
+        SELECT page_number, raw_item_count, new_item_count,
+               platform_item_count, parsed_snapshot_json
+        FROM search_page WHERE query_id = ?
+        """,
+        (query_id,),
+    ).fetchone()
+    query_row = v3_connection.execute(
+        """
+        SELECT state, coverage_state, page_count, raw_item_count,
+               unique_item_count, relevant_item_count, stop_reason
+        FROM query_variant WHERE query_id = ?
+        """,
+        (query_id,),
+    ).fetchone()
+    job_row = v3_connection.execute(
+        "SELECT state, coverage_state, coverage_conclusion FROM research_job WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    budget_row = v3_connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'search-after-page-checkpoint'"
+    ).fetchone()
+    assert page_row is not None
+    assert query_row is not None
+    assert job_row is not None
+    assert budget_row is not None
+    assert (
+        int(page_row["page_number"]),
+        int(page_row["raw_item_count"]),
+        int(page_row["new_item_count"]),
+        int(page_row["platform_item_count"]),
+        str(page_row["parsed_snapshot_json"]),
+    ) == (1, 2, 2, 100, '{"items":["已提交页面"]}')
+    assert (
+        str(query_row["state"]),
+        str(query_row["coverage_state"]),
+        int(query_row["page_count"]),
+        int(query_row["raw_item_count"]),
+        int(query_row["unique_item_count"]),
+        int(query_row["relevant_item_count"]),
+        str(query_row["stop_reason"]),
+    ) == ("partial", "partial", 1, 2, 2, 1, "fetch_error")
+    assert (str(job_row["state"]), str(job_row["coverage_state"])) == (
+        "partial",
+        "partial",
+    )
+    assert "结果未知且禁止自动重放" in str(job_row["coverage_conclusion"])
+    assert str(budget_row["outcome"]) == "failed"
+
+
+def test_v3_interrupted_login_pauses_only_active_jobs_and_preserves_nested_wait(
+    v3_connection: sqlite3.Connection,
+) -> None:
+    queued_job_id = "b" * 32
+    waiting_job_id = "c" * 32
+    completed_job_id = "d" * 32
+    _insert_v3_job(
+        v3_connection,
+        job_id=queued_job_id,
+        state="queued",
+        coverage_state="not_started",
+    )
+    _insert_v3_job(
+        v3_connection,
+        job_id=waiting_job_id,
+        state="waiting_budget",
+        blocked_from_state="collecting_details",
+        resume_at="2026-07-12T05:30:00+00:00",
+    )
+    _insert_v3_job(
+        v3_connection,
+        job_id=completed_job_id,
+        state="completed",
+        coverage_state="complete",
+    )
+    v3_connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = 'legacy-login', active_operation_kind = 'login',
+            active_operation_phase = 'platform_called', active_job_id = NULL,
+            active_acquired_at = ?, active_called_at = ?
+        WHERE singleton_id = 1
+        """,
+        (_LEGACY_NOW, _LEGACY_NOW),
+    )
+
+    apply_migrations(v3_connection)
+
+    gate_row = v3_connection.execute(
+        """
+        SELECT login_paused, reason_code, detected_at, cleared_at, clear_confirmation,
+               active_operation_id, active_operation_kind, active_operation_phase,
+               active_worker_owner_id, active_fencing_token,
+               quarantine_until, quarantine_reason
+        FROM platform_gate WHERE singleton_id = 1
+        """
+    ).fetchone()
+    assert gate_row is not None
+    assert (int(gate_row["login_paused"]), str(gate_row["reason_code"])) == (
+        1,
+        "login_operation_interrupted",
+    )
+    assert gate_row["detected_at"] is not None
+    assert gate_row["cleared_at"] is None
+    assert gate_row["clear_confirmation"] is None
+    assert all(
+        gate_row[column] is None
+        for column in (
+            "active_operation_id",
+            "active_operation_kind",
+            "active_operation_phase",
+            "active_worker_owner_id",
+            "active_fencing_token",
+        )
+    )
+    assert gate_row["quarantine_until"] is not None
+    assert str(gate_row["quarantine_reason"]) == "legacy_inflight_recovery"
+
+    queued_row = v3_connection.execute(
+        """
+        SELECT state, coverage_state, blocked_from_state, resume_at, coverage_conclusion
+        FROM research_job WHERE job_id = ?
+        """,
+        (queued_job_id,),
+    ).fetchone()
+    waiting_row = v3_connection.execute(
+        """
+        SELECT state, coverage_state, blocked_from_state, resume_at, coverage_conclusion
+        FROM research_job WHERE job_id = ?
+        """,
+        (waiting_job_id,),
+    ).fetchone()
+    completed_row = v3_connection.execute(
+        "SELECT state, coverage_state FROM research_job WHERE job_id = ?",
+        (completed_job_id,),
+    ).fetchone()
+    assert queued_row is not None
+    assert waiting_row is not None
+    assert completed_row is not None
+    assert (
+        str(queued_row["state"]),
+        str(queued_row["coverage_state"]),
+        str(queued_row["blocked_from_state"]),
+        queued_row["resume_at"],
+    ) == ("paused_login", "not_started", "queued", None)
+    assert "登录流程中断" in str(queued_row["coverage_conclusion"])
+    assert (
+        str(waiting_row["state"]),
+        str(waiting_row["coverage_state"]),
+        str(waiting_row["blocked_from_state"]),
+        str(waiting_row["resume_at"]),
+    ) == (
+        "paused_login",
+        "partial",
+        "collecting_details",
+        "2026-07-12T05:30:00+00:00",
+    )
+    assert "登录流程中断" in str(waiting_row["coverage_conclusion"])
+    assert (str(completed_row["state"]), str(completed_row["coverage_state"])) == (
+        "completed",
+        "complete",
+    )
+    assert v3_connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 0
+
+
+def test_worker_owner_and_fencing_token_are_coupled(connection: sqlite3.Connection) -> None:
+    job_id = "e" * 32
+    connection.execute(
+        """
+        INSERT INTO research_job(
+            job_id, normalized_request_hash, original_keyword, state, created_at, updated_at
+        ) VALUES (?, ?, 'worker 归属约束', 'collecting_search', ?, ?)
+        """,
+        (job_id, "f" * 64, _LEGACY_NOW, _LEGACY_NOW),
+    )
+
+    invalid_budget_pairs = (
+        ("owner-only", "worker-a", None),
+        ("token-only", None, 1),
+        ("zero-token", "worker-a", 0),
+        ("long-owner", "w" * 129, 1),
+    )
+    for reservation_id, owner_id, fencing_token in invalid_budget_pairs:
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                """
+                INSERT INTO budget_event(
+                    reservation_id, job_id, navigation_kind, reserved_at, outcome,
+                    worker_owner_id, worker_fencing_token
+                ) VALUES (?, ?, 'search', ?, 'completed', ?, ?)
+                """,
+                (
+                    reservation_id,
+                    job_id,
+                    _LEGACY_NOW,
+                    owner_id,
+                    fencing_token,
+                ),
+            )
+    connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at, outcome,
+            worker_owner_id, worker_fencing_token
+        ) VALUES ('valid-worker-pair', ?, 'search', ?, 'completed', 'worker-a', 7)
+        """,
+        (job_id, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at, outcome,
+            worker_owner_id, worker_fencing_token
+        ) VALUES ('owned-operation', ?, 'search', ?, 'reserved', 'worker-a', 7)
+        """,
+        (job_id, _LEGACY_NOW),
+    )
+
+    active_fields = """
+        active_operation_id = 'owned-operation', active_operation_kind = 'search',
+        active_operation_phase = 'reserved', active_job_id = ?,
+        active_acquired_at = ?, active_called_at = NULL
+    """
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            f"""
+            UPDATE platform_gate SET {active_fields},
+                active_worker_owner_id = 'worker-a', active_fencing_token = NULL
+            WHERE singleton_id = 1
+            """,
+            (job_id, _LEGACY_NOW),
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            f"""
+            UPDATE platform_gate SET {active_fields},
+                active_worker_owner_id = NULL, active_fencing_token = 7
+            WHERE singleton_id = 1
+            """,
+            (job_id, _LEGACY_NOW),
+        )
+    connection.execute(
+        f"""
+        UPDATE platform_gate SET {active_fields},
+            active_worker_owner_id = 'worker-a', active_fencing_token = 7
+        WHERE singleton_id = 1
+        """,
+        (job_id, _LEGACY_NOW),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "UPDATE platform_gate SET active_worker_owner_id = NULL WHERE singleton_id = 1"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "UPDATE platform_gate SET active_fencing_token = NULL WHERE singleton_id = 1"
+        )
+    row = connection.execute(
+        """
+        SELECT active_worker_owner_id, active_fencing_token
+        FROM platform_gate WHERE singleton_id = 1
+        """
+    ).fetchone()
+    assert row is not None
+    assert (str(row["active_worker_owner_id"]), int(row["active_fencing_token"])) == (
+        "worker-a",
+        7,
+    )
+
+
+def test_quarantine_time_and_reason_are_coupled(connection: sqlite3.Connection) -> None:
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "UPDATE platform_gate SET quarantine_until = ? WHERE singleton_id = 1",
+            (_LEGACY_NOW,),
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            """
+            UPDATE platform_gate SET quarantine_reason = 'worker_crash_after_platform_call'
+            WHERE singleton_id = 1
+            """
+        )
+
+    connection.execute(
+        """
+        UPDATE platform_gate
+        SET quarantine_until = ?, quarantine_reason = 'worker_crash_after_platform_call'
+        WHERE singleton_id = 1
+        """,
+        (_LEGACY_NOW,),
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "UPDATE platform_gate SET quarantine_until = NULL WHERE singleton_id = 1"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "UPDATE platform_gate SET quarantine_reason = NULL WHERE singleton_id = 1"
+        )
+    connection.execute(
+        """
+        UPDATE platform_gate SET quarantine_until = NULL, quarantine_reason = NULL
+        WHERE singleton_id = 1
+        """
+    )
+    row = connection.execute(
+        "SELECT quarantine_until, quarantine_reason FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    assert row is not None
+    assert row["quarantine_until"] is None
+    assert row["quarantine_reason"] is None
 
 
 def test_safety_checkpoint_columns_are_coupled_to_job_state(connection: sqlite3.Connection) -> None:
@@ -699,7 +1740,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
 
     migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
     broken = Migration(
-        version=4,
+        version=5,
         name="broken_migration",
         statements=(
             "CREATE TABLE must_rollback(value TEXT) STRICT",
@@ -707,7 +1748,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         ),
     )
     monkeypatch.setattr(storage, "_MIGRATIONS", (*migrations, broken))
-    monkeypatch.setattr(storage, "LATEST_SCHEMA_VERSION", 4)
+    monkeypatch.setattr(storage, "LATEST_SCHEMA_VERSION", 5)
 
     with pytest.raises(StorageError, match="已回滚"):
         apply_migrations(connection)
@@ -715,7 +1756,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
     assert connection.execute(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'must_rollback'"
     ).fetchone()[0] == 0
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 3
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -735,12 +1776,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [3, 3]
+    assert versions == [4, 4]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 3
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

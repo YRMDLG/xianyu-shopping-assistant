@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 from typing import Final
 
-LATEST_SCHEMA_VERSION: Final = 3
+LATEST_SCHEMA_VERSION: Final = 4
 
 
 class StorageError(RuntimeError):
@@ -663,6 +663,461 @@ _MIGRATIONS: Final = (
             CREATE INDEX budget_event_called_window
             ON budget_event(navigation_kind, platform_called_at)
             WHERE platform_called_at IS NOT NULL
+            """,
+        ),
+    ),
+    Migration(
+        version=4,
+        name="add_worker_fencing_and_recovery_quarantine",
+        statements=(
+            """
+            ALTER TABLE budget_event
+            ADD COLUMN worker_owner_id TEXT CHECK (
+                worker_owner_id IS NULL OR length(worker_owner_id) BETWEEN 1 AND 128
+            )
+            """,
+            """
+            ALTER TABLE budget_event
+            ADD COLUMN worker_fencing_token INTEGER CHECK (
+                (worker_owner_id IS NULL AND worker_fencing_token IS NULL)
+                OR (
+                    worker_owner_id IS NOT NULL
+                    AND worker_fencing_token IS NOT NULL
+                    AND worker_fencing_token >= 1
+                )
+            )
+            """,
+            """
+            ALTER TABLE platform_gate
+            ADD COLUMN active_worker_owner_id TEXT CHECK (
+                active_worker_owner_id IS NULL
+                OR length(active_worker_owner_id) BETWEEN 1 AND 128
+            )
+            """,
+            """
+            ALTER TABLE platform_gate
+            ADD COLUMN active_fencing_token INTEGER CHECK (
+                (active_worker_owner_id IS NULL AND active_fencing_token IS NULL)
+                OR (
+                    active_worker_owner_id IS NOT NULL
+                    AND active_fencing_token IS NOT NULL
+                    AND active_fencing_token >= 1
+                )
+            )
+            """,
+            """
+            ALTER TABLE platform_gate
+            ADD COLUMN quarantine_until TEXT
+            """,
+            """
+            ALTER TABLE platform_gate
+            ADD COLUMN quarantine_reason TEXT CHECK (
+                (quarantine_until IS NULL AND quarantine_reason IS NULL)
+                OR (quarantine_until IS NOT NULL AND quarantine_reason IS NOT NULL)
+            )
+            """,
+            """
+            UPDATE budget_event
+            SET outcome = 'completed'
+            WHERE outcome = 'platform_called'
+              AND navigation_kind = 'detail'
+              AND EXISTS (
+                    SELECT 1
+                    FROM detail_attempt a
+                    JOIN item_detail d ON d.attempt_id = a.attempt_id
+                    WHERE a.budget_event_id = budget_event.budget_event_id
+                      AND a.status = 'succeeded'
+                )
+            """,
+            """
+            UPDATE research_item
+            SET detail_status = 'succeeded'
+            WHERE EXISTS (
+                SELECT 1
+                FROM detail_attempt a
+                JOIN item_detail d ON d.attempt_id = a.attempt_id
+                JOIN budget_event b ON b.budget_event_id = a.budget_event_id
+                WHERE a.job_id = research_item.job_id
+                  AND a.item_id = research_item.item_id
+                  AND a.status = 'succeeded'
+                  AND b.outcome = 'completed'
+            )
+            """,
+            """
+            UPDATE budget_event
+            SET outcome = 'completed'
+            WHERE outcome = 'platform_called'
+              AND navigation_kind = 'seller'
+              AND EXISTS (
+                    SELECT 1
+                    FROM seller_attempt a
+                    JOIN seller_snapshot s ON s.seller_attempt_id = a.seller_attempt_id
+                    WHERE a.budget_event_id = budget_event.budget_event_id
+                      AND a.status = 'succeeded'
+                )
+            """,
+            """
+            UPDATE candidate_enrichment
+            SET seller_status = 'succeeded',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE seller_requested = 1
+              AND EXISTS (
+                    SELECT 1
+                    FROM item_detail d
+                    JOIN seller_attempt a
+                      ON a.job_id = d.job_id AND a.seller_id = d.seller_id
+                    JOIN seller_snapshot s ON s.seller_attempt_id = a.seller_attempt_id
+                    JOIN budget_event b ON b.budget_event_id = a.budget_event_id
+                    WHERE d.job_id = candidate_enrichment.job_id
+                      AND d.item_id = candidate_enrichment.item_id
+                      AND a.status = 'succeeded'
+                      AND b.outcome = 'completed'
+                )
+            """,
+            """
+            UPDATE platform_gate
+            SET quarantine_until = strftime(
+                    '%Y-%m-%dT%H:%M:%fZ', 'now', '+240 seconds'
+                ),
+                quarantine_reason = 'legacy_inflight_recovery',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE singleton_id = 1
+              AND (
+                  active_operation_kind = 'login'
+                  OR EXISTS (
+                      SELECT 1 FROM budget_event
+                      WHERE reservation_id = platform_gate.active_operation_id
+                        AND outcome = 'platform_called'
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM budget_event WHERE outcome = 'platform_called'
+                  )
+              )
+            """,
+            """
+            UPDATE detail_attempt
+            SET status = CASE
+                    WHEN (
+                        SELECT outcome FROM budget_event
+                        WHERE budget_event_id = detail_attempt.budget_event_id
+                    ) = 'platform_called' THEN 'permanent_failure'
+                    ELSE 'cancelled'
+                END,
+                started_at = COALESCE(started_at, reserved_at),
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                error_code = CASE
+                    WHEN (
+                        SELECT outcome FROM budget_event
+                        WHERE budget_event_id = detail_attempt.budget_event_id
+                    ) = 'platform_called' THEN 'worker_crash_after_platform_call'
+                    ELSE 'worker_crash_before_platform_call'
+                END
+            WHERE budget_event_id IN (
+                    SELECT budget_event_id FROM budget_event
+                    WHERE navigation_kind = 'detail'
+                      AND outcome IN ('reserved', 'platform_called')
+                )
+              AND status IN ('reserved', 'started', 'succeeded')
+            """,
+            """
+            UPDATE research_item
+            SET detail_status = CASE
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM detail_attempt a
+                        WHERE a.job_id = research_item.job_id
+                          AND a.item_id = research_item.item_id
+                          AND a.status = 'permanent_failure'
+                    ) THEN 'failed'
+                    ELSE 'pending'
+                END
+            WHERE EXISTS (
+                SELECT 1
+                FROM detail_attempt a
+                JOIN budget_event b ON b.budget_event_id = a.budget_event_id
+                WHERE a.job_id = research_item.job_id
+                  AND a.item_id = research_item.item_id
+                  AND b.outcome IN ('reserved', 'platform_called')
+            )
+              AND detail_status != 'not_applicable'
+            """,
+            """
+            UPDATE seller_attempt
+            SET status = CASE
+                    WHEN (
+                        SELECT outcome FROM budget_event
+                        WHERE budget_event_id = seller_attempt.budget_event_id
+                    ) = 'platform_called' THEN 'permanent_failure'
+                    ELSE 'cancelled'
+                END,
+                started_at = COALESCE(started_at, reserved_at),
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                error_code = CASE
+                    WHEN (
+                        SELECT outcome FROM budget_event
+                        WHERE budget_event_id = seller_attempt.budget_event_id
+                    ) = 'platform_called' THEN 'worker_crash_after_platform_call'
+                    ELSE 'worker_crash_before_platform_call'
+                END
+            WHERE budget_event_id IN (
+                    SELECT budget_event_id FROM budget_event
+                    WHERE navigation_kind = 'seller'
+                      AND outcome IN ('reserved', 'platform_called')
+                )
+              AND status IN ('reserved', 'started', 'succeeded')
+            """,
+            """
+            UPDATE candidate_enrichment
+            SET seller_status = CASE
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM item_detail d
+                        JOIN seller_attempt a
+                          ON a.job_id = d.job_id AND a.seller_id = d.seller_id
+                        WHERE d.job_id = candidate_enrichment.job_id
+                          AND d.item_id = candidate_enrichment.item_id
+                          AND a.status = 'permanent_failure'
+                    ) THEN 'failed'
+                    ELSE 'pending'
+                END,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE seller_requested = 1
+              AND seller_status IN ('pending', 'collecting')
+              AND EXISTS (
+                    SELECT 1
+                    FROM item_detail d
+                    JOIN seller_attempt a
+                      ON a.job_id = d.job_id AND a.seller_id = d.seller_id
+                    JOIN budget_event b ON b.budget_event_id = a.budget_event_id
+                    WHERE d.job_id = candidate_enrichment.job_id
+                      AND d.item_id = candidate_enrichment.item_id
+                      AND b.outcome IN ('reserved', 'platform_called')
+                )
+            """,
+            """
+            UPDATE query_variant
+            SET state = 'partial',
+                coverage_state = CASE
+                    WHEN coverage_state = 'not_started' THEN coverage_state ELSE 'partial'
+                END,
+                stop_reason = 'fetch_error',
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE job_id IN (
+                    SELECT DISTINCT job_id FROM budget_event
+                    WHERE navigation_kind = 'search'
+                      AND outcome = 'platform_called'
+                      AND job_id IS NOT NULL
+                )
+              AND state IN ('pending', 'collecting')
+            """,
+            """
+            UPDATE research_job
+            SET state = 'partial',
+                coverage_state = CASE
+                    WHEN coverage_state = 'not_started' THEN coverage_state ELSE 'partial'
+                END,
+                blocked_from_state = NULL, resume_at = NULL,
+                pause_reason = NULL,
+                coverage_conclusion = '旧进程在平台调用后中断，结果未知且禁止自动重放。',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE job_id = (
+                    SELECT active_job_id FROM platform_gate
+                    WHERE singleton_id = 1
+                      AND active_operation_kind IN ('search', 'detail', 'seller')
+                      AND active_operation_phase = 'platform_called'
+                      AND EXISTS (
+                          SELECT 1 FROM budget_event
+                          WHERE reservation_id = platform_gate.active_operation_id
+                            AND outcome = 'platform_called'
+                      )
+                )
+              AND state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+            """,
+            """
+            UPDATE research_job
+            SET state = CASE
+                    WHEN coverage_state = 'not_started' THEN 'failed' ELSE 'partial'
+                END,
+                coverage_state = CASE
+                    WHEN coverage_state = 'not_started' THEN 'not_started' ELSE 'partial'
+                END,
+                blocked_from_state = NULL, resume_at = NULL,
+                pause_reason = NULL,
+                coverage_conclusion = '旧进程存在无法归属的已调用账本，结果未知且禁止自动重放。',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE job_id IN (
+                    SELECT DISTINCT job_id FROM budget_event
+                    WHERE outcome = 'platform_called' AND job_id IS NOT NULL
+                )
+              AND state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+            """,
+            """
+            UPDATE platform_gate
+            SET login_paused = 1,
+                reason_code = 'login_operation_interrupted',
+                detected_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                cleared_at = NULL, clear_confirmation = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE singleton_id = 1 AND active_operation_kind = 'login'
+            """,
+            """
+            UPDATE research_job
+            SET blocked_from_state = CASE
+                    WHEN state = 'waiting_budget' THEN blocked_from_state ELSE state
+                END,
+                state = 'paused_login',
+                pause_reason = '扫码登录进程中断，需要重新明确扫码。',
+                resume_at = CASE WHEN state = 'waiting_budget' THEN resume_at ELSE NULL END,
+                coverage_state = CASE
+                    WHEN coverage_state = 'not_started' THEN coverage_state ELSE 'partial'
+                END,
+                coverage_conclusion = '登录流程中断导致当前覆盖不完整。',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                started_at = COALESCE(
+                    started_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                ),
+                revision = revision + 1
+            WHERE (
+                    SELECT active_operation_kind FROM platform_gate WHERE singleton_id = 1
+                ) = 'login'
+              AND state IN (
+                  'queued', 'collecting_search', 'collecting_details',
+                  'waiting_budget', 'awaiting_shortlist', 'enriching'
+              )
+            """,
+            """
+            UPDATE budget_event
+            SET outcome = 'cancelled_without_call'
+            WHERE outcome = 'reserved'
+            """,
+            """
+            UPDATE budget_event
+            SET outcome = 'failed'
+            WHERE outcome = 'platform_called'
+            """,
+            """
+            UPDATE platform_gate
+            SET active_operation_id = NULL, active_operation_kind = NULL,
+                active_operation_phase = NULL, active_job_id = NULL,
+                active_acquired_at = NULL, active_called_at = NULL,
+                active_worker_owner_id = NULL, active_fencing_token = NULL,
+                quarantine_until = CASE
+                    WHEN quarantine_reason = 'legacy_inflight_recovery' THEN strftime(
+                        '%Y-%m-%dT%H:%M:%fZ', 'now', '+240 seconds'
+                    )
+                    ELSE quarantine_until
+                END,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            WHERE singleton_id = 1
+              AND (
+                  active_operation_id IS NOT NULL
+                  OR quarantine_reason = 'legacy_inflight_recovery'
+              )
+            """,
+            """
+            CREATE TRIGGER platform_gate_fencing_shape_insert
+            BEFORE INSERT ON platform_gate
+            WHEN (
+                NEW.active_operation_id IS NULL
+                AND (NEW.active_worker_owner_id IS NOT NULL OR NEW.active_fencing_token IS NOT NULL)
+            ) OR (
+                NEW.active_operation_kind IN ('search', 'detail', 'seller')
+                AND EXISTS (SELECT 1 FROM worker_lease WHERE lease_name = 'platform')
+                AND (NEW.active_worker_owner_id IS NULL OR NEW.active_fencing_token IS NULL)
+            )
+            BEGIN
+                SELECT RAISE(ABORT, '平台活动槽的 worker fencing 形态无效');
+            END
+            """,
+            """
+            CREATE TRIGGER platform_gate_fencing_shape_update
+            BEFORE UPDATE ON platform_gate
+            WHEN (
+                NEW.active_operation_id IS NULL
+                AND (NEW.active_worker_owner_id IS NOT NULL OR NEW.active_fencing_token IS NOT NULL)
+            ) OR (
+                NEW.active_operation_kind IN ('search', 'detail', 'seller')
+                AND EXISTS (SELECT 1 FROM worker_lease WHERE lease_name = 'platform')
+                AND (NEW.active_worker_owner_id IS NULL OR NEW.active_fencing_token IS NULL)
+            )
+            BEGIN
+                SELECT RAISE(ABORT, '平台活动槽的 worker fencing 形态无效');
+            END
+            """,
+            """
+            CREATE TRIGGER platform_gate_ledger_match_update
+            BEFORE UPDATE OF active_operation_id, active_operation_kind,
+                active_operation_phase, active_job_id,
+                active_worker_owner_id, active_fencing_token
+            ON platform_gate
+            WHEN NEW.active_operation_kind IN ('search', 'detail', 'seller')
+              AND NEW.active_worker_owner_id IS NOT NULL
+              AND NOT EXISTS (
+                    SELECT 1 FROM budget_event b
+                    WHERE b.reservation_id = NEW.active_operation_id
+                      AND b.job_id = NEW.active_job_id
+                      AND b.navigation_kind = NEW.active_operation_kind
+                      AND b.outcome = NEW.active_operation_phase
+                      AND b.worker_owner_id = NEW.active_worker_owner_id
+                      AND b.worker_fencing_token = NEW.active_fencing_token
+                )
+            BEGIN
+                SELECT RAISE(ABORT, '平台活动槽与预算账本 fencing 不一致');
+            END
+            """,
+            """
+            CREATE TRIGGER budget_event_fencing_shape_insert
+            BEFORE INSERT ON budget_event
+            WHEN NEW.outcome IN ('reserved', 'platform_called')
+              AND EXISTS (SELECT 1 FROM worker_lease WHERE lease_name = 'platform')
+              AND (NEW.worker_owner_id IS NULL OR NEW.worker_fencing_token IS NULL)
+            BEGIN
+                SELECT RAISE(ABORT, '活动预算事件缺少 worker fencing');
+            END
+            """,
+            """
+            CREATE TRIGGER budget_event_fencing_shape_update
+            BEFORE UPDATE ON budget_event
+            WHEN NEW.outcome IN ('reserved', 'platform_called')
+              AND EXISTS (SELECT 1 FROM worker_lease WHERE lease_name = 'platform')
+              AND (NEW.worker_owner_id IS NULL OR NEW.worker_fencing_token IS NULL)
+            BEGIN
+                SELECT RAISE(ABORT, '活动预算事件缺少 worker fencing');
+            END
+            """,
+            """
+            CREATE TRIGGER budget_event_authorization_match
+            BEFORE UPDATE OF outcome ON budget_event
+            WHEN NEW.outcome = 'platform_called'
+              AND OLD.outcome = 'reserved'
+              AND NOT EXISTS (
+                    SELECT 1 FROM platform_gate g
+                    WHERE g.singleton_id = 1
+                      AND g.active_operation_id = NEW.reservation_id
+                      AND g.active_operation_phase = 'reserved'
+                      AND g.active_job_id = NEW.job_id
+                      AND g.active_operation_kind = NEW.navigation_kind
+                      AND (
+                            (
+                                NEW.worker_owner_id IS NULL
+                                AND NEW.worker_fencing_token IS NULL
+                                AND g.active_worker_owner_id IS NULL
+                                AND g.active_fencing_token IS NULL
+                            )
+                            OR (
+                                g.active_worker_owner_id = NEW.worker_owner_id
+                                AND g.active_fencing_token = NEW.worker_fencing_token
+                            )
+                          )
+                )
+            BEGIN
+                SELECT RAISE(ABORT, '平台调用授权与活动槽 fencing 不一致');
+            END
             """,
         ),
     ),

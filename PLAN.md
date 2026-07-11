@@ -137,9 +137,9 @@
 | 完成时间 | 2026-07-11 05:12:05 |
 | 备注 | pytest 通过 src 导入源码，Pyright 使用项目 `.runtime` 解析依赖；错误不保留内部 traceback 因果链，Phase 1 契约回归 12 passed；所有日志和用户错误使用中文 |
 
-## Phase 2: 持久任务与安全基础 [进行中]
+## Phase 2: 持久任务与安全基础 [已完成]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 建立本地数据、加密登录态、预算、风控和可恢复 worker
 
 ### Action 2.1: 实现配置、固定路径与脱敏日志 [✅]
@@ -212,19 +212,19 @@
 | 完成时间 | 2026-07-11 08:42:01 |
 | 备注 | 风控恢复不暴露为 MCP 工具；首轮第 3 次正式 Quick-check 为 39 passed/1 failed，原因是旧测试仍假设跨导航类型可零间隔调用，保留记录后按用户持续完成授权开启第二轮；第二轮正式 Quick-check 102 passed，全量 118 passed，Ruff 与定向严格 Pyright 通过。研究与扫码共享 SQLite 单飞；登录等待期间持续识别主框架 403/429 和可见挑战；DPAPI 保存成功后才清登录暂停；证据严格类型化；SQLite 安全写失败通过进程共享 latch 关闭全部仓库实例；v2 安全状态保守迁移且候选在等待、暂停、失败、取消时仍可本地读取。硬崩溃遗留活动槽由 Action 2.6 原子收敛 |
 
-### Action 2.6: 实现单例可恢复 Worker [⭕]
+### Action 2.6: 实现单例可恢复 Worker [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.5 |
 | 描述 | 使用 SQLite 事务租约、心跳和检查点运行一个后台 worker，支持取消、崩溃接管和预算到期恢复 |
 | 涉及文件 | `src/xianyu_shopping_assistant/worker.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_worker.py -q` |
 | 验证预期 | 不产生双 worker，重启不重复完成步骤，取消只改变本地任务状态 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 不注册 Windows 服务、不自启动 |
+| 完成时间 | 2026-07-11 13:22:52 |
+| 备注 | 不注册 Windows 服务、不自启动；正式 Quick-check 28 passed，Action 2.5 回归 117 passed，全量 161 passed，Ruff 与定向严格 Pyright 通过。SQLite 租约 45 秒、10 秒心跳与单调 fencing token 覆盖 reserve/authorize/checkpoint/风险/失败/取消；同 owner 也不能复用未过期租约。接管在同一事务收敛 reserved、未知 platform_called 与中断登录，后两者持久隔离 240 秒；已提交详情/卖家 checkpoint 不降级、不重放。长步骤独立心跳、空闲 supervisor、取消清理、扫码 240 秒边界、预算精确恢复、旧 worker 六类 mutation 和推进时钟均有双连接回归；最终只读安全审计未发现 P1/P2。真实 Windows 硬崩溃与断电仍由后续离线 E2E/安装验收覆盖 |
 
 ## Phase 3: 分层采集、分析与导出 [⭕]
 

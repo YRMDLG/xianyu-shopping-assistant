@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import json
 import os
+import sqlite3
 import stat
 import tempfile
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
@@ -40,6 +41,7 @@ from xianyu_shopping_assistant.safety import (
     ResponseEvidence,
     SafePlatformOperationError,
     SafetyRepository,
+    WorkerFenceIdentity,
 )
 
 GOOFISH_HOME_URL: Final = "https://www.goofish.com"
@@ -445,6 +447,7 @@ class PlatformSafetyNavigator(Protocol):
         kind: NavigationKind,
         operation_key: str,
         operation: Callable[[], Awaitable[NavigationResponse[T]]],
+        commit_success: Callable[[sqlite3.Connection, T], None] | None = None,
     ) -> T: ...
 
 
@@ -730,6 +733,7 @@ class ChromeLoginSession:
         kind: NavigationKind,
         operation_key: str,
         operation: Callable[[Page], Awaitable[NavigationResponse[T]]],
+        commit_success: Callable[[sqlite3.Connection, T], None] | None = None,
     ) -> T:
         """在唯一安全导航门面内恢复专用页面并执行一个类型化操作。"""
         state = self._store.load()
@@ -740,18 +744,28 @@ class ChromeLoginSession:
             async with self._backend.open_page(state) as page:
                 return await operation(page)
 
+        if commit_success is None:
+            return await self._platform_navigator.execute(
+                job_id=job_id,
+                expected_job_revision=expected_job_revision,
+                kind=kind,
+                operation_key=operation_key,
+                operation=run_with_page,
+            )
         return await self._platform_navigator.execute(
             job_id=job_id,
             expected_job_revision=expected_job_revision,
             kind=kind,
             operation_key=operation_key,
             operation=run_with_page,
+            commit_success=commit_success,
         )
 
 
 def create_chrome_login_session(
     config: AppConfig,
     safety_repository: SafetyRepository,
+    worker_fence: WorkerFenceIdentity | None = None,
 ) -> ChromeLoginSession:
     """使用固定运行路径和当前 Windows 用户 DPAPI 创建会话。"""
     store = EncryptedStorageStateStore(
@@ -762,7 +776,7 @@ def create_chrome_login_session(
         store,
         PlaywrightChromeBackend(),
         GuardedLoginNavigator(safety_repository),
-        GuardedPlatformNavigator(safety_repository),
+        GuardedPlatformNavigator(safety_repository, worker_fence),
     )
 
 

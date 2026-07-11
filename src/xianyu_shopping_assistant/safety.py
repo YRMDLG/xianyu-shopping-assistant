@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
 from threading import Event
-from typing import Final, cast
+from typing import Final, Protocol, cast
 from urllib.parse import urlsplit
 
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY, NavigationPolicy
@@ -19,6 +19,7 @@ from xianyu_shopping_assistant.models import TaskState
 _TWO_HOURS: Final = timedelta(hours=2)
 _ROLLING_DAY: Final = timedelta(hours=24)
 _RESERVATION_TTL: Final = timedelta(minutes=5)
+RESEARCH_TRANSPORT_TIMEOUT_SECONDS: Final = 120.0
 _RESERVATION_ID_MAX_LENGTH: Final = 128
 _LOGIN_OPERATION_KIND: Final = "login"
 _ACTIVE_PLATFORM_STATES: Final = frozenset(
@@ -43,6 +44,24 @@ _TERMINAL_STATES: Final = frozenset(
 
 class SafetyError(RuntimeError):
     """表示预算、暂停或平台外呼状态不允许继续。"""
+
+
+class WorkerLeaseLostError(SafetyError):
+    """表示 worker 已失去持久租约，旧执行者必须立即停止。"""
+
+
+class WorkerFenceIdentity(Protocol):
+    """安全闸门只依赖的最小 worker fencing 身份。"""
+
+    @property
+    def owner_id(self) -> str:
+        """返回当前 worker 的稳定进程身份。"""
+        ...
+
+    @property
+    def fencing_token(self) -> int:
+        """返回本次租约持有期的单调 fencing token。"""
+        ...
 
 
 class SafetyStorageError(SafetyError):
@@ -86,6 +105,14 @@ class BudgetWaitingError(SafetyError):
 
     def __init__(self, resume_at: datetime) -> None:
         super().__init__("已达到安全等待窗口，任务将在预算到期后恢复。")
+        self.resume_at = resume_at
+
+
+class PlatformRecoveryWaitingError(SafetyError):
+    """表示崩溃恢复隔离期尚未结束，任何平台外呼都必须等待。"""
+
+    def __init__(self, resume_at: datetime) -> None:
+        super().__init__("平台调用仍处于崩溃恢复隔离期，请等待隔离结束。")
         self.resume_at = resume_at
 
 
@@ -444,6 +471,7 @@ class SafetyRepository:
         reservation_id: str,
         *,
         expected_job_revision: int,
+        worker_fence: WorkerFenceIdentity | None = None,
         now: datetime | None = None,
     ) -> ReservationDecision:
         """在单个立即事务中检查全部预算并预留一个平台调用。"""
@@ -452,6 +480,10 @@ class SafetyRepository:
         _validate_identifier(reservation_id, "预留 ID")
         self._raise_if_process_blocked()
         with self._transaction():
+            if worker_fence is not None:
+                self._assert_worker_lease(worker_fence, current_time)
+            else:
+                self._assert_unfenced_research_allowed()
             self._raise_if_database_paused()
             job = self._connection.execute(
                 "SELECT * FROM research_job WHERE job_id = ?",
@@ -493,7 +525,9 @@ class SafetyRepository:
                         kind.value,
                         ReservationOutcome.RESERVED.value,
                         job_id=job_id,
+                        worker_fence=worker_fence,
                     )
+                    self._assert_event_worker_fence(existing, worker_fence)
                     return ReservationDecision(
                         status=ReservationStatus.GRANTED,
                         reservation_id=reservation_id,
@@ -553,19 +587,13 @@ class SafetyRepository:
                     job_revision=revision + 1,
                 )
 
-            self._acquire_active_operation(
-                reservation_id,
-                kind.value,
-                ReservationOutcome.RESERVED.value,
-                job_id=job_id,
-                acquired_at=current_time,
-            )
+            worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
             self._connection.execute(
                 """
                 INSERT INTO budget_event(
                     reservation_id, job_id, navigation_kind, units, reserved_at, outcome,
-                    job_revision
-                ) VALUES (?, ?, ?, 1, ?, 'reserved', ?)
+                    job_revision, worker_owner_id, worker_fencing_token
+                ) VALUES (?, ?, ?, 1, ?, 'reserved', ?, ?, ?)
                 """,
                 (
                     reservation_id,
@@ -573,7 +601,17 @@ class SafetyRepository:
                     kind.value,
                     _format_time(current_time),
                     revision,
+                    worker_owner_id,
+                    fencing_token,
                 ),
+            )
+            self._acquire_active_operation(
+                reservation_id,
+                kind.value,
+                ReservationOutcome.RESERVED.value,
+                job_id=job_id,
+                acquired_at=current_time,
+                worker_fence=worker_fence,
             )
             return ReservationDecision(
                 status=ReservationStatus.GRANTED,
@@ -586,6 +624,7 @@ class SafetyRepository:
         self,
         reservation_id: str,
         *,
+        worker_fence: WorkerFenceIdentity | None = None,
         now: datetime | None = None,
     ) -> None:
         """最终复检闸门；只有条件更新成功的调用方可以执行真实网络操作。"""
@@ -594,6 +633,10 @@ class SafetyRepository:
         self._raise_if_process_blocked()
         authorization_error: SafetyError | None = None
         with self._transaction():
+            if worker_fence is not None:
+                self._assert_worker_lease(worker_fence, current_time)
+            else:
+                self._assert_unfenced_research_allowed()
             self._raise_if_database_paused()
             event = self._connection.execute(
                 "SELECT * FROM budget_event WHERE reservation_id = ?",
@@ -603,11 +646,13 @@ class SafetyRepository:
                 raise SafetyInputError("平台调用预留不存在。")
             if str(event["outcome"]) != ReservationOutcome.RESERVED.value:
                 raise ReservationUsedError("平台调用授权已经使用，禁止重复外呼。")
+            self._assert_event_worker_fence(event, worker_fence)
             self._assert_active_operation(
                 reservation_id,
                 str(event["navigation_kind"]),
                 ReservationOutcome.RESERVED.value,
                 job_id=str(event["job_id"]),
+                worker_fence=worker_fence,
             )
             job = self._connection.execute(
                 "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
@@ -634,6 +679,7 @@ class SafetyRepository:
                 self._release_active_operation(
                     reservation_id,
                     expected_phase=ReservationOutcome.RESERVED.value,
+                    worker_fence=worker_fence,
                 )
                 authorization_error = ReservationUsedError(
                     "平台调用预留已过期或任务阶段已变化，预留已安全取消。"
@@ -649,17 +695,35 @@ class SafetyRepository:
                 )
                 if cursor.rowcount != 1:
                     raise ReservationUsedError("平台调用授权已经使用，禁止重复外呼。")
-                self._advance_active_operation(reservation_id, called_at=current_time)
+                self._advance_active_operation(
+                    reservation_id,
+                    called_at=current_time,
+                    worker_fence=worker_fence,
+                )
         if authorization_error is not None:
             raise authorization_error
 
-    def finish_call(self, reservation_id: str, outcome: CompletionOutcome) -> None:
+    def finish_call(
+        self,
+        reservation_id: str,
+        outcome: CompletionOutcome,
+        *,
+        worker_fence: WorkerFenceIdentity | None = None,
+        now: datetime | None = None,
+    ) -> None:
         """将已授权调用单向结束为 completed 或 failed。"""
+        current_time = _ensure_utc(now)
         _validate_identifier(reservation_id, "预留 ID")
         self._raise_if_process_failed_closed()
         with self._transaction():
+            if worker_fence is None:
+                self._assert_unfenced_research_allowed()
+            else:
+                self._assert_worker_lease(worker_fence, current_time)
+                if outcome is CompletionOutcome.COMPLETED:
+                    raise SafetyInputError("持租约的成功调用必须与领域检查点原子提交。")
             row = self._connection.execute(
-                "SELECT job_id, navigation_kind, outcome FROM budget_event WHERE reservation_id = ?",
+                "SELECT * FROM budget_event WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
@@ -669,11 +733,13 @@ class SafetyRepository:
                 return
             if current != ReservationOutcome.PLATFORM_CALLED.value:
                 raise ReservationUsedError("平台调用不处于可结束状态。")
+            self._assert_event_worker_fence(row, worker_fence)
             self._assert_active_operation(
                 reservation_id,
                 str(row["navigation_kind"]),
                 ReservationOutcome.PLATFORM_CALLED.value,
                 job_id=str(row["job_id"]),
+                worker_fence=worker_fence,
             )
             self._connection.execute(
                 "UPDATE budget_event SET outcome = ? WHERE reservation_id = ?",
@@ -682,15 +748,87 @@ class SafetyRepository:
             self._release_active_operation(
                 reservation_id,
                 expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
             )
 
-    def cancel_without_call(self, reservation_id: str) -> None:
-        """只允许释放尚未获得最终外呼授权的预留。"""
+    def complete_with_checkpoint(
+        self,
+        reservation_id: str,
+        checkpoint: Callable[[sqlite3.Connection], None],
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """将领域检查点、调用完成账本和活动槽释放原子提交。"""
+        current_time = _ensure_utc(now)
         _validate_identifier(reservation_id, "预留 ID")
         self._raise_if_process_failed_closed()
         with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            event = self._connection.execute(
+                "SELECT * FROM budget_event WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if event is None:
+                raise SafetyInputError("平台调用预留不存在。")
+            if str(event["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value:
+                raise ReservationUsedError("平台调用不处于可提交状态。")
+            self._assert_event_worker_fence(event, worker_fence)
+            self._assert_active_operation(
+                reservation_id,
+                str(event["navigation_kind"]),
+                ReservationOutcome.PLATFORM_CALLED.value,
+                job_id=str(event["job_id"]),
+                worker_fence=worker_fence,
+            )
+            job = self._connection.execute(
+                "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
+                (event["job_id"],),
+            ).fetchone()
+            kind = NavigationKind(str(event["navigation_kind"]))
+            if (
+                job is None
+                or bool(job["cancel_requested"])
+                or int(job["revision"]) != int(event["job_revision"])
+                or TaskState(str(job["state"])) is not _REQUIRED_JOB_STATE[kind]
+            ):
+                raise WorkerLeaseLostError("任务检查点已变化，旧 worker 禁止提交平台结果。")
+            checkpoint(self._connection)
+            self._assert_worker_lease(worker_fence, current_time)
+            cursor = self._connection.execute(
+                """
+                UPDATE budget_event SET outcome = 'completed'
+                WHERE reservation_id = ? AND outcome = 'platform_called'
+                  AND worker_owner_id = ? AND worker_fencing_token = ?
+                """,
+                (reservation_id, worker_fence.owner_id, worker_fence.fencing_token),
+            )
+            if cursor.rowcount != 1:
+                raise WorkerLeaseLostError("worker fencing 已变化，禁止提交平台结果。")
+            self._release_active_operation(
+                reservation_id,
+                expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
+            )
+
+    def cancel_without_call(
+        self,
+        reservation_id: str,
+        *,
+        worker_fence: WorkerFenceIdentity | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """只允许释放尚未获得最终外呼授权的预留。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(reservation_id, "预留 ID")
+        self._raise_if_process_failed_closed()
+        with self._transaction():
+            if worker_fence is None:
+                self._assert_unfenced_research_allowed()
+            else:
+                self._assert_worker_lease(worker_fence, current_time)
             row = self._connection.execute(
-                "SELECT job_id, navigation_kind, outcome FROM budget_event WHERE reservation_id = ?",
+                "SELECT * FROM budget_event WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
@@ -700,11 +838,13 @@ class SafetyRepository:
                 return
             if current != ReservationOutcome.RESERVED.value:
                 raise ReservationUsedError("已经发生的平台调用不能释放预算。")
+            self._assert_event_worker_fence(row, worker_fence)
             self._assert_active_operation(
                 reservation_id,
                 str(row["navigation_kind"]),
                 ReservationOutcome.RESERVED.value,
                 job_id=str(row["job_id"]),
+                worker_fence=worker_fence,
             )
             self._connection.execute(
                 """
@@ -716,6 +856,7 @@ class SafetyRepository:
             self._release_active_operation(
                 reservation_id,
                 expected_phase=ReservationOutcome.RESERVED.value,
+                worker_fence=worker_fence,
             )
 
     def trip_pause(
@@ -725,6 +866,7 @@ class SafetyRepository:
         kind: NavigationKind,
         signal: RiskSignal,
         *,
+        worker_fence: WorkerFenceIdentity | None = None,
         now: datetime | None = None,
     ) -> None:
         """原子持久化首次暂停、失败当前调用并取消所有未调用预留。"""
@@ -736,9 +878,13 @@ class SafetyRepository:
             self._process_risk_paused = True
         timestamp = _format_time(current_time)
         with self._trip_failure_guard(), self._transaction():
+            if worker_fence is None:
+                self._assert_unfenced_research_allowed()
+            else:
+                self._assert_worker_lease(worker_fence, current_time)
             event = self._connection.execute(
                 """
-                SELECT job_id, navigation_kind, outcome FROM budget_event
+                SELECT * FROM budget_event
                 WHERE reservation_id = ?
                 """,
                 (reservation_id,),
@@ -750,11 +896,13 @@ class SafetyRepository:
                 or str(event["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value
             ):
                 raise SafetyInputError("风险信号没有对应的已授权平台调用。")
+            self._assert_event_worker_fence(event, worker_fence)
             self._assert_active_operation(
                 reservation_id,
                 kind.value,
                 ReservationOutcome.PLATFORM_CALLED.value,
                 job_id=job_id,
+                worker_fence=worker_fence,
             )
 
             if signal.kind is RiskKind.LOGIN_REQUIRED:
@@ -814,6 +962,7 @@ class SafetyRepository:
             self._release_active_operation(
                 reservation_id,
                 expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
             )
             placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
             pausable_values = tuple(state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str))
@@ -855,6 +1004,9 @@ class SafetyRepository:
         if self._process_risk_paused:
             raise RiskPausedError("平台风控已暂停，doctor 确认前不能打开登录页面。")
         with self._transaction():
+            quarantine_until = self._quarantine_until()
+            if quarantine_until is not None and current_time < quarantine_until:
+                raise PlatformRecoveryWaitingError(quarantine_until)
             risk_row = self._connection.execute(
                 "SELECT paused FROM risk_state WHERE singleton_id = 1"
             ).fetchone()
@@ -1040,9 +1192,18 @@ class SafetyRepository:
                 (timestamp, timestamp, *pausable_values),
             )
 
-    def fail_closed_authorized_call(self, operation_id: str, *, login: bool) -> None:
+    def fail_closed_authorized_call(
+        self,
+        operation_id: str,
+        *,
+        login: bool,
+        worker_fence: WorkerFenceIdentity | None = None,
+        now: datetime | None = None,
+    ) -> None:
         """收敛畸形传输结果并不可逆关闭当前进程的平台执行器。"""
+        current_time = _ensure_utc(now)
         _validate_identifier(operation_id, "平台操作 ID")
+        stale_fence = False
         try:
             with self._transaction():
                 if login:
@@ -1051,22 +1212,29 @@ class SafetyRepository:
                         _LOGIN_OPERATION_KIND,
                         ReservationOutcome.PLATFORM_CALLED.value,
                         job_id=None,
+                        worker_fence=None,
                     )
                 else:
+                    if worker_fence is None:
+                        self._assert_unfenced_research_allowed()
+                    else:
+                        self._assert_worker_lease(worker_fence, current_time)
                     event = self._connection.execute(
                         """
-                        SELECT job_id, navigation_kind, outcome FROM budget_event
+                        SELECT * FROM budget_event
                         WHERE reservation_id = ?
                         """,
                         (operation_id,),
                     ).fetchone()
                     if event is None or str(event["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value:
                         raise SafetyStorageError("畸形结果没有匹配的已授权平台调用。")
+                    self._assert_event_worker_fence(event, worker_fence)
                     self._assert_active_operation(
                         operation_id,
                         str(event["navigation_kind"]),
                         ReservationOutcome.PLATFORM_CALLED.value,
                         job_id=str(event["job_id"]),
+                        worker_fence=worker_fence,
                     )
                     self._connection.execute(
                         """
@@ -1078,22 +1246,35 @@ class SafetyRepository:
                 self._release_active_operation(
                     operation_id,
                     expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                    worker_fence=None if login else worker_fence,
                 )
+        except WorkerLeaseLostError:
+            stale_fence = True
+            raise
         finally:
-            self._process_latch.trip()
+            if not stale_fence:
+                self._process_latch.trip()
 
     def resume_waiting_job(
         self,
         job_id: str,
         *,
         expected_revision: int,
+        worker_fence: WorkerFenceIdentity | None = None,
         now: datetime | None = None,
     ) -> ResumeResult:
         """仅在固定 resume_at 到期后恢复预算等待任务。"""
         current_time = _ensure_utc(now)
         self._raise_if_process_blocked()
         with self._transaction():
+            if worker_fence is not None:
+                self._assert_worker_lease(worker_fence, current_time)
+            else:
+                self._assert_unfenced_research_allowed()
             self._raise_if_database_paused()
+            quarantine_until = self._quarantine_until()
+            if quarantine_until is not None and current_time < quarantine_until:
+                raise PlatformRecoveryWaitingError(quarantine_until)
             row = self._connection.execute(
                 "SELECT * FROM research_job WHERE job_id = ?",
                 (job_id,),
@@ -1157,15 +1338,18 @@ class SafetyRepository:
         job_id: str | None,
         acquired_at: datetime,
         called_at: datetime | None = None,
+        worker_fence: WorkerFenceIdentity | None = None,
     ) -> None:
         acquired_timestamp = _format_time(acquired_at)
         called_timestamp = None if called_at is None else _format_time(called_at)
+        worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
         cursor = self._connection.execute(
             """
             UPDATE platform_gate
             SET active_operation_id = ?, active_operation_kind = ?,
                 active_operation_phase = ?, active_job_id = ?, active_acquired_at = ?,
-                active_called_at = ?, updated_at = ?
+                active_called_at = ?, active_worker_owner_id = ?, active_fencing_token = ?,
+                updated_at = ?
             WHERE singleton_id = 1 AND active_operation_id IS NULL
             """,
             (
@@ -1175,6 +1359,8 @@ class SafetyRepository:
                 job_id,
                 acquired_timestamp,
                 called_timestamp,
+                worker_owner_id,
+                fencing_token,
                 acquired_timestamp,
             ),
         )
@@ -1194,11 +1380,12 @@ class SafetyRepository:
         phase: str,
         *,
         job_id: str | None,
+        worker_fence: WorkerFenceIdentity | None = None,
     ) -> None:
         gate = self._connection.execute(
             """
             SELECT active_operation_id, active_operation_kind, active_operation_phase,
-                   active_job_id
+                   active_job_id, active_worker_owner_id, active_fencing_token
             FROM platform_gate WHERE singleton_id = 1
             """
         ).fetchone()
@@ -1213,36 +1400,137 @@ class SafetyRepository:
             or stored_job_id != job_id
         ):
             raise SafetyStorageError("平台单飞闸门与调用账本不一致，当前进程已停止外呼。")
+        self._assert_stored_worker_fence(
+            gate["active_worker_owner_id"],
+            gate["active_fencing_token"],
+            worker_fence,
+        )
 
-    def _advance_active_operation(self, operation_id: str, *, called_at: datetime) -> None:
+    def _advance_active_operation(
+        self,
+        operation_id: str,
+        *,
+        called_at: datetime,
+        worker_fence: WorkerFenceIdentity | None = None,
+    ) -> None:
         timestamp = _format_time(called_at)
+        worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
         cursor = self._connection.execute(
             """
             UPDATE platform_gate
             SET active_operation_phase = 'platform_called', active_called_at = ?, updated_at = ?
             WHERE singleton_id = 1 AND active_operation_id = ?
               AND active_operation_phase = 'reserved'
+              AND (
+                    (? IS NULL AND active_worker_owner_id IS NULL AND active_fencing_token IS NULL)
+                    OR (active_worker_owner_id = ? AND active_fencing_token = ?)
+                  )
             """,
-            (timestamp, timestamp, operation_id),
+            (
+                timestamp,
+                timestamp,
+                operation_id,
+                worker_owner_id,
+                worker_owner_id,
+                fencing_token,
+            ),
         )
         if cursor.rowcount != 1:
             raise SafetyStorageError("平台单飞闸门无法授权，当前进程已停止外呼。")
 
-    def _release_active_operation(self, operation_id: str, *, expected_phase: str) -> None:
+    def _release_active_operation(
+        self,
+        operation_id: str,
+        *,
+        expected_phase: str,
+        worker_fence: WorkerFenceIdentity | None = None,
+    ) -> None:
+        worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
         cursor = self._connection.execute(
             """
             UPDATE platform_gate
             SET active_operation_id = NULL, active_operation_kind = NULL,
                 active_operation_phase = NULL, active_job_id = NULL,
                 active_acquired_at = NULL, active_called_at = NULL,
+                active_worker_owner_id = NULL, active_fencing_token = NULL,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE singleton_id = 1 AND active_operation_id = ?
               AND active_operation_phase = ?
+              AND (
+                    (? IS NULL AND active_worker_owner_id IS NULL AND active_fencing_token IS NULL)
+                    OR (active_worker_owner_id = ? AND active_fencing_token = ?)
+                  )
             """,
-            (operation_id, expected_phase),
+            (
+                operation_id,
+                expected_phase,
+                worker_owner_id,
+                worker_owner_id,
+                fencing_token,
+            ),
         )
         if cursor.rowcount != 1:
             raise SafetyStorageError("平台单飞闸门无法释放，当前进程已停止外呼。")
+
+    def _assert_event_worker_fence(
+        self,
+        event: sqlite3.Row,
+        worker_fence: WorkerFenceIdentity | None,
+    ) -> None:
+        self._assert_stored_worker_fence(
+            event["worker_owner_id"],
+            event["worker_fencing_token"],
+            worker_fence,
+        )
+
+    def _assert_stored_worker_fence(
+        self,
+        stored_owner: object,
+        stored_token: object,
+        worker_fence: WorkerFenceIdentity | None,
+    ) -> None:
+        worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
+        normalized_owner = None if stored_owner is None else str(stored_owner)
+        if stored_token is not None and type(stored_token) is not int:
+            raise SafetyStorageError("持久 worker fencing token 类型无效。")
+        normalized_token = stored_token
+        if normalized_owner != worker_owner_id or normalized_token != fencing_token:
+            raise WorkerLeaseLostError("worker fencing 已变化，旧执行器必须立即停止。")
+
+    def _assert_worker_lease(
+        self,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime,
+    ) -> None:
+        worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
+        row = self._connection.execute(
+            """
+            SELECT owner_id, fencing_token, expires_at
+            FROM worker_lease WHERE lease_name = 'platform'
+            """
+        ).fetchone()
+        if (
+            row is None
+            or str(row["owner_id"]) != worker_owner_id
+            or int(row["fencing_token"]) != fencing_token
+            or _parse_time(str(row["expires_at"])) <= now
+        ):
+            raise WorkerLeaseLostError("worker 租约已过期或被接管，禁止继续平台操作。")
+
+    def _assert_unfenced_research_allowed(self) -> None:
+        row = self._connection.execute(
+            "SELECT 1 FROM worker_lease WHERE lease_name = 'platform'"
+        ).fetchone()
+        if row is not None:
+            raise WorkerLeaseLostError("worker 租约体系已启用，禁止无 fencing 的研究操作。")
+
+    def _quarantine_until(self) -> datetime | None:
+        row = self._connection.execute(
+            "SELECT quarantine_until FROM platform_gate WHERE singleton_id = 1"
+        ).fetchone()
+        if row is None:
+            raise SafetyStorageError("平台单飞闸门缺失，当前进程已停止平台外呼。")
+        return _parse_optional_time(row["quarantine_until"])
 
     def _calculate_ready_at(
         self,
@@ -1251,6 +1539,9 @@ class SafetyRepository:
         now: datetime,
     ) -> datetime:
         ready_times = [now]
+        quarantine_until = self._quarantine_until()
+        if quarantine_until is not None:
+            ready_times.append(quarantine_until)
         ready_times.append(
             self._window_ready_at(
                 kind,
@@ -1417,6 +1708,8 @@ class SafetyRepository:
     def _trip_failure_guard(self) -> Generator[None, None, None]:
         try:
             yield
+        except WorkerLeaseLostError:
+            raise
         except Exception:
             self._process_latch.trip()
             raise
@@ -1449,8 +1742,20 @@ class SafetyRepository:
 class GuardedPlatformNavigator:
     """唯一的预算授权、平台调用、分类与暂停编排门面。"""
 
-    def __init__(self, repository: SafetyRepository) -> None:
+    def __init__(
+        self,
+        repository: SafetyRepository,
+        worker_fence: WorkerFenceIdentity | None = None,
+        *,
+        operation_timeout_seconds: float = RESEARCH_TRANSPORT_TIMEOUT_SECONDS,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if operation_timeout_seconds <= 0:
+            raise SafetyInputError("平台传输超时必须大于零。")
         self._repository = repository
+        self._worker_fence = worker_fence
+        self._operation_timeout_seconds = operation_timeout_seconds
+        self._clock = clock or (lambda: datetime.now(UTC))
         self._platform_lock = asyncio.Lock()
 
     async def execute[T](
@@ -1461,16 +1766,21 @@ class GuardedPlatformNavigator:
         kind: NavigationKind,
         operation_key: str,
         operation: Callable[[], Awaitable[NavigationResponse[T]]],
+        commit_success: Callable[[sqlite3.Connection, T], None] | None = None,
         now: datetime | None = None,
     ) -> T:
         """持锁直到平台结果已完成记账或原子触发暂停。"""
+        if self._worker_fence is not None and commit_success is None:
+            raise SafetyInputError("持租约的平台调用必须提供原子检查点提交器。")
         async with self._platform_lock:
+            reserve_time = self._stage_time(now)
             decision = self._repository.reserve(
                 job_id,
                 kind,
                 operation_key,
                 expected_job_revision=expected_job_revision,
-                now=now,
+                worker_fence=self._worker_fence,
+                now=reserve_time,
             )
             if decision.status is ReservationStatus.WAITING:
                 if decision.resume_at is None:
@@ -1478,17 +1788,47 @@ class GuardedPlatformNavigator:
                 raise BudgetWaitingError(decision.resume_at)
             if decision.status is ReservationStatus.TASK_EXHAUSTED:
                 raise TaskNavigationLimitError("当前任务已达到卖家页面安全上限。")
-            self._repository.authorize_platform_call(operation_key, now=now)
+            self._repository.authorize_platform_call(
+                operation_key,
+                worker_fence=self._worker_fence,
+                now=self._stage_time(now),
+            )
             try:
-                raw_response = await operation()
+                async with asyncio.timeout(self._operation_timeout_seconds):
+                    raw_response = await operation()
             except asyncio.CancelledError:
-                self._repository.finish_call(operation_key, CompletionOutcome.FAILED)
+                if self._worker_fence is None:
+                    self._repository.finish_call(
+                        operation_key,
+                        CompletionOutcome.FAILED,
+                        now=self._stage_time(now),
+                    )
                 raise
+            except TimeoutError:
+                if self._worker_fence is None:
+                    self._repository.finish_call(
+                        operation_key,
+                        CompletionOutcome.FAILED,
+                        now=self._stage_time(now),
+                    )
+                raise PlatformNavigationError(
+                    "平台导航超过固定超时，调用结果未知且禁止自动重试。"
+                ) from None
             except SafetyInputError:
-                self._repository.fail_closed_authorized_call(operation_key, login=False)
+                self._repository.fail_closed_authorized_call(
+                    operation_key,
+                    login=False,
+                    worker_fence=self._worker_fence,
+                    now=self._stage_time(now),
+                )
                 raise SafetyStorageError("平台传输证据无效，当前进程已停止平台外呼。") from None
             except Exception:
-                self._repository.finish_call(operation_key, CompletionOutcome.FAILED)
+                self._repository.finish_call(
+                    operation_key,
+                    CompletionOutcome.FAILED,
+                    worker_fence=self._worker_fence,
+                    now=self._stage_time(now),
+                )
                 raise PlatformNavigationError("平台导航失败，原始异常已丢弃。") from None
 
             try:
@@ -1498,16 +1838,46 @@ class GuardedPlatformNavigator:
                 )
                 signal = classify_risk(response.evidence)
             except (SafetyInputError, TypeError):
-                self._repository.fail_closed_authorized_call(operation_key, login=False)
+                self._repository.fail_closed_authorized_call(
+                    operation_key,
+                    login=False,
+                    worker_fence=self._worker_fence,
+                    now=self._stage_time(now),
+                )
                 raise SafetyStorageError("平台传输证据无效，当前进程已停止平台外呼。") from None
 
             if signal is not None:
-                self._repository.trip_pause(job_id, operation_key, kind, signal, now=now)
+                self._repository.trip_pause(
+                    job_id,
+                    operation_key,
+                    kind,
+                    signal,
+                    worker_fence=self._worker_fence,
+                    now=self._stage_time(now),
+                )
                 if signal.kind is RiskKind.LOGIN_REQUIRED:
                     raise LoginPausedError("登录态失效，已持久暂停并停止后续平台外呼。")
                 raise RiskPausedError("检测到平台风险，已持久暂停并停止后续平台外呼。")
-            self._repository.finish_call(operation_key, CompletionOutcome.COMPLETED)
+            if self._worker_fence is None:
+                self._repository.finish_call(
+                    operation_key,
+                    CompletionOutcome.COMPLETED,
+                    now=self._stage_time(now),
+                )
+            else:
+                assert commit_success is not None
+                self._repository.complete_with_checkpoint(
+                    operation_key,
+                    lambda connection: commit_success(connection, response.value),
+                    worker_fence=self._worker_fence,
+                    now=self._stage_time(now),
+                )
             return response.value
+
+    def _stage_time(self, unfenced_time: datetime | None) -> datetime | None:
+        if self._worker_fence is None:
+            return unfenced_time
+        return _ensure_utc(self._clock())
 
 
 class GuardedLoginNavigator:
@@ -1649,6 +2019,24 @@ def _stable_interval_seconds(kind: NavigationKind, event_id: int, policy: Naviga
 def _validate_identifier(value: str, label: str) -> None:
     if not value or len(value) > _RESERVATION_ID_MAX_LENGTH:
         raise SafetyInputError(f"{label}为空或长度超过限制。")
+
+
+def _worker_fence_values(
+    worker_fence: WorkerFenceIdentity | None,
+) -> tuple[str | None, int | None]:
+    if worker_fence is None:
+        return None, None
+    owner_id = worker_fence.owner_id
+    fencing_token = worker_fence.fencing_token
+    if (
+        not owner_id
+        or len(owner_id) > 128
+        or owner_id.strip() != owner_id
+        or type(fencing_token) is not int
+        or fencing_token < 1
+    ):
+        raise SafetyInputError("worker fencing 身份无效。")
+    return owner_id, fencing_token
 
 
 def _ensure_utc(value: datetime | None) -> datetime:

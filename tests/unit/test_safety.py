@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import ast
+import asyncio
 import json
 import sqlite3
 from collections.abc import Callable, Iterator

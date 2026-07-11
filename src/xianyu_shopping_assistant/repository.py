@@ -359,6 +359,7 @@ class ResearchRepository:
                     SET active_operation_id = NULL, active_operation_kind = NULL,
                         active_operation_phase = NULL, active_job_id = NULL,
                         active_acquired_at = NULL, active_called_at = NULL,
+                        active_worker_owner_id = NULL, active_fencing_token = NULL,
                         updated_at = ?
                     WHERE singleton_id = 1 AND active_job_id = ?
                       AND active_operation_phase = 'reserved'
