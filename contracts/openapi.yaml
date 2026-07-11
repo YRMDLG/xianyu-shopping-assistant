@@ -91,25 +91,29 @@ paths:
                   example: 小米7sPRO12+256
                   description: 用户原始关键词，必须逐字保留并作为第一个查询
                 alias_keyword:
-                  type: string
+                  type: [string, "null"]
                   minLength: 1
                   maxLength: 120
+                  pattern: ".*\\S.*"
                   description: 可选的唯一规范化别名，不得替代第一个查询
                 requirement:
                   type: string
                   maxLength: 1000
                   description: 用户的购买偏好摘要，仅用于本地筛选和报告
                 min_price:
-                  type: number
+                  type: [number, "null"]
                   minimum: 0
+                  multipleOf: 0.01
                   description: 可选最低人民币价格
                 max_price:
-                  type: number
+                  type: [number, "null"]
                   minimum: 0
+                  multipleOf: 0.01
                   description: 可选最高人民币价格，必须不小于最低价格
                 region:
-                  type: string
+                  type: [string, "null"]
                   maxLength: 80
+                  pattern: ".*\\S.*"
                   description: 可选地区筛选文本
                 condition_terms:
                   type: array
@@ -190,7 +194,7 @@ paths:
               additionalProperties: false
               properties:
                 cursor:
-                  type: string
+                  type: [string, "null"]
                   minLength: 1
                   maxLength: 512
                   pattern: "^[A-Za-z0-9_-]{1,512}$"
@@ -250,7 +254,7 @@ paths:
                   pattern: "^[0-9a-f]{32}$"
                   description: 本地生成的研究任务 ID
                 cursor:
-                  type: string
+                  type: [string, "null"]
                   minLength: 1
                   maxLength: 512
                   pattern: "^[A-Za-z0-9_-]{1,512}$"
@@ -311,7 +315,7 @@ paths:
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
                   description: 最多 20 个需要补充公开卖家首屏画像的候选
                 image_candidate_ids:
-                  type: array
+                  type: [array, "null"]
                   minItems: 1
                   maxItems: 10
                   uniqueItems: true
@@ -694,8 +698,11 @@ components:
         - excluded_items
         - details_attempted
         - details_succeeded
+        - scored_items
         - sellers_attempted
         - sellers_succeeded
+        - images_attempted
+        - images_succeeded
       properties:
         raw_items: {type: integer, minimum: 0}
         unique_items: {type: integer, minimum: 0}
@@ -704,8 +711,11 @@ components:
         excluded_items: {type: integer, minimum: 0}
         details_attempted: {type: integer, minimum: 0}
         details_succeeded: {type: integer, minimum: 0}
+        scored_items: {type: integer, minimum: 0}
         sellers_attempted: {type: integer, minimum: 0}
         sellers_succeeded: {type: integer, minimum: 0}
+        images_attempted: {type: integer, minimum: 0}
+        images_succeeded: {type: integer, minimum: 0}
 
     ResearchProgress:
       type: object
@@ -774,18 +784,23 @@ components:
         - relevance
         - detail_status
         - score
+        - rank_position
+        - first_seen_at
+        - last_seen_at
         - risk_labels
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
-        title: {type: string}
-        price: {type: number, minimum: 0}
+        title: {type: [string, "null"], maxLength: 1000}
+        price:
+          type: [number, "null"]
+          minimum: 0
         item_url:
           type: [string, "null"]
           format: uri
           description: 从已采集商品记录生成的平台公开链接
-        region: {type: [string, "null"]}
-        condition: {type: [string, "null"]}
+        region: {type: [string, "null"], maxLength: 200}
+        condition: {type: [string, "null"], maxLength: 500}
         relevance:
           type: string
           enum: [relevant, uncertain, excluded]
@@ -793,10 +808,17 @@ components:
         detail_status:
           type: string
           enum: [pending, succeeded, failed, not_applicable]
-        score: {type: number}
+        score: {type: [number, "null"]}
+        rank_position: {type: [integer, "null"], minimum: 1}
+        first_seen_at: {type: string, format: date-time}
+        last_seen_at: {type: string, format: date-time}
         price_percentile: {type: [number, "null"], minimum: 0, maximum: 1}
         description_completeness: {type: [number, "null"], minimum: 0, maximum: 1}
-        seller_signal: {type: [number, "null"]}
+        seller_signal: {type: [string, "null"], maxLength: 1000}
+        score_components:
+          type: array
+          items:
+            $ref: "#/components/schemas/ScoreComponent"
         risk_labels:
           type: array
           uniqueItems: true
@@ -805,6 +827,20 @@ components:
           type: object
           additionalProperties:
             $ref: "#/components/schemas/EvidenceValue"
+
+    ScoreComponent:
+      type: object
+      additionalProperties: false
+      required: [name, value, raw_value, evidence_keys, reason]
+      properties:
+        name: {type: string}
+        value: {type: number}
+        raw_value: {type: number}
+        evidence_keys:
+          type: array
+          uniqueItems: true
+          items: {type: string}
+        reason: {type: string}
 
     CandidatePage:
       type: object
@@ -831,7 +867,7 @@ components:
       required: [seller_id, collected_at, public_metrics]
       properties:
         seller_id: {type: string}
-        display_name: {type: [string, "null"]}
+        display_name: {type: [string, "null"], maxLength: 200}
         collected_at: {type: string, format: date-time}
         public_metrics:
           type: object
@@ -844,16 +880,19 @@ components:
     CandidateDetail:
       type: object
       additionalProperties: false
-      required: [candidate_id, item_id, title, price, description, collected_at, images]
+      required: [candidate_id, item_id, title, price, description, collected_at, image_count, images]
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
-        title: {type: string}
+        title: {type: string, maxLength: 1000}
         price: {type: number, minimum: 0}
         original_price: {type: [number, "null"], minimum: 0}
-        description: {type: string}
-        condition: {type: [string, "null"]}
-        published_at: {type: [string, "null"], format: date-time}
+        description: {type: string, maxLength: 20000}
+        condition: {type: [string, "null"], maxLength: 500}
+        published_at:
+          type: [string, "null"]
+          maxLength: 200
+          description: 平台公开的发布时间文本；无法可靠规范化时保持原样
         collected_at: {type: string, format: date-time}
         interaction_metrics:
           type: object
@@ -866,8 +905,13 @@ components:
             - {type: "null"}
         images:
           type: array
+          maxItems: 5
           items:
             $ref: "#/components/schemas/ImageEvidence"
+        image_count:
+          type: integer
+          minimum: 0
+          description: 详情中已缓存的安全图片元数据总数；images 只返回前 5 项
 
     CandidateDetailsResult:
       type: object
@@ -935,7 +979,7 @@ components:
     PriceStatistics:
       type: object
       additionalProperties: false
-      required: [sample_size, minimum, q1, median, q3, maximum]
+      required: [sample_size, minimum, q1, median, q3, maximum, low_outlier_threshold]
       properties:
         sample_size: {type: integer, minimum: 0}
         minimum: {type: [number, "null"], minimum: 0}
@@ -943,6 +987,7 @@ components:
         median: {type: [number, "null"], minimum: 0}
         q3: {type: [number, "null"], minimum: 0}
         maximum: {type: [number, "null"], minimum: 0}
+        low_outlier_threshold: {type: [number, "null"]}
 
     ResearchReport:
       type: object
@@ -950,6 +995,7 @@ components:
       required:
         - job_id
         - state
+        - analysis_version
         - collected_from
         - collected_to
         - cache_reused
@@ -958,12 +1004,14 @@ components:
         - counts
         - detail_success_rate
         - seller_success_rate
+        - image_success_rate
         - price_statistics
         - top_candidates
         - warnings
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
         state: {$ref: "#/components/schemas/TaskState"}
+        analysis_version: {type: integer, minimum: 1}
         collected_from: {type: string, format: date-time}
         collected_to: {type: string, format: date-time}
         cache_reused: {type: boolean}
@@ -974,8 +1022,9 @@ components:
           maxItems: 2
           items: {$ref: "#/components/schemas/QueryProgress"}
         counts: {$ref: "#/components/schemas/ResearchCounts"}
-        detail_success_rate: {type: number, minimum: 0, maximum: 1}
-        seller_success_rate: {type: number, minimum: 0, maximum: 1}
+        detail_success_rate: {type: [number, "null"], minimum: 0, maximum: 1}
+        seller_success_rate: {type: [number, "null"], minimum: 0, maximum: 1}
+        image_success_rate: {type: [number, "null"], minimum: 0, maximum: 1}
         price_statistics: {$ref: "#/components/schemas/PriceStatistics"}
         top_candidates:
           type: array

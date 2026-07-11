@@ -422,6 +422,30 @@ class ResearchAnalyzer:
                 return None
             return self._build_report(row)
 
+    def get_ranked_candidates(self, job_id: str) -> tuple[CandidateAnalysis, ...] | None:
+        """读取当前仍通过完整性校验的全部本地评分候选。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        if self._connection.in_transaction:
+            return self._get_ranked_candidates_in_current_snapshot(normalized_job_id)
+        with self._read_transaction():
+            return self._get_ranked_candidates_in_current_snapshot(normalized_job_id)
+
+    def _get_ranked_candidates_in_current_snapshot(
+        self,
+        job_id: str,
+    ) -> tuple[CandidateAnalysis, ...] | None:
+        row = self._connection.execute(
+            "SELECT * FROM research_job WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None or not _analysis_snapshot_is_valid(self._connection, row):
+            return None
+        return _calculate_ranked_candidates(
+            self._connection,
+            job_id,
+            use_persisted_rank=True,
+        )
+
     async def run_step(
         self,
         job: JobRecord,

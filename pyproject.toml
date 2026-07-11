@@ -36,6 +36,9 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/xianyu_shopping_assistant"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"generated/tool_manifest.json" = "xianyu_shopping_assistant/tool_manifest.json"
+
 [tool.pytest.ini_options]
 addopts = "--strict-config --strict-markers"
 testpaths = ["tests"]

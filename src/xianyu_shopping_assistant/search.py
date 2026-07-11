@@ -22,6 +22,7 @@ _MAX_TITLE_LENGTH: Final = 1000
 _MAX_REGION_LENGTH: Final = 200
 _MAX_URL_LENGTH: Final = 4096
 _PRICE_NUMBER = re.compile(r"^(\d+(?:\.\d{1,2})?)(万)?$")
+_ITEM_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class SearchError(RuntimeError):
@@ -1111,11 +1112,9 @@ def _optional_item_text(
 
 
 def _item_identifier(value: object) -> str | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _ITEM_ID.fullmatch(value) is None:
         return None
-    if any(character.isspace() for character in value):
-        return None
-    return _scalar_text(value, _MAX_ITEM_ID_LENGTH)
+    return value
 
 
 def _item_id_from_url(value: object) -> str | None:

@@ -58,9 +58,10 @@
             "description": "\u7528\u6237\u539f\u59cb\u5173\u952e\u8bcd\uff0c\u5fc5\u987b\u9010\u5b57\u4fdd\u7559\u5e76\u4f5c\u4e3a\u7b2c\u4e00\u4e2a\u67e5\u8be2"
           },
           "alias_keyword": {
-            "type": "string",
+            "type": ["string", "null"],
             "minLength": 1,
             "maxLength": 120,
+            "pattern": ".*\\S.*",
             "description": "\u53ef\u9009\u7684\u552f\u4e00\u89c4\u8303\u5316\u522b\u540d\uff0c\u4e0d\u5f97\u66ff\u4ee3\u7b2c\u4e00\u4e2a\u67e5\u8be2"
           },
           "requirement": {
@@ -69,18 +70,21 @@
             "description": "\u7528\u6237\u7684\u8d2d\u4e70\u504f\u597d\u6458\u8981\uff0c\u4ec5\u7528\u4e8e\u672c\u5730\u7b5b\u9009\u548c\u62a5\u544a"
           },
           "min_price": {
-            "type": "number",
+            "type": ["number", "null"],
             "minimum": 0,
+            "multipleOf": 0.01,
             "description": "\u53ef\u9009\u6700\u4f4e\u4eba\u6c11\u5e01\u4ef7\u683c"
           },
           "max_price": {
-            "type": "number",
+            "type": ["number", "null"],
             "minimum": 0,
+            "multipleOf": 0.01,
             "description": "\u53ef\u9009\u6700\u9ad8\u4eba\u6c11\u5e01\u4ef7\u683c\uff0c\u5fc5\u987b\u4e0d\u5c0f\u4e8e\u6700\u4f4e\u4ef7\u683c"
           },
           "region": {
-            "type": "string",
+            "type": ["string", "null"],
             "maxLength": 80,
+            "pattern": ".*\\S.*",
             "description": "\u53ef\u9009\u5730\u533a\u7b5b\u9009\u6587\u672c"
           },
           "condition_terms": {
@@ -156,7 +160,7 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "type": "string",
+            "type": ["string", "null"],
             "minLength": 1,
             "maxLength": 512,
             "pattern": "^[A-Za-z0-9_-]{1,512}$",
@@ -213,7 +217,7 @@
             "description": "\u672c\u5730\u751f\u6210\u7684\u7814\u7a76\u4efb\u52a1 ID"
           },
           "cursor": {
-            "type": "string",
+            "type": ["string", "null"],
             "minLength": 1,
             "maxLength": 512,
             "pattern": "^[A-Za-z0-9_-]{1,512}$",
@@ -284,7 +288,7 @@
             "description": "\u6700\u591a 20 \u4e2a\u9700\u8981\u8865\u5145\u516c\u5f00\u5356\u5bb6\u9996\u5c4f\u753b\u50cf\u7684\u5019\u9009"
           },
           "image_candidate_ids": {
-            "type": "array",
+            "type": ["array", "null"],
             "minItems": 1,
             "maxItems": 10,
             "uniqueItems": true,

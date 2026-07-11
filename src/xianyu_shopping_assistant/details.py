@@ -14,6 +14,13 @@ from xianyu_shopping_assistant.search import ParsedSearchItem
 POLICY_VERSION: Final = "2026-07-11"
 _MAX_PRICE_CENTS: Final = 1_000_000_000_00
 _MAX_IMAGE_URL_LENGTH: Final = 4096
+_TEXT_LIMITS: Final = {
+    "title": 1000,
+    "description": 20_000,
+    "condition": 500,
+    "published_at": 200,
+    "seller_display_name": 200,
+}
 _ALLOWED_IMAGE_HOSTS: Final = frozenset(
     {
         "gw.alicdn.com",
@@ -409,6 +416,10 @@ def _parse_text(
             continue
         value = mapping[key]
         if isinstance(value, str) and value.strip():
+            maximum = _TEXT_LIMITS[issue_name]
+            if len(value) > maximum:
+                issues.append(f"{issue_name}_truncated")
+                return value[:maximum]
             return value
         if value is not None and not isinstance(value, str):
             invalid_type = True
@@ -427,6 +438,9 @@ def _parse_upstream_condition(item: Mapping[str, object], issues: list[str]) -> 
             continue
         value = label.get("text")
         if isinstance(value, str) and value.strip():
+            if len(value) > _TEXT_LIMITS["condition"]:
+                issues.append("condition_truncated")
+                return value[: _TEXT_LIMITS["condition"]]
             return value
         issues.append("condition_invalid")
         return None

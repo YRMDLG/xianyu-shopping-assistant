@@ -287,6 +287,39 @@ def test_network_detail_is_primary_and_parses_complete_public_evidence() -> None
     assert detail.issues == ()
 
 
+def test_untrusted_detail_text_is_bounded_and_marks_partial_evidence() -> None:
+    detail = parse_item_detail(
+        _network_detail_payload(
+            title="题" * 1200,
+            description="描" * 25_000,
+            condition="成" * 700,
+            published_at="时" * 300,
+            seller={
+                "sellerId": "seller-1",
+                "displayName": "卖" * 300,
+                "publicMetrics": {},
+            },
+        ),
+        None,
+        expected_item_id="item-1",
+    )
+
+    assert detail.title is not None and len(detail.title) == 1000
+    assert detail.description is not None and len(detail.description) == 20_000
+    assert detail.condition_text is not None and len(detail.condition_text) == 500
+    assert detail.published_at is not None and len(detail.published_at) == 200
+    assert detail.seller is not None and detail.seller.display_name is not None
+    assert len(detail.seller.display_name) == 200
+    assert detail.is_partial is True
+    assert {
+        "title_truncated",
+        "description_truncated",
+        "condition_truncated",
+        "published_at_truncated",
+        "seller_display_name_truncated",
+    } <= set(detail.issues)
+
+
 def test_real_upstream_itemdo_shape_is_parsed_as_optional_public_evidence() -> None:
     detail = parse_item_detail(
         {

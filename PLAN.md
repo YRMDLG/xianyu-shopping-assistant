@@ -315,31 +315,45 @@
 | 完成时间 | 2026-07-11 21:19:56 |
 | 备注 | MCP 不接受用户指定文件路径。正式 Quick-check 最终 34 passed，全量 390 passed，Ruff、全部 src 严格 Pyright、Action 文件格式、diff 与敏感扫描通过；两轮最终只读审计未发现剩余 P1/P2。实现独立 research_metadata + 全量 candidate 记录，record_count 只计候选；导出规范化筛选条件、查询/页面覆盖、全部列表快照、成功详情、失败 partial_detail 白名单、详情/卖家尝试、公开卖家指标、图片安全元数据、短名单及评分排名，零候选仍保留研究元数据，缺失字段保持 null。JSONL 为确定性 UTF-8/LF，CSV 固定列并覆盖 Unicode 空白/控制字符后的公式注入；interaction/seller metrics 二次类型化白名单，不导出原始响应、URL、本地路径或凭据。文件名编码 job revision、范围、schema 和完整内容 SHA-256；同句柄 fstat-hash-fstat、运行期 reparse 检查、同目录临时文件、fsync、原子发布和发布后目标重哈希封闭内容完整性。revision + SQLite data_version + total_changes 拒绝同连接或第二连接未升版本的陈旧快照；审计失败只清理由本轮拥有且无匹配审计的发布文件，既有文件/审计幂等复用 |
 
-## Phase 4: MCP、安装与验收 [⭕]
+## Phase 4: MCP、安装与验收 [🚧]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 接通 Codex 工具和 Skill，完成 Windows 安装、离线 E2E 与在线验收
 
-### Action 4.1: 实现 12 个 MCP 工具与 stdio 服务 [⭕]
+### Action 4.1: 实现 12 个 MCP 工具与 stdio 服务 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Phase 3 全部 |
 | 描述 | 将服务层绑定到显式 Registry，分页返回紧凑数据；stdout 只用于 MCP 协议，日志写 stderr/文件 |
-| 涉及文件 | `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/integration/test_mcp_server.py` |
+| 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `pyproject.toml` `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/mcp_server.py` `src/xianyu_shopping_assistant/registry.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/analysis.py` `src/xianyu_shopping_assistant/details.py` `src/xianyu_shopping_assistant/search.py` `tests/integration/test_mcp_server.py` `tests/contract/test_openapi_contract.py` `tests/unit/test_details.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_mcp_server.py -q` |
 | 验证预期 | 12 个工具可调用，输入输出符合契约，错误结构一致且无秘密泄漏 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 图片工具只读取已缓存净化图片 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 22:44:58 |
+| 备注 | 首次正式 Quick-check 为 9 passed/3 failed，修复规范化词组测试、真实 JPEG fixture 和 slots 报告映射后最终 15 passed；全量 407 passed，Ruff、全部 src + Action 测试严格 Pyright、wheel/内置 manifest、Action 文件格式、diff 与敏感高熵扫描通过。低层 MCP Server 精确发布 manifest 并用 Registry 严格校验额外字段/类型/const；成功 JSON、中文错误与净化 ImageContent 分离，真实 stdio 子进程握手通过。候选四种排序、WAL 只读快照与 revision 复核、按 revision 分析缓存、输出 JSON 4 MiB、图片总计 25 MiB、详情文本上限、固定域名 URL/目录/TOCTOU/hash/MIME 校验均有回归；两轮只读审计未发现剩余 P1/P2。生产平台适配与 worker 缺口已新增为阻断发布的 Action 4.2 |
 
-### Action 4.2: 完成 Skill 工作流并独立前向测试 [⭕]
+### Action 4.2: 实现有头网页适配器与 worker 运行时装配 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
 | 依赖 | Action 4.1 |
+| 描述 | 实现只读 CollectorPlatform/SellerProfilePlatform 页面适配器，捕捉自然响应与结构化 DOM 降级证据；用独立 SQLite 连接装配 ResearchCollector、ResearchEnricher、ResearchAnalyzer 和单例 worker，并由 MCP stdio 生命周期安全启动/停止 |
+| 涉及文件 | `src/xianyu_shopping_assistant/platform.py` `src/xianyu_shopping_assistant/runtime.py` `src/xianyu_shopping_assistant/session.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/integration/test_platform_runtime.py` |
+| 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_platform_runtime.py -q` |
+| 验证预期 | 默认运行时创建任务后可被 worker 推进；搜索/详情/卖家页面均只用专用有头 Chrome 和加密登录态，风险证据完整且没有双重预算、私有签名或后台平台并发 |
+| 重试次数 | 0/3 |
+| 完成时间 | - |
+| 备注 | Action 4.1 审计发现原计划缺少生产平台传输与 worker 装配；本 Action 先于 Skill 和安装，禁止用不可用占位实现进入发布 Gate |
+
+### Action 4.3: 完成 Skill 工作流并独立前向测试 [⭕]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 待办 |
+| 依赖 | Action 4.2 |
 | 描述 | 让 Skill 解析需求、最多生成一个别名、轮询任务、遍历全部候选、选择 20/10 短名单并推荐 3 项 |
 | 涉及文件 | `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `tests/contract/test_skill_workflow.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_skill_workflow.py -q` |
@@ -348,12 +362,12 @@
 | 完成时间 | - |
 | 备注 | 使用独立子代理对真实示例进行无答案泄漏的前向测试 |
 
-### Action 4.3: 实现安装与诊断脚本 [⭕]
+### Action 4.4: 实现安装与诊断脚本 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.2 |
+| 依赖 | Action 4.3 |
 | 描述 | 安装隔离 Python/venv/运行时和个人 marketplace 插件，检查 Codex/Chrome/签名，并提供 doctor 风控恢复 |
 | 涉及文件 | `install.ps1` `doctor.ps1` `tests/contract/test_install_scripts.py` |
 | 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -CheckOnly; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest tests\contract\test_install_scripts.py -q` |
@@ -362,12 +376,12 @@
 | 完成时间 | - |
 | 备注 | 不修改系统 PATH、py 或其他项目环境 |
 
-### Action 4.4: 实现更新与卸载脚本 [⭕]
+### Action 4.5: 实现更新与卸载脚本 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.3 |
+| 依赖 | Action 4.4 |
 | 描述 | 实现带 cachebuster 的更新和默认保留数据的卸载，只有 -PurgeData 删除登录态与缓存 |
 | 涉及文件 | `update.ps1` `uninstall.ps1` `tests/contract/test_lifecycle_scripts.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_lifecycle_scripts.py -q` |
@@ -376,12 +390,12 @@
 | 完成时间 | - |
 | 备注 | 不手工改写已安装插件缓存 |
 
-### Action 4.5: 完成离线 E2E 与安全回归 [⭕]
+### Action 4.6: 完成离线 E2E 与安全回归 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.4 |
+| 依赖 | Action 4.5 |
 | 描述 | 覆盖多页、重复、空结果、DOM 变化、详情失败、重启、取消、登录失效、挑战、403、429 和风险后零外呼 |
 | 涉及文件 | `tests/e2e/test_research_workflow.py` `tests/fixtures/research_scenarios.json` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\e2e\test_research_workflow.py -q` |
@@ -390,12 +404,12 @@
 | 完成时间 | - |
 | 备注 | 离线 fixture 不包含真实 Cookie 或账号数据 |
 
-### Action 4.6: 运行发布 Gate 并安装个人插件 [⭕]
+### Action 4.7: 运行发布 Gate 并安装个人插件 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.5 |
+| 依赖 | Action 4.6 |
 | 描述 | 运行全量 pytest、Ruff、Pyright、wheel、SBOM、插件校验和敏感扫描，然后执行实际个人安装与新任务发现性检查 |
 | 涉及文件 | `README.md` `docs/SAFETY.md` |
 | 验证命令 | `.runtime\python.exe -m pytest -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1` |
@@ -404,12 +418,12 @@
 | 完成时间 | - |
 | 备注 | 构建产物和 SBOM 放入忽略目录，不提交 |
 
-### Action 4.7: 执行真实关键词在线验收 [⭕]
+### Action 4.8: 执行真实关键词在线验收 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.6 |
+| 依赖 | Action 4.7 |
 | 描述 | 用户扫码后以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号，完成首次研究和 10 分钟内缓存复跑 |
 | 涉及文件 | 运行产物（禁止提交） |
 | 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 3 个推荐；立即重复相同查询并确认新增平台导航为 0 |

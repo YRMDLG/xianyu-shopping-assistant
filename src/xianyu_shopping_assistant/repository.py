@@ -27,6 +27,7 @@ _TERMINAL_STATES: Final = frozenset(
 _QUERY_STATES: Final = frozenset({"pending", "collecting", "completed", "partial"})
 _COVERAGE_STATES: Final = frozenset({"not_started", "collecting", "complete", "partial"})
 _RELEVANCE_FILTERS: Final = frozenset({"all", "relevant", "uncertain", "excluded"})
+_CANDIDATE_ORDERS: Final = frozenset({"stable", "score_desc", "price_asc", "price_desc"})
 _SAFETY_MANAGED_STATES: Final = frozenset(
     {
         TaskState.WAITING_BUDGET,
@@ -72,7 +73,7 @@ class ResearchRequest:
     def __post_init__(self) -> None:
         _validate_text(self.original_keyword, "原始关键词", 120, required=True)
         _validate_text(self.alias_keyword, "别名关键词", 120)
-        _validate_text(self.requirement, "购买要求", 1000)
+        _validate_text(self.requirement, "购买要求", 1000, allow_blank=True)
         _validate_text(self.region, "地区", 80)
         _validate_terms(self.condition_terms, "成色词", 10)
         _validate_terms(self.include_terms, "包含词", 20)
@@ -269,10 +270,7 @@ class ResearchRepository:
             expected_original_keyword=str(row["original_keyword"]),
         )
         request_hash, canonical_json = _request_identity(request)
-        if (
-            request_hash != str(row["normalized_request_hash"])
-            or canonical_json != str(row["requirement_json"])
-        ):
+        if request_hash != str(row["normalized_request_hash"]) or canonical_json != str(row["requirement_json"]):
             raise RepositoryError("研究任务条件完整性校验失败。")
         stored_queries = tuple(
             (int(query["position"]), str(query["keyword"]))
@@ -658,16 +656,27 @@ class ResearchRepository:
         cursor: str | None = None,
         limit: int = 50,
         relevance: str = "all",
+        order_by: str = "stable",
     ) -> Page[CandidateRecord]:
-        """按首次发现时间和商品 ID 稳定分页完整候选集。"""
+        """按固定本地排序和稳定游标分页完整候选集。"""
         _validate_limit(limit)
         if relevance not in _RELEVANCE_FILTERS:
             raise RepositoryError("候选相关性过滤值无效。")
+        if order_by not in _CANDIDATE_ORDERS:
+            raise RepositoryError("候选排序值无效。")
         job = self.get_job(job_id)
         if job is None:
             raise RepositoryError("研究任务不存在。")
         if job.state not in _CANDIDATE_READ_STATES:
             raise RepositoryError("候选只能在列表采集冻结后分页读取。")
+        if order_by != "stable":
+            return self._list_ordered_candidates(
+                job,
+                cursor=cursor,
+                limit=limit,
+                relevance=relevance,
+                order_by=order_by,
+            )
         scope = f"candidates:{job_id}:{relevance}"
         where = ["ri.job_id = ?"]
         parameters: list[object] = [job_id]
@@ -727,7 +736,7 @@ class ResearchRepository:
                       FROM item_snapshot s2
                       WHERE s2.job_id = ri.job_id AND s2.item_id = ri.item_id
                   )
-                WHERE {' AND '.join(where)}
+                WHERE {" AND ".join(where)}
                 ORDER BY ri.first_seen_at, ri.item_id
                 LIMIT ?
                 """,
@@ -753,11 +762,96 @@ class ResearchRepository:
             total=total,
         )
 
+    def _list_ordered_candidates(
+        self,
+        job: JobRecord,
+        *,
+        cursor: str | None,
+        limit: int,
+        relevance: str,
+        order_by: str,
+    ) -> Page[CandidateRecord]:
+        scope = f"candidates:{job.job_id}:{relevance}:{order_by}"
+        where = ["ri.job_id = ?"]
+        base_parameters: list[object] = [job.job_id]
+        if relevance != "all":
+            where.append("ri.relevance = ?")
+            base_parameters.append(relevance)
+        if cursor is None:
+            anchor = int(
+                self._connection.execute(
+                    f"SELECT COALESCE(max(ri.rowid), 0) FROM research_item ri WHERE {' AND '.join(where)}",
+                    tuple(base_parameters),
+                ).fetchone()[0]
+            )
+            offset = 0
+            total = int(
+                self._connection.execute(
+                    f"SELECT count(*) FROM research_item ri WHERE {' AND '.join(where)} AND ri.rowid <= ?",
+                    (*base_parameters, anchor),
+                ).fetchone()[0]
+            )
+        else:
+            revision_text, anchor_text, offset_text, total_text = _decode_cursor(
+                cursor,
+                scope,
+                expected_parts=4,
+            )
+            try:
+                revision = int(revision_text)
+                anchor = int(anchor_text)
+                offset = int(offset_text)
+                total = int(total_text)
+            except ValueError:
+                raise RepositoryError("分页游标包含无效的候选锚点。") from None
+            if revision != job.revision:
+                raise RepositoryError("候选数据已变化，请从第一页重新读取。")
+            if anchor < 0 or offset < 0 or total < 0 or offset > total:
+                raise RepositoryError("分页游标包含无效的候选锚点。")
+        where.append("ri.rowid <= ?")
+        parameters = (*base_parameters, anchor)
+        order_sql = {
+            "score_desc": "ri.score IS NULL, ri.score DESC, ri.item_id",
+            "price_asc": "compact_price_cents IS NULL, compact_price_cents, ri.item_id",
+            "price_desc": "compact_price_cents IS NULL, compact_price_cents DESC, ri.item_id",
+        }[order_by]
+        rows = tuple(
+            self._connection.execute(
+                f"""
+                SELECT
+                    ri.*,
+                    COALESCE(d.title, snapshot.title) AS compact_title,
+                    COALESCE(d.price_cents, snapshot.price_cents) AS compact_price_cents
+                FROM research_item ri
+                LEFT JOIN item_detail d
+                  ON d.job_id = ri.job_id AND d.item_id = ri.item_id
+                LEFT JOIN item_snapshot snapshot
+                  ON snapshot.snapshot_id = (
+                      SELECT max(s2.snapshot_id)
+                      FROM item_snapshot s2
+                      WHERE s2.job_id = ri.job_id AND s2.item_id = ri.item_id
+                  )
+                WHERE {" AND ".join(where)}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                (*parameters, limit, offset),
+            )
+        )
+        next_offset = offset + len(rows)
+        has_more = next_offset < total
+        next_cursor = (
+            _encode_cursor(scope, str(job.revision), str(anchor), str(next_offset), str(total)) if has_more else None
+        )
+        return Page(
+            items=tuple(_candidate_from_row(row) for row in rows),
+            next_cursor=next_cursor,
+            total=total,
+        )
+
     def cleanup_expired_data(self, *, now: datetime | None = None) -> CleanupResult:
         """删除超过固定 30 天的终态任务，不触碰预算、风险或登录态文件。"""
-        cutoff = _format_time(
-            _ensure_utc(now) - timedelta(days=DEFAULT_SAFETY_POLICY.snapshot_retention_days)
-        )
+        cutoff = _format_time(_ensure_utc(now) - timedelta(days=DEFAULT_SAFETY_POLICY.snapshot_retention_days))
         with self._transaction():
             job_cursor = self._connection.execute(
                 """
@@ -826,9 +920,11 @@ def _validate_query_checkpoint_shape(
     if unique_item_count > raw_item_count or relevant_item_count > unique_item_count:
         raise RepositoryError("查询检查点计数关系无效。")
     if state == "pending":
-        if coverage_state != "not_started" or any(
-            (page_count, raw_item_count, unique_item_count, relevant_item_count)
-        ) or stop_reason is not None:
+        if (
+            coverage_state != "not_started"
+            or any((page_count, raw_item_count, unique_item_count, relevant_item_count))
+            or stop_reason is not None
+        ):
             raise RepositoryError("待执行查询不能包含采集计数或停止原因。")
         return
     if state == "collecting":
@@ -883,11 +979,7 @@ def _request_from_json(payload_json: str, *, expected_original_keyword: str) -> 
         "include_terms",
         "exclude_terms",
     }
-    if (
-        set(payload) != expected_fields
-        or type(payload.get("version")) is not int
-        or payload["version"] != 1
-    ):
+    if set(payload) != expected_fields or type(payload.get("version")) is not int or payload["version"] != 1:
         raise RepositoryError("研究任务条件版本或字段集合无效。")
 
     original_keyword = _required_string_field(payload, "original_keyword")
@@ -965,12 +1057,8 @@ def _job_from_row(row: sqlite3.Row) -> JobRecord:
         finished_at=_parse_optional_time(row["finished_at"]),
         resume_at=_parse_optional_time(row["resume_at"]),
         pause_reason=None if row["pause_reason"] is None else str(row["pause_reason"]),
-        coverage_conclusion=(
-            None if row["coverage_conclusion"] is None else str(row["coverage_conclusion"])
-        ),
-        blocked_from_state=(
-            None if row["blocked_from_state"] is None else TaskState(str(row["blocked_from_state"]))
-        ),
+        coverage_conclusion=(None if row["coverage_conclusion"] is None else str(row["coverage_conclusion"])),
+        blocked_from_state=(None if row["blocked_from_state"] is None else TaskState(str(row["blocked_from_state"]))),
     )
 
 
@@ -1043,12 +1131,19 @@ def _validate_limit(limit: int) -> None:
         raise RepositoryError("分页大小必须在 1 到 50 之间。")
 
 
-def _validate_text(value: str | None, label: str, max_length: int, *, required: bool = False) -> None:
+def _validate_text(
+    value: str | None,
+    label: str,
+    max_length: int,
+    *,
+    required: bool = False,
+    allow_blank: bool = False,
+) -> None:
     if value is None:
         if required:
             raise RepositoryError(f"{label}不能为空。")
         return
-    if required and not value.strip():
+    if not allow_blank and not value.strip():
         raise RepositoryError(f"{label}不能为空。")
     if len(value) > max_length:
         raise RepositoryError(f"{label}长度超过限制。")

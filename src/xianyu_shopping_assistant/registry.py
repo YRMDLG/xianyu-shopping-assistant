@@ -1,14 +1,45 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from pydantic import JsonValue
 
 from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError, validate_json_object
 
 type ToolHandler = Callable[[Mapping[str, JsonValue]], Awaitable[object]]
+type RegistryResult = dict[str, JsonValue] | RichToolResult
+MAX_TOOL_ATTACHMENT_BYTES: Final = 25 * 1024 * 1024
+MAX_TOOL_JSON_BYTES: Final = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryAttachment:
+    """仅在 MCP 传输边界使用的已验证图片内容。"""
+
+    mime_type: Literal["image/jpeg", "image/png", "image/webp"]
+    data: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            self.mime_type not in {"image/jpeg", "image/png", "image/webp"}
+            or type(self.data) is not bytes
+            or not self.data
+            or len(self.data) > 5 * 1024 * 1024
+        ):
+            raise ValueError("图片附件格式或大小无效。")
+
+
+@dataclass(frozen=True, slots=True)
+class RichToolResult:
+    """同时携带契约 JSON 与非 JSON 图片内容的内部工具结果。"""
+
+    payload: Mapping[str, object]
+    attachments: tuple[BinaryAttachment, ...]
+
 
 CONTRACT_TOOL_NAMES: Final[tuple[str, ...]] = (
     "xianyu_get_status",
@@ -78,7 +109,7 @@ class ToolRegistry:
             )
         return handler
 
-    async def invoke(self, name: str, arguments: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    async def invoke(self, name: str, arguments: Mapping[str, JsonValue]) -> RegistryResult:
         """使用隔离参数副本调用处理器并规范化失败结果。"""
         handler = self.resolve(name)
         try:
@@ -107,6 +138,54 @@ class ToolRegistry:
                 )
             ) from None
 
+        if isinstance(result, RichToolResult):
+            try:
+                payload = validate_json_object(result.payload)
+            except Exception:
+                raise ToolError(
+                    ErrorEnvelope(
+                        code="invalid_tool_result",
+                        message="工具处理器返回了无法序列化的数据。",
+                        retryable=False,
+                        details={"tool_name": name},
+                    )
+                ) from None
+            if _json_size(payload) > MAX_TOOL_JSON_BYTES:
+                raise ToolError(
+                    ErrorEnvelope(
+                        code="invalid_tool_result",
+                        message="工具处理器返回的数据超过固定大小上限。",
+                        retryable=False,
+                        details={"tool_name": name},
+                    )
+                )
+            raw_attachments = cast(tuple[object, ...], result.attachments)
+            if len(raw_attachments) > 50 or any(
+                not isinstance(attachment, BinaryAttachment) for attachment in raw_attachments
+            ):
+                raise ToolError(
+                    ErrorEnvelope(
+                        code="invalid_tool_result",
+                        message="工具处理器返回了无效的图片附件。",
+                        retryable=False,
+                        details={"tool_name": name},
+                    )
+                )
+            typed_attachments = cast(tuple[BinaryAttachment, ...], raw_attachments)
+            if sum(len(attachment.data) for attachment in typed_attachments) > MAX_TOOL_ATTACHMENT_BYTES:
+                raise ToolError(
+                    ErrorEnvelope(
+                        code="invalid_tool_result",
+                        message="工具处理器返回的图片总量超过固定大小上限。",
+                        retryable=False,
+                        details={"tool_name": name},
+                    )
+                )
+            return RichToolResult(
+                payload=payload,
+                attachments=typed_attachments,
+            )
+
         if not isinstance(result, Mapping):
             raise ToolError(
                 ErrorEnvelope(
@@ -127,7 +206,7 @@ class ToolRegistry:
                 )
             )
         try:
-            return validate_json_object(cast(Mapping[str, object], unknown_mapping))
+            payload = validate_json_object(cast(Mapping[str, object], unknown_mapping))
         except Exception:
             raise ToolError(
                 ErrorEnvelope(
@@ -137,3 +216,25 @@ class ToolRegistry:
                     details={"tool_name": name},
                 )
             ) from None
+        if _json_size(payload) > MAX_TOOL_JSON_BYTES:
+            raise ToolError(
+                ErrorEnvelope(
+                    code="invalid_tool_result",
+                    message="工具处理器返回的数据超过固定大小上限。",
+                    retryable=False,
+                    details={"tool_name": name},
+                )
+            )
+        return payload
+
+
+def _json_size(payload: Mapping[str, JsonValue]) -> int:
+    return len(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    )

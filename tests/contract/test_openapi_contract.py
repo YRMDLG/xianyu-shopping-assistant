@@ -224,6 +224,26 @@ def test_all_contract_references_resolve_locally() -> None:
     assert "missing_candidate_ids" in images["required"]
 
 
+def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields() -> None:
+    schemas = _load_yaml()["components"]["schemas"]
+    candidate = schemas["CandidateSummary"]
+    report = schemas["ResearchReport"]
+    counts = schemas["ResearchCounts"]
+
+    assert candidate["properties"]["title"]["type"] == ["string", "null"]
+    assert candidate["properties"]["price"]["type"] == ["number", "null"]
+    assert candidate["properties"]["score"]["type"] == ["number", "null"]
+    assert candidate["properties"]["seller_signal"]["type"] == ["string", "null"]
+    assert {"rank_position", "first_seen_at", "last_seen_at"} <= set(candidate["required"])
+    assert {"scored_items", "images_attempted", "images_succeeded"} <= set(counts["required"])
+    assert {"analysis_version", "image_success_rate"} <= set(report["required"])
+    assert report["properties"]["detail_success_rate"]["type"] == ["number", "null"]
+    assert report["properties"]["seller_success_rate"]["type"] == ["number", "null"]
+    assert report["properties"]["image_success_rate"]["type"] == ["number", "null"]
+    assert schemas["CandidateDetail"]["properties"]["images"]["maxItems"] == 5
+    assert "format" not in schemas["CandidateDetail"]["properties"]["published_at"]
+
+
 def test_generated_manifest_matches_openapi_without_validator_warnings() -> None:
     spec = _load_yaml()
     manifest = _load_manifest()

@@ -1,0 +1,1596 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sqlite3
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from typing import Annotated, Final, Literal, Protocol, cast
+
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
+
+from xianyu_shopping_assistant.analysis import (
+    AnalysisError,
+    CandidateAnalysis,
+    ResearchAnalyzer,
+    ResearchReport,
+)
+from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
+from xianyu_shopping_assistant.enrichment import EnrichmentError
+from xianyu_shopping_assistant.export import DatasetExporter, ExportError, ExportFormat
+from xianyu_shopping_assistant.models import ErrorEnvelope, TaskState, ToolError
+from xianyu_shopping_assistant.registry import (
+    MAX_TOOL_ATTACHMENT_BYTES,
+    BinaryAttachment,
+    RichToolResult,
+    ToolHandler,
+    ToolRegistry,
+)
+from xianyu_shopping_assistant.repository import (
+    CandidateRecord,
+    JobRecord,
+    QueryCheckpoint,
+    RepositoryError,
+    ResearchRepository,
+    ResearchRequest,
+)
+from xianyu_shopping_assistant.safety import (
+    NavigationKind,
+    SafetyError,
+    SafetyRepository,
+)
+from xianyu_shopping_assistant.session import (
+    LoginOpenResult,
+    LoginState,
+    SessionError,
+)
+
+_JOB_ID_PATTERN: Final = r"^[0-9a-f]{32}$"
+_CANDIDATE_ID_PATTERN: Final = r"^[A-Za-z0-9_-]{1,128}$"
+_CURSOR_PATTERN: Final = r"^[A-Za-z0-9_-]{1,512}$"
+_CANDIDATE_ID_RE: Final = re.compile(_CANDIDATE_ID_PATTERN)
+_CACHED_IMAGE_NAME_RE: Final = re.compile(r"^[0-9a-f]{64}\.jpg$")
+_MAX_SQLITE_INTEGER: Final = 9_223_372_036_854_775_807
+_TERMINAL_STATES: Final = frozenset(
+    {TaskState.COMPLETED.value, TaskState.PARTIAL.value, TaskState.FAILED.value, TaskState.CANCELLED.value}
+)
+_RISK_EVENT_LABELS: Final = {
+    "challenge": "检测到平台挑战页",
+    "http_403": "目标页面返回 403",
+    "http_429": "目标页面返回 429",
+    "login_required": "登录态需要人工恢复",
+    "business_risk": "检测到平台业务风控码",
+}
+_DOMAIN_ERROR_MESSAGES: Final = {
+    "safety_state_unavailable": "无法读取本地安全状态，请运行诊断后重试。",
+    "login_failed": "扫码登录未完成，请根据可见浏览器状态人工处理。",
+    "invalid_research_request": "研究条件不符合本地只读规则。",
+    "research_start_failed": "研究任务无法安全创建或复用。",
+    "jobs_page_invalid": "研究任务分页参数或游标无效。",
+    "candidate_page_invalid": "候选分页参数、游标或本地快照无效。",
+    "shortlist_rejected": "短名单与当前研究任务状态不一致。",
+    "report_unavailable": "研究报告无法从当前本地快照安全读取。",
+    "export_failed": "数据集无法写入固定导出目录。",
+    "cancel_failed": "研究任务无法安全取消。",
+}
+_SUMMARY_EVIDENCE_KEYS: Final = frozenset(
+    {
+        "relevance",
+        "list_title",
+        "list_price_cents",
+        "region",
+        "title",
+        "price_cents",
+        "condition_text",
+        "published_at",
+        "description_completeness",
+        "condition_text_present",
+        "interaction_metric_count",
+        "published_at_present",
+        "detail_image_count",
+        "price_percentile",
+        "price_low_outlier_threshold_cents",
+    }
+)
+
+type TaskStateValue = Literal[
+    "queued",
+    "collecting_search",
+    "collecting_details",
+    "waiting_budget",
+    "awaiting_shortlist",
+    "enriching",
+    "completed",
+    "partial",
+    "paused_login",
+    "paused_risk",
+    "failed",
+    "cancelled",
+]
+type PublicMetric = str | int | float | bool
+type PriceInput = Annotated[int | float, Field(ge=0)]
+
+
+def _empty_task_states() -> list[TaskStateValue]:
+    return []
+
+
+class LoginSession(Protocol):
+    """扫码登录服务在 MCP 层所需的最小端口。"""
+
+    def status(self) -> LoginState: ...
+
+    async def open_login(self, *, confirm: bool) -> LoginOpenResult: ...
+
+
+class EnrichmentSubmitter(Protocol):
+    """短名单本地提交端口；调用本身不访问平台。"""
+
+    def submit_shortlist(
+        self,
+        job_id: str,
+        *,
+        seller_candidate_ids: Sequence[str],
+        image_candidate_ids: Sequence[str] = (),
+    ) -> JobRecord: ...
+
+
+class _RequestModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+
+class _OutputModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+
+
+class StatusRequest(_RequestModel):
+    include_recent_events: bool = False
+
+
+class ConfirmRequest(_RequestModel):
+    confirm: Literal[True]
+
+
+class JobRequest(_RequestModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+
+
+class StartResearchRequest(_RequestModel):
+    original_keyword: str = Field(min_length=1, max_length=120)
+    alias_keyword: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"\S")
+    requirement: str = Field(default="", max_length=1000)
+    min_price: PriceInput | None = None
+    max_price: PriceInput | None = None
+    region: str | None = Field(default=None, max_length=80, pattern=r"\S")
+    condition_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
+        default_factory=list,
+        max_length=10,
+    )
+    include_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
+        default_factory=list,
+        max_length=20,
+    )
+    exclude_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(
+        default_factory=list,
+        max_length=30,
+    )
+
+    @field_validator("condition_terms", "include_terms", "exclude_terms")
+    @classmethod
+    def require_unique_terms(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("词组不能重复")
+        return values
+
+    @model_validator(mode="after")
+    def require_price_order(self) -> StartResearchRequest:
+        if (
+            self.min_price is not None
+            and self.max_price is not None
+            and Decimal(str(self.max_price)) < Decimal(str(self.min_price))
+        ):
+            raise ValueError("最高价格不能小于最低价格")
+        return self
+
+
+class ListJobsRequest(_RequestModel):
+    cursor: str | None = Field(default=None, min_length=1, max_length=512, pattern=_CURSOR_PATTERN)
+    limit: int = Field(default=20, ge=1, le=50)
+    states: list[TaskStateValue] = Field(default_factory=_empty_task_states, max_length=12)
+
+    @field_validator("states")
+    @classmethod
+    def require_unique_states(cls, values: list[TaskStateValue]) -> list[TaskStateValue]:
+        if len(set(values)) != len(values):
+            raise ValueError("任务状态不能重复")
+        return values
+
+
+class ListCandidatesRequest(JobRequest):
+    cursor: str | None = Field(default=None, min_length=1, max_length=512, pattern=_CURSOR_PATTERN)
+    limit: int = Field(default=50, ge=1, le=50)
+    relevance: Literal["all", "relevant", "uncertain", "excluded"] = "all"
+    order_by: Literal["stable", "score_desc", "price_asc", "price_desc"] = "stable"
+
+
+class EnrichCandidatesRequest(JobRequest):
+    seller_candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] = Field(
+        min_length=1,
+        max_length=20,
+    )
+    image_candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=10,
+    )
+
+    @field_validator("seller_candidate_ids", "image_candidate_ids")
+    @classmethod
+    def require_unique_candidate_ids(cls, values: list[str] | None) -> list[str] | None:
+        if values is not None and len(set(values)) != len(values):
+            raise ValueError("候选 ID 不能重复")
+        return values
+
+
+class CandidateIdsRequest(JobRequest):
+    candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] = Field(
+        min_length=1,
+        max_length=50,
+    )
+
+    @field_validator("candidate_ids")
+    @classmethod
+    def require_unique_candidate_ids(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("候选 ID 不能重复")
+        return values
+
+
+class CandidateImagesRequest(JobRequest):
+    candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] = Field(
+        min_length=1,
+        max_length=10,
+    )
+    max_images_per_candidate: int = Field(default=5, ge=1, le=5)
+
+    @field_validator("candidate_ids")
+    @classmethod
+    def require_unique_candidate_ids(cls, values: list[str]) -> list[str]:
+        if len(set(values)) != len(values):
+            raise ValueError("候选 ID 不能重复")
+        return values
+
+
+class ReportRequest(JobRequest):
+    include_top_candidates: bool = True
+
+
+class ExportRequest(JobRequest):
+    format: Literal["jsonl", "csv"]
+    include_excluded: bool = True
+
+
+class CancelRequest(JobRequest):
+    confirm: Literal[True]
+
+
+class BudgetWindowOutput(_OutputModel):
+    used: int = Field(ge=0)
+    limit: int = Field(ge=0)
+    resets_at: datetime | None
+
+
+class StatusOutput(_OutputModel):
+    login_state: Literal["unknown", "logged_out", "login_required", "logged_in"]
+    risk_paused: bool
+    risk_reason: str | None = None
+    cache_ttl_seconds: int = Field(ge=0)
+    budgets: dict[str, BudgetWindowOutput]
+    active_job_count: int = Field(ge=0)
+    recent_events: list[str] | None = Field(default=None, max_length=20)
+
+
+class LoginOutput(_OutputModel):
+    opened: bool
+    login_state: Literal["login_required", "waiting_scan", "logged_in"]
+    message: str
+
+
+class QueryProgressOutput(_OutputModel):
+    keyword: str
+    position: int = Field(ge=1, le=2)
+    pages: int = Field(ge=0)
+    raw_items: int = Field(ge=0)
+    unique_items: int = Field(ge=0)
+    relevant_items: int = Field(ge=0)
+    stop_reason: str | None
+    coverage: Literal["not_started", "collecting", "complete", "partial"]
+
+
+class ResearchCountsOutput(_OutputModel):
+    raw_items: int = Field(ge=0)
+    unique_items: int = Field(ge=0)
+    relevant_items: int = Field(ge=0)
+    uncertain_items: int = Field(ge=0)
+    excluded_items: int = Field(ge=0)
+    details_attempted: int = Field(ge=0)
+    details_succeeded: int = Field(ge=0)
+    scored_items: int = Field(ge=0)
+    sellers_attempted: int = Field(ge=0)
+    sellers_succeeded: int = Field(ge=0)
+    images_attempted: int = Field(ge=0)
+    images_succeeded: int = Field(ge=0)
+
+
+class ResearchProgressOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    state: TaskStateValue
+    cache_reused: bool
+    created_at: datetime
+    updated_at: datetime
+    resume_at: datetime | None = None
+    pause_reason: str | None = None
+    coverage_conclusion: str | None = None
+    queries: list[QueryProgressOutput] = Field(min_length=1, max_length=2)
+    counts: ResearchCountsOutput
+
+
+class ResearchJobPageOutput(_OutputModel):
+    items: list[ResearchProgressOutput] = Field(max_length=50)
+    next_cursor: str | None
+    has_more: bool
+
+
+class EvidenceOutput(_OutputModel):
+    value: JsonValue
+    source: Literal["list", "detail", "seller", "derived"]
+
+
+class ScoreComponentOutput(_OutputModel):
+    name: str
+    value: float
+    raw_value: float
+    evidence_keys: list[str]
+    reason: str
+
+
+class CandidateSummaryOutput(_OutputModel):
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    item_id: str
+    title: str | None = Field(max_length=1000)
+    price: float | int | None = Field(default=None, ge=0)
+    item_url: str | None = None
+    region: str | None = Field(default=None, max_length=200)
+    condition: str | None = Field(default=None, max_length=500)
+    relevance: Literal["relevant", "uncertain", "excluded"]
+    exclusion_reason: str | None = None
+    detail_status: Literal["pending", "succeeded", "failed", "not_applicable"]
+    score: float | None
+    rank_position: int | None = Field(default=None, ge=1)
+    first_seen_at: datetime
+    last_seen_at: datetime
+    price_percentile: float | None = Field(default=None, ge=0, le=1)
+    description_completeness: float | None = Field(default=None, ge=0, le=1)
+    seller_signal: str | None = Field(default=None, max_length=1000)
+    score_components: list[ScoreComponentOutput] | None = None
+    risk_labels: list[str]
+    evidence: dict[str, EvidenceOutput] | None = None
+
+
+class CandidatePageOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    items: list[CandidateSummaryOutput] = Field(max_length=50)
+    next_cursor: str | None
+    has_more: bool
+    total: int = Field(ge=0)
+
+
+class SellerSnapshotOutput(_OutputModel):
+    seller_id: str
+    display_name: str | None = Field(default=None, max_length=200)
+    collected_at: datetime
+    public_metrics: dict[str, PublicMetric]
+
+
+class ImageEvidenceOutput(_OutputModel):
+    image_id: str
+    position: int = Field(ge=1)
+    status: Literal["metadata_only", "cached", "rejected", "failed"]
+    mime_type: Literal["image/jpeg", "image/png", "image/webp"] | None = None
+    byte_size: int | None = Field(default=None, ge=0, le=DEFAULT_SAFETY_POLICY.max_image_bytes)
+    width: int | None = Field(default=None, ge=1, le=DEFAULT_SAFETY_POLICY.max_image_edge_pixels)
+    height: int | None = Field(default=None, ge=1, le=DEFAULT_SAFETY_POLICY.max_image_edge_pixels)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    rejection_reason: str | None = None
+
+
+class CandidateDetailOutput(_OutputModel):
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    item_id: str
+    title: str = Field(max_length=1000)
+    price: float | int = Field(ge=0)
+    original_price: float | int | None = Field(default=None, ge=0)
+    description: str = Field(max_length=20_000)
+    condition: str | None = Field(default=None, max_length=500)
+    published_at: str | None = Field(default=None, max_length=200)
+    collected_at: datetime
+    interaction_metrics: dict[str, int]
+    seller: SellerSnapshotOutput | None = None
+    image_count: int = Field(ge=0)
+    images: list[ImageEvidenceOutput] = Field(max_length=5)
+
+
+class CandidateDetailsOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    items: list[CandidateDetailOutput] = Field(max_length=50)
+    missing_candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] = Field(max_length=50)
+
+
+class CandidateImageGroupOutput(_OutputModel):
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    images: list[ImageEvidenceOutput] = Field(max_length=5)
+
+
+class CandidateImagesOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    candidates: list[CandidateImageGroupOutput] = Field(max_length=10)
+    missing_candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] = Field(max_length=10)
+
+
+class PriceStatisticsOutput(_OutputModel):
+    sample_size: int = Field(ge=0)
+    minimum: float | None = Field(default=None, ge=0)
+    q1: float | None = Field(default=None, ge=0)
+    median: float | None = Field(default=None, ge=0)
+    q3: float | None = Field(default=None, ge=0)
+    maximum: float | None = Field(default=None, ge=0)
+    low_outlier_threshold: float | None
+
+
+class ResearchReportOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    state: TaskStateValue
+    analysis_version: int = Field(ge=1)
+    collected_from: datetime
+    collected_to: datetime
+    cache_reused: bool
+    coverage_conclusion: str
+    queries: list[QueryProgressOutput] = Field(min_length=1, max_length=2)
+    counts: ResearchCountsOutput
+    detail_success_rate: float | None = Field(default=None, ge=0, le=1)
+    seller_success_rate: float | None = Field(default=None, ge=0, le=1)
+    image_success_rate: float | None = Field(default=None, ge=0, le=1)
+    price_statistics: PriceStatisticsOutput
+    top_candidates: list[CandidateSummaryOutput] = Field(max_length=20)
+    warnings: list[str]
+
+
+class ExportOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    format: Literal["jsonl", "csv"]
+    record_count: int = Field(ge=0)
+    path: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedImage:
+    metadata: ImageEvidenceOutput
+    attachment: BinaryAttachment
+
+
+class AssistantService:
+    """把严格 MCP 输入映射到现有本地仓库、分析和安全组件。"""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        login_session: LoginSession,
+        *,
+        exports_dir: Path,
+        images_dir: Path,
+        enrichment_submitter: EnrichmentSubmitter | None = None,
+    ) -> None:
+        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+            raise ValueError("MCP 服务数据库连接必须启用外键约束。")
+        self._connection = connection
+        self._login_session = login_session
+        self._jobs = ResearchRepository(connection)
+        self._safety = SafetyRepository(connection)
+        self._analyzer = ResearchAnalyzer(connection)
+        self._exporter = DatasetExporter(connection, exports_dir)
+        self._enrichment_submitter = enrichment_submitter
+        self._configured_images_root = images_dir
+        self._images_root = _validate_images_root(images_dir)
+        self._operation_lock = asyncio.Lock()
+        self._analysis_cache: dict[str, tuple[int, dict[str, CandidateAnalysis]]] = {}
+        self._registry = ToolRegistry(self.build_handlers())
+
+    @property
+    def registry(self) -> ToolRegistry:
+        """返回已经绑定完整显式白名单的工具 Registry。"""
+        return self._registry
+
+    def build_handlers(self) -> Mapping[str, ToolHandler]:
+        """显式构造 12 个只读工具处理器，不扫描模块或上游命令。"""
+        return {
+            "xianyu_get_status": self._handle_get_status,
+            "xianyu_open_login": self._handle_open_login,
+            "xianyu_start_research": self._handle_start_research,
+            "xianyu_get_research_progress": self._handle_get_research_progress,
+            "xianyu_list_research_jobs": self._handle_list_research_jobs,
+            "xianyu_list_candidates": self._handle_list_candidates,
+            "xianyu_enrich_candidates": self._handle_enrich_candidates,
+            "xianyu_get_candidate_details": self._handle_get_candidate_details,
+            "xianyu_get_candidate_images": self._handle_get_candidate_images,
+            "xianyu_get_research_report": self._handle_get_research_report,
+            "xianyu_export_dataset": self._handle_export_dataset,
+            "xianyu_cancel_research": self._handle_cancel_research,
+        }
+
+    def close(self) -> None:
+        """关闭本服务拥有的 SQLite 连接。"""
+        self._connection.close()
+
+    async def _handle_get_status(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(StatusRequest, arguments, "xianyu_get_status")
+        async with self._operation_lock:
+            try:
+                return _model_payload(self._status(request.include_recent_events))
+            except (SafetyError, SessionError) as error:
+                raise _domain_error("safety_state_unavailable", error, retryable=False) from None
+
+    async def _handle_open_login(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ConfirmRequest, arguments, "xianyu_open_login")
+        async with self._operation_lock:
+            try:
+                result = await self._login_session.open_login(confirm=request.confirm)
+            except SessionError as error:
+                raise _domain_error("login_failed", error, retryable=False) from None
+        return _model_payload(
+            LoginOutput(
+                opened=result.opened,
+                login_state="logged_in" if result.state is LoginState.SAVED else "login_required",
+                message=result.message,
+            )
+        )
+
+    async def _handle_start_research(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(StartResearchRequest, arguments, "xianyu_start_research")
+        try:
+            research_request = ResearchRequest(
+                original_keyword=request.original_keyword,
+                alias_keyword=request.alias_keyword,
+                requirement=request.requirement,
+                min_price_cents=_price_to_cents(request.min_price),
+                max_price_cents=_price_to_cents(request.max_price),
+                region=request.region,
+                condition_terms=tuple(request.condition_terms),
+                include_terms=tuple(request.include_terms),
+                exclude_terms=tuple(request.exclude_terms),
+            )
+        except RepositoryError as error:
+            raise _domain_error("invalid_research_request", error, retryable=False) from None
+        async with self._operation_lock:
+            try:
+                created = self._jobs.create_or_reuse_job(research_request)
+                return _model_payload(self._progress(created.job))
+            except RepositoryError as error:
+                raise _domain_error("research_start_failed", error, retryable=False) from None
+
+    async def _handle_get_research_progress(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(JobRequest, arguments, "xianyu_get_research_progress")
+        async with self._operation_lock:
+            job = self._require_job(request.job_id)
+            return _model_payload(self._progress(job))
+
+    async def _handle_list_research_jobs(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ListJobsRequest, arguments, "xianyu_list_research_jobs")
+        async with self._operation_lock:
+            try:
+                page = self._jobs.list_jobs(
+                    cursor=request.cursor,
+                    limit=request.limit,
+                    states=tuple(TaskState(state) for state in request.states),
+                )
+                output = ResearchJobPageOutput(
+                    items=[self._progress(job) for job in page.items],
+                    next_cursor=page.next_cursor,
+                    has_more=page.has_more,
+                )
+                return _model_payload(output)
+            except RepositoryError as error:
+                raise _domain_error("jobs_page_invalid", error, retryable=False) from None
+
+    async def _handle_list_candidates(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ListCandidatesRequest, arguments, "xianyu_list_candidates")
+        async with self._operation_lock:
+            try:
+                with _read_snapshot(self._connection):
+                    snapshot_job = self._require_job(request.job_id)
+                    page = self._jobs.list_candidates(
+                        request.job_id,
+                        cursor=request.cursor,
+                        limit=request.limit,
+                        relevance=request.relevance,
+                        order_by=request.order_by,
+                    )
+                    display = self._candidate_display(request.job_id, tuple(item.item_id for item in page.items))
+                    ranked = self._ranked_candidates(request.job_id, snapshot_job.revision)
+                    output = CandidatePageOutput(
+                        job_id=request.job_id,
+                        items=[self._candidate_summary(item, display, ranked) for item in page.items],
+                        next_cursor=page.next_cursor,
+                        has_more=page.has_more,
+                        total=page.total,
+                    )
+                    payload = _model_payload(output)
+                current_job = self._require_job(request.job_id)
+                if current_job.revision != snapshot_job.revision:
+                    raise _tool_error(
+                        "candidate_snapshot_changed",
+                        "候选数据在分页读取期间发生变化，请从第一页重试。",
+                        retryable=True,
+                        details={"job_id": request.job_id},
+                    )
+                return payload
+            except (RepositoryError, AnalysisError) as error:
+                raise _domain_error("candidate_page_invalid", error, retryable=False) from None
+
+    async def _handle_enrich_candidates(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(EnrichCandidatesRequest, arguments, "xianyu_enrich_candidates")
+        if self._enrichment_submitter is None:
+            raise _tool_error(
+                "enrichment_unavailable",
+                "当前运行时尚未装配短名单补证据组件。",
+                retryable=False,
+                details={},
+            )
+        async with self._operation_lock:
+            try:
+                job = self._enrichment_submitter.submit_shortlist(
+                    request.job_id,
+                    seller_candidate_ids=tuple(request.seller_candidate_ids),
+                    image_candidate_ids=tuple(request.image_candidate_ids or ()),
+                )
+                return _model_payload(self._progress(job))
+            except (EnrichmentError, RepositoryError) as error:
+                raise _domain_error("shortlist_rejected", error, retryable=False) from None
+
+    async def _handle_get_candidate_details(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(CandidateIdsRequest, arguments, "xianyu_get_candidate_details")
+        async with self._operation_lock:
+            self._require_job(request.job_id)
+            output = self._candidate_details(request.job_id, request.candidate_ids)
+            return _model_payload(output)
+
+    async def _handle_get_candidate_images(self, arguments: Mapping[str, JsonValue]) -> RichToolResult:
+        request = _parse_request(CandidateImagesRequest, arguments, "xianyu_get_candidate_images")
+        async with self._operation_lock:
+            self._require_job(request.job_id)
+            output, attachments = self._candidate_images(
+                request.job_id,
+                request.candidate_ids,
+                request.max_images_per_candidate,
+            )
+            return RichToolResult(payload=_model_payload(output), attachments=attachments)
+
+    async def _handle_get_research_report(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ReportRequest, arguments, "xianyu_get_research_report")
+        async with self._operation_lock:
+            self._require_job(request.job_id)
+            try:
+                report = self._analyzer.get_report(request.job_id)
+            except AnalysisError as error:
+                raise _domain_error("report_unavailable", error, retryable=False) from None
+            if report is None:
+                raise _tool_error(
+                    "report_not_ready",
+                    "研究报告尚未完成，请根据任务进度稍后再读取。",
+                    retryable=True,
+                    details={"job_id": request.job_id},
+                )
+            return _model_payload(self._report(report, include_top_candidates=request.include_top_candidates))
+
+    async def _handle_export_dataset(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ExportRequest, arguments, "xianyu_export_dataset")
+        async with self._operation_lock:
+            try:
+                result = self._exporter.export(
+                    request.job_id,
+                    ExportFormat(request.format),
+                    include_excluded=request.include_excluded,
+                )
+                return _model_payload(
+                    ExportOutput(
+                        job_id=result.job_id,
+                        format=result.format.value,
+                        record_count=result.record_count,
+                        path=str(result.path),
+                        sha256=result.sha256,
+                    )
+                )
+            except ExportError as error:
+                raise _domain_error("export_failed", error, retryable=False) from None
+
+    async def _handle_cancel_research(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(CancelRequest, arguments, "xianyu_cancel_research")
+        async with self._operation_lock:
+            try:
+                job = self._jobs.cancel_job(request.job_id)
+                return _model_payload(self._progress(job))
+            except RepositoryError as error:
+                raise _domain_error("cancel_failed", error, retryable=False) from None
+
+    def _status(self, include_recent_events: bool) -> StatusOutput:
+        now = datetime.now(UTC)
+        pause = self._safety.get_pause_snapshot()
+        if pause.login_paused:
+            login_state: Literal["unknown", "logged_out", "login_required", "logged_in"] = "login_required"
+        else:
+            local_login = self._login_session.status()
+            login_state = "logged_in" if local_login is LoginState.SAVED else "logged_out"
+
+        search = self._safety.get_budget_snapshot(NavigationKind.SEARCH, now=now)
+        detail = self._safety.get_budget_snapshot(NavigationKind.DETAIL, now=now)
+        seller = self._safety.get_budget_snapshot(NavigationKind.SELLER, now=now)
+        budgets = {
+            "search_2h": self._budget_window(
+                NavigationKind.SEARCH,
+                used=search.used_two_hours,
+                limit=DEFAULT_SAFETY_POLICY.search.two_hour_limit,
+                window=timedelta(hours=2),
+                now=now,
+            ),
+            "search_daily": self._budget_window(
+                NavigationKind.SEARCH,
+                used=search.used_rolling_day,
+                limit=cast(int, DEFAULT_SAFETY_POLICY.search.daily_limit),
+                window=timedelta(days=1),
+                now=now,
+            ),
+            "detail_2h": self._budget_window(
+                NavigationKind.DETAIL,
+                used=detail.used_two_hours,
+                limit=DEFAULT_SAFETY_POLICY.detail.two_hour_limit,
+                window=timedelta(hours=2),
+                now=now,
+            ),
+            "detail_daily": self._budget_window(
+                NavigationKind.DETAIL,
+                used=detail.used_rolling_day,
+                limit=cast(int, DEFAULT_SAFETY_POLICY.detail.daily_limit),
+                window=timedelta(days=1),
+                now=now,
+            ),
+            "seller_2h": self._budget_window(
+                NavigationKind.SELLER,
+                used=seller.used_two_hours,
+                limit=DEFAULT_SAFETY_POLICY.seller.two_hour_limit,
+                window=timedelta(hours=2),
+                now=now,
+            ),
+        }
+        active_job_count = int(
+            self._connection.execute(
+                f"SELECT count(*) FROM research_job WHERE state NOT IN ({','.join('?' for _ in _TERMINAL_STATES)})",
+                tuple(sorted(_TERMINAL_STATES)),
+            ).fetchone()[0]
+        )
+        recent_events = self._recent_events() if include_recent_events else None
+        risk_paused = pause.risk_paused or pause.process_failed_closed
+        risk_reason = pause.risk_reason
+        if pause.process_failed_closed:
+            risk_reason = "local_safety_storage_failure"
+        output = StatusOutput(
+            login_state=login_state,
+            risk_paused=risk_paused,
+            risk_reason=risk_reason,
+            cache_ttl_seconds=DEFAULT_SAFETY_POLICY.cache_ttl_seconds,
+            budgets=budgets,
+            active_job_count=active_job_count,
+        )
+        if recent_events is not None:
+            return output.model_copy(update={"recent_events": recent_events})
+        return output
+
+    def _budget_window(
+        self,
+        kind: NavigationKind,
+        *,
+        used: int,
+        limit: int,
+        window: timedelta,
+        now: datetime,
+    ) -> BudgetWindowOutput:
+        resets_at = None
+        if used >= limit:
+            cutoff = (now - window).isoformat(timespec="milliseconds")
+            rows = tuple(
+                self._connection.execute(
+                    """
+                    SELECT units, COALESCE(platform_called_at, reserved_at) AS budget_at
+                    FROM budget_event
+                    WHERE navigation_kind = ? AND outcome != 'cancelled_without_call'
+                      AND COALESCE(platform_called_at, reserved_at) > ?
+                    ORDER BY budget_at, budget_event_id
+                    """,
+                    (kind.value, cutoff),
+                )
+            )
+            units_to_release = used - limit + 1
+            released = 0
+            for row in rows:
+                released += int(row["units"])
+                if released >= units_to_release:
+                    resets_at = _parse_time(str(row["budget_at"])) + window
+                    break
+            if resets_at is None:
+                raise SafetyError("滚动预算记录无法计算恢复时间。")
+        return BudgetWindowOutput(used=used, limit=limit, resets_at=resets_at)
+
+    def _recent_events(self) -> list[str]:
+        rows = self._connection.execute(
+            "SELECT event_kind, detected_at FROM risk_event ORDER BY detected_at DESC, risk_event_id DESC LIMIT 20"
+        )
+        return [
+            f"{str(row['detected_at'])}：{_RISK_EVENT_LABELS.get(str(row['event_kind']), '检测到安全事件')}"
+            for row in rows
+        ]
+
+    def _require_job(self, job_id: str) -> JobRecord:
+        job = self._jobs.get_job(job_id)
+        if job is None:
+            raise _tool_error(
+                "research_not_found",
+                "研究任务不存在或已经过期清理。",
+                retryable=False,
+                details={"job_id": job_id},
+            )
+        return job
+
+    def _progress(self, job: JobRecord) -> ResearchProgressOutput:
+        queries = self._jobs.get_query_checkpoints(job.job_id)
+        if not queries:
+            raise RepositoryError("研究任务缺少查询变体。")
+        return ResearchProgressOutput(
+            job_id=job.job_id,
+            state=job.state.value,
+            cache_reused=job.cache_reused,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            resume_at=job.resume_at,
+            pause_reason=job.pause_reason,
+            coverage_conclusion=job.coverage_conclusion,
+            queries=[_query_progress(query) for query in queries],
+            counts=self._counts(job.job_id),
+        )
+
+    def _counts(self, job_id: str) -> ResearchCountsOutput:
+        raw_items = int(
+            self._connection.execute(
+                "SELECT COALESCE(sum(raw_item_count), 0) FROM query_variant WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+        )
+        item_counts = self._connection.execute(
+            """
+            SELECT count(*) AS total,
+                   sum(relevance = 'relevant') AS relevant,
+                   sum(relevance = 'uncertain') AS uncertain,
+                   sum(relevance = 'excluded') AS excluded,
+                   sum(
+                       relevance IN ('relevant', 'uncertain')
+                       AND detail_status = 'succeeded'
+                       AND score IS NOT NULL
+                       AND rank_position IS NOT NULL
+                   ) AS scored
+            FROM research_item WHERE job_id = ?
+            """,
+            (job_id,),
+        ).fetchone()
+        detail_counts = self._connection.execute(
+            """
+            SELECT count(DISTINCT item_id) AS attempted,
+                   count(DISTINCT CASE WHEN status = 'succeeded' THEN item_id END) AS succeeded
+            FROM detail_attempt WHERE job_id = ?
+            """,
+            (job_id,),
+        ).fetchone()
+        seller_counts = self._connection.execute(
+            """
+            SELECT count(DISTINCT attempt.seller_id) AS attempted,
+                   count(DISTINCT CASE WHEN snapshot.seller_snapshot_id IS NOT NULL
+                                       THEN attempt.seller_id END) AS succeeded
+            FROM seller_attempt attempt
+            JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
+            LEFT JOIN seller_snapshot snapshot
+              ON snapshot.job_id = attempt.job_id AND snapshot.seller_id = attempt.seller_id
+            WHERE attempt.job_id = ? AND event.platform_called_at IS NOT NULL
+            """,
+            (job_id,),
+        ).fetchone()
+        image_counts = self._connection.execute(
+            """
+            SELECT sum(image.status IN ('cached', 'rejected', 'failed')) AS attempted,
+                   sum(image.status = 'cached') AS succeeded
+            FROM candidate_enrichment enrichment
+            JOIN item_image image
+              ON image.job_id = enrichment.job_id AND image.item_id = enrichment.item_id
+            WHERE enrichment.job_id = ? AND enrichment.image_requested = 1
+              AND image.position <= ?
+            """,
+            (job_id, DEFAULT_SAFETY_POLICY.max_images_per_candidate),
+        ).fetchone()
+        if item_counts is None or detail_counts is None or seller_counts is None or image_counts is None:
+            raise RepositoryError("研究任务计数读取失败。")
+        return ResearchCountsOutput(
+            raw_items=raw_items,
+            unique_items=int(item_counts["total"] or 0),
+            relevant_items=int(item_counts["relevant"] or 0),
+            uncertain_items=int(item_counts["uncertain"] or 0),
+            excluded_items=int(item_counts["excluded"] or 0),
+            details_attempted=int(detail_counts["attempted"] or 0),
+            details_succeeded=int(detail_counts["succeeded"] or 0),
+            scored_items=int(item_counts["scored"] or 0),
+            sellers_attempted=int(seller_counts["attempted"] or 0),
+            sellers_succeeded=int(seller_counts["succeeded"] or 0),
+            images_attempted=int(image_counts["attempted"] or 0),
+            images_succeeded=int(image_counts["succeeded"] or 0),
+        )
+
+    def _ranked_candidates(self, job_id: str, revision: int) -> dict[str, CandidateAnalysis]:
+        cached = self._analysis_cache.get(job_id)
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+        candidates = self._analyzer.get_ranked_candidates(job_id)
+        result = {} if candidates is None else {candidate.item_id: candidate for candidate in candidates}
+        self._analysis_cache[job_id] = (revision, result)
+        if len(self._analysis_cache) > 2:
+            oldest_other_job_id = next(key for key in self._analysis_cache if key != job_id)
+            self._analysis_cache.pop(oldest_other_job_id, None)
+        return result
+
+    def _candidate_display(self, job_id: str, item_ids: Sequence[str]) -> dict[str, sqlite3.Row]:
+        if not item_ids:
+            return {}
+        placeholders = ",".join("?" for _ in item_ids)
+        rows = self._connection.execute(
+            f"""
+            SELECT ri.*,
+                   COALESCE(detail.title, snapshot.title) AS compact_title,
+                   COALESCE(detail.price_cents, snapshot.price_cents) AS compact_price_cents,
+                   detail.condition_text AS compact_condition,
+                   snapshot.region AS compact_region
+            FROM research_item ri
+            LEFT JOIN item_detail detail
+              ON detail.job_id = ri.job_id AND detail.item_id = ri.item_id
+            LEFT JOIN item_snapshot snapshot
+              ON snapshot.snapshot_id = (
+                  SELECT max(latest.snapshot_id) FROM item_snapshot latest
+                  WHERE latest.job_id = ri.job_id AND latest.item_id = ri.item_id
+              )
+            WHERE ri.job_id = ? AND ri.item_id IN ({placeholders})
+            """,
+            (job_id, *item_ids),
+        )
+        return {str(row["item_id"]): row for row in rows}
+
+    def _candidate_summary(
+        self,
+        record: CandidateRecord,
+        display: Mapping[str, sqlite3.Row],
+        ranked: Mapping[str, CandidateAnalysis],
+    ) -> CandidateSummaryOutput:
+        row = display.get(record.item_id)
+        analysis = ranked.get(record.item_id)
+        region = None if row is None or row["compact_region"] is None else str(row["compact_region"])
+        condition = None if row is None or row["compact_condition"] is None else str(row["compact_condition"])
+        return _candidate_summary_output(
+            item_id=record.item_id,
+            title=record.title,
+            price_cents=record.price_cents,
+            relevance=record.relevance,
+            exclusion_reason=record.exclusion_reason,
+            detail_status=record.detail_status,
+            score=record.score,
+            rank_position=record.rank_position,
+            first_seen_at=record.first_seen_at,
+            last_seen_at=record.last_seen_at,
+            region=region,
+            condition=condition,
+            analysis=analysis,
+        )
+
+    def _candidate_details(self, job_id: str, candidate_ids: Sequence[str]) -> CandidateDetailsOutput:
+        placeholders = ",".join("?" for _ in candidate_ids)
+        rows = self._connection.execute(
+            f"""
+            SELECT detail.*,
+                   profile.display_name AS profile_display_name,
+                   profile.public_metrics_json AS profile_metrics_json,
+                   profile.collected_at AS profile_collected_at
+            FROM research_item item
+            JOIN item_detail detail
+              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
+            JOIN detail_attempt attempt
+              ON attempt.attempt_id = detail.attempt_id AND attempt.status = 'succeeded'
+            LEFT JOIN seller_snapshot profile
+              ON profile.job_id = detail.job_id AND profile.seller_id = detail.seller_id
+            WHERE item.job_id = ? AND item.item_id IN ({placeholders})
+              AND item.detail_status = 'succeeded'
+            """,
+            (job_id, *candidate_ids),
+        )
+        by_id = {str(row["item_id"]): row for row in rows}
+        items: list[CandidateDetailOutput] = []
+        missing: list[str] = []
+        for candidate_id in candidate_ids:
+            row = by_id.get(candidate_id)
+            if row is None:
+                missing.append(candidate_id)
+                continue
+            image_rows = tuple(
+                self._connection.execute(
+                    "SELECT * FROM item_image WHERE job_id = ? AND item_id = ? ORDER BY position LIMIT 5",
+                    (job_id, candidate_id),
+                )
+            )
+            image_count = int(
+                self._connection.execute(
+                    "SELECT count(*) FROM item_image WHERE job_id = ? AND item_id = ?",
+                    (job_id, candidate_id),
+                ).fetchone()[0]
+            )
+            items.append(
+                CandidateDetailOutput(
+                    candidate_id=candidate_id,
+                    item_id=candidate_id,
+                    title=_bounded_text(str(row["title"]), 1000),
+                    price=_cents_to_yuan(int(row["price_cents"])),
+                    original_price=(
+                        None
+                        if row["original_price_cents"] is None
+                        else _cents_to_yuan(int(row["original_price_cents"]))
+                    ),
+                    description=_bounded_text(str(row["description"]), 20_000),
+                    condition=(
+                        None if row["condition_text"] is None else _bounded_text(str(row["condition_text"]), 500)
+                    ),
+                    published_at=(
+                        None if row["published_at"] is None else _bounded_text(str(row["published_at"]), 200)
+                    ),
+                    collected_at=_parse_time(str(row["collected_at"])),
+                    interaction_metrics=_nonnegative_integer_map(row["interaction_metrics_json"]),
+                    seller=_seller_snapshot(row),
+                    image_count=image_count,
+                    images=[_image_evidence(image) for image in image_rows],
+                )
+            )
+        return CandidateDetailsOutput(job_id=job_id, items=items, missing_candidate_ids=missing)
+
+    def _candidate_images(
+        self,
+        job_id: str,
+        candidate_ids: Sequence[str],
+        maximum: int,
+    ) -> tuple[CandidateImagesOutput, tuple[BinaryAttachment, ...]]:
+        placeholders = ",".join("?" for _ in candidate_ids)
+        eligible = {
+            str(row["item_id"])
+            for row in self._connection.execute(
+                f"""
+                SELECT item_id FROM candidate_enrichment
+                WHERE job_id = ? AND image_requested = 1 AND item_id IN ({placeholders})
+                """,
+                (job_id, *candidate_ids),
+            )
+        }
+        groups: list[CandidateImageGroupOutput] = []
+        missing: list[str] = []
+        attachments: list[BinaryAttachment] = []
+        attachment_bytes = 0
+        for candidate_id in candidate_ids:
+            if candidate_id not in eligible:
+                missing.append(candidate_id)
+                continue
+            rows = tuple(
+                self._connection.execute(
+                    """
+                    SELECT * FROM item_image
+                    WHERE job_id = ? AND item_id = ? AND status = 'cached' AND position <= ?
+                    ORDER BY position LIMIT ?
+                    """,
+                    (job_id, candidate_id, maximum, maximum),
+                )
+            )
+            verified: list[_VerifiedImage] = []
+            for row in rows:
+                image = self._read_cached_image(row, candidate_id=candidate_id)
+                attachment_bytes += len(image.attachment.data)
+                if attachment_bytes > MAX_TOOL_ATTACHMENT_BYTES:
+                    raise _tool_error(
+                        "image_response_too_large",
+                        "本次图片证据超过 25 MiB 总上限，请减少候选或每项图片数。",
+                        retryable=False,
+                        details={},
+                    )
+                verified.append(image)
+            groups.append(
+                CandidateImageGroupOutput(
+                    candidate_id=candidate_id,
+                    images=[image.metadata for image in verified],
+                )
+            )
+            attachments.extend(image.attachment for image in verified)
+        return (
+            CandidateImagesOutput(job_id=job_id, candidates=groups, missing_candidate_ids=missing),
+            tuple(attachments),
+        )
+
+    def _read_cached_image(self, row: sqlite3.Row, *, candidate_id: str) -> _VerifiedImage:
+        cached_name = row["cached_name"]
+        if not isinstance(cached_name, str) or _CACHED_IMAGE_NAME_RE.fullmatch(cached_name) is None:
+            raise _cached_image_error(candidate_id, row["image_id"])
+        _assert_images_root_current(self._configured_images_root, self._images_root)
+        path = self._images_root / cached_name
+        if path.is_symlink() or _is_reparse_point(path):
+            raise _cached_image_error(candidate_id, row["image_id"])
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            raise _cached_image_error(candidate_id, row["image_id"]) from None
+        if not resolved.is_relative_to(self._images_root) or resolved != path:
+            raise _cached_image_error(candidate_id, row["image_id"])
+        try:
+            with resolved.open("rb") as stream:
+                before = os.fstat(stream.fileno())
+                data = stream.read(DEFAULT_SAFETY_POLICY.max_image_bytes + 1)
+                after = os.fstat(stream.fileno())
+        except OSError:
+            raise _cached_image_error(candidate_id, row["image_id"]) from None
+        try:
+            resolved_after = path.resolve(strict=True)
+        except OSError:
+            raise _cached_image_error(candidate_id, row["image_id"]) from None
+        if (
+            _file_identity(before) != _file_identity(after)
+            or path.is_symlink()
+            or _is_reparse_point(path)
+            or resolved_after != resolved
+            or not 0 < len(data) <= DEFAULT_SAFETY_POLICY.max_image_bytes
+        ):
+            raise _cached_image_error(candidate_id, row["image_id"])
+        digest = sha256(data).hexdigest()
+        try:
+            with Image.open(BytesIO(data)) as image:
+                image_format = image.format
+                width, height = image.size
+                image.verify()
+        except (OSError, UnidentifiedImageError, ValueError):
+            raise _cached_image_error(candidate_id, row["image_id"]) from None
+        mime_type = Image.MIME.get(image_format or "")
+        if mime_type not in {"image/jpeg", "image/png", "image/webp"}:
+            raise _cached_image_error(candidate_id, row["image_id"])
+        expected = (
+            row["mime_type"],
+            row["byte_size"],
+            row["width"],
+            row["height"],
+            row["sha256"],
+        )
+        actual = (mime_type, len(data), width, height, digest)
+        if expected != actual or width > 1600 or height > 1600:
+            raise _cached_image_error(candidate_id, row["image_id"])
+        metadata = _image_evidence(row)
+        return _VerifiedImage(
+            metadata=metadata,
+            attachment=BinaryAttachment(
+                mime_type=cast(Literal["image/jpeg", "image/png", "image/webp"], mime_type), data=data
+            ),
+        )
+
+    def _report(self, report: ResearchReport, *, include_top_candidates: bool) -> ResearchReportOutput:
+        top = report.top_candidates if include_top_candidates else ()
+        display = self._candidate_display(report.job_id, tuple(candidate.item_id for candidate in top))
+        summaries: list[CandidateSummaryOutput] = []
+        for candidate in top:
+            row = display.get(candidate.item_id)
+            if row is None:
+                raise AnalysisError("报告候选与研究任务关联不一致。")
+            summaries.append(
+                _candidate_summary_output(
+                    item_id=candidate.item_id,
+                    title=candidate.title,
+                    price_cents=candidate.price_cents,
+                    relevance=str(row["relevance"]),
+                    exclusion_reason=None if row["exclusion_reason"] is None else str(row["exclusion_reason"]),
+                    detail_status=str(row["detail_status"]),
+                    score=candidate.score,
+                    rank_position=candidate.rank_position,
+                    first_seen_at=_parse_time(str(row["first_seen_at"])),
+                    last_seen_at=_parse_time(str(row["last_seen_at"])),
+                    region=candidate.region,
+                    condition=candidate.condition_text,
+                    analysis=candidate,
+                )
+            )
+        return ResearchReportOutput(
+            job_id=report.job_id,
+            state=report.state.value,
+            analysis_version=report.analysis_version,
+            collected_from=report.collected_from,
+            collected_to=report.collected_to,
+            cache_reused=report.cache_reused,
+            coverage_conclusion=report.coverage_conclusion,
+            queries=[
+                QueryProgressOutput(
+                    keyword=query.keyword,
+                    position=query.position,
+                    pages=query.pages,
+                    raw_items=query.raw_items,
+                    unique_items=query.unique_items,
+                    relevant_items=query.relevant_items,
+                    stop_reason=query.stop_reason,
+                    coverage=cast(Literal["not_started", "collecting", "complete", "partial"], query.coverage),
+                )
+                for query in report.queries
+            ],
+            counts=ResearchCountsOutput(
+                raw_items=report.counts.raw_items,
+                unique_items=report.counts.unique_items,
+                relevant_items=report.counts.relevant_items,
+                uncertain_items=report.counts.uncertain_items,
+                excluded_items=report.counts.excluded_items,
+                details_attempted=report.counts.details_attempted,
+                details_succeeded=report.counts.details_succeeded,
+                scored_items=report.counts.scored_items,
+                sellers_attempted=report.counts.sellers_attempted,
+                sellers_succeeded=report.counts.sellers_succeeded,
+                images_attempted=report.counts.images_attempted,
+                images_succeeded=report.counts.images_succeeded,
+            ),
+            detail_success_rate=report.detail_success_rate,
+            seller_success_rate=report.seller_success_rate,
+            image_success_rate=report.image_success_rate,
+            price_statistics=PriceStatisticsOutput(
+                sample_size=report.price_statistics.sample_size,
+                minimum=report.price_statistics.minimum,
+                q1=report.price_statistics.q1,
+                median=report.price_statistics.median,
+                q3=report.price_statistics.q3,
+                maximum=report.price_statistics.maximum,
+                low_outlier_threshold=report.price_statistics.low_outlier_threshold,
+            ),
+            top_candidates=summaries,
+            warnings=list(report.warnings),
+        )
+
+
+def _parse_request[T: _RequestModel](
+    model: type[T],
+    arguments: Mapping[str, JsonValue],
+    tool_name: str,
+) -> T:
+    try:
+        return model.model_validate(dict(arguments), strict=True)
+    except (ValidationError, TypeError, ValueError):
+        raise _tool_error(
+            "invalid_tool_arguments",
+            "工具参数不符合只读契约。",
+            retryable=False,
+            details={"tool_name": tool_name},
+        ) from None
+
+
+def _model_payload(model: _OutputModel) -> dict[str, JsonValue]:
+    return cast(dict[str, JsonValue], model.model_dump(mode="json", exclude_unset=True))
+
+
+def _tool_error(
+    code: str,
+    message: str,
+    *,
+    retryable: bool,
+    details: dict[str, JsonValue],
+) -> ToolError:
+    return ToolError(ErrorEnvelope(code=code, message=message, retryable=retryable, details=details))
+
+
+def _domain_error(code: str, error: Exception, *, retryable: bool) -> ToolError:
+    message = _DOMAIN_ERROR_MESSAGES.get(code, "本地组件拒绝了当前操作，内部异常内容已隐藏。")
+    return _tool_error(code, message, retryable=retryable, details={"error_type": type(error).__name__})
+
+
+def _price_to_cents(value: PriceInput | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        amount = Decimal(str(value))
+        cents = amount * 100
+    except (InvalidOperation, ValueError):
+        raise _tool_error(
+            "invalid_price",
+            "价格必须是最多保留两位小数的有限人民币金额。",
+            retryable=False,
+            details={},
+        ) from None
+    if not amount.is_finite() or cents != cents.to_integral_value() or not 0 <= cents <= _MAX_SQLITE_INTEGER:
+        raise _tool_error(
+            "invalid_price",
+            "价格必须是最多保留两位小数的有限人民币金额。",
+            retryable=False,
+            details={},
+        )
+    return int(cents)
+
+
+def _cents_to_yuan(cents: int) -> int | float:
+    return cents // 100 if cents % 100 == 0 else cents / 100
+
+
+def _bounded_text(value: str, maximum: int) -> str:
+    return value if len(value) <= maximum else value[:maximum]
+
+
+def _query_progress(query: QueryCheckpoint) -> QueryProgressOutput:
+    return QueryProgressOutput(
+        keyword=query.keyword,
+        position=query.position,
+        pages=query.page_count,
+        raw_items=query.raw_item_count,
+        unique_items=query.unique_item_count,
+        relevant_items=query.relevant_item_count,
+        stop_reason=None if query.stop_reason is None else query.stop_reason.value,
+        coverage=cast(Literal["not_started", "collecting", "complete", "partial"], query.coverage_state),
+    )
+
+
+def _candidate_summary_output(
+    *,
+    item_id: str,
+    title: str | None,
+    price_cents: int | None,
+    relevance: str,
+    exclusion_reason: str | None,
+    detail_status: str,
+    score: float | None,
+    rank_position: int | None,
+    first_seen_at: datetime,
+    last_seen_at: datetime,
+    region: str | None,
+    condition: str | None,
+    analysis: CandidateAnalysis | None,
+) -> CandidateSummaryOutput:
+    if _CANDIDATE_ID_RE.fullmatch(item_id) is None:
+        raise RepositoryError("候选 ID 不符合 MCP 安全契约。")
+    evidence = None
+    components = None
+    if analysis is not None:
+        evidence = {
+            key: EvidenceOutput(value=_summary_evidence_value(key, value.value), source=value.source.value)
+            for key, value in analysis.evidence.items()
+            if key in _SUMMARY_EVIDENCE_KEYS
+        }
+        components = [
+            ScoreComponentOutput(
+                name=component.name,
+                value=component.value,
+                raw_value=component.raw_value,
+                evidence_keys=list(component.evidence_keys),
+                reason=component.reason,
+            )
+            for component in analysis.score_components
+        ]
+    region_value = analysis.region if analysis is not None else region
+    condition_value = analysis.condition_text if analysis is not None else condition
+    output = CandidateSummaryOutput(
+        candidate_id=item_id,
+        item_id=item_id,
+        title=None if title is None else _bounded_text(title, 1000),
+        price=None if price_cents is None else _cents_to_yuan(price_cents),
+        item_url=f"https://www.goofish.com/item?id={item_id}",
+        region=None if region_value is None else _bounded_text(region_value, 200),
+        condition=None if condition_value is None else _bounded_text(condition_value, 500),
+        relevance=cast(Literal["relevant", "uncertain", "excluded"], relevance),
+        exclusion_reason=exclusion_reason,
+        detail_status=cast(Literal["pending", "succeeded", "failed", "not_applicable"], detail_status),
+        score=analysis.score if analysis is not None else score,
+        rank_position=analysis.rank_position if analysis is not None else rank_position,
+        first_seen_at=first_seen_at,
+        last_seen_at=last_seen_at,
+        price_percentile=None if analysis is None else analysis.price_percentile,
+        description_completeness=None if analysis is None else analysis.description_completeness,
+        seller_signal=(
+            None if analysis is None or analysis.seller_signal is None else _bounded_text(analysis.seller_signal, 1000)
+        ),
+        risk_labels=[] if analysis is None else list(analysis.risk_labels),
+    )
+    if analysis is not None:
+        return output.model_copy(update={"score_components": components, "evidence": evidence})
+    return output
+
+
+def _seller_snapshot(row: sqlite3.Row) -> SellerSnapshotOutput | None:
+    seller_id = row["seller_id"]
+    if seller_id is None:
+        return None
+    detail_snapshot = _json_object(row["detail_snapshot_json"])
+    detail_seller = detail_snapshot.get("seller")
+    detail_seller_mapping = cast(dict[str, object], detail_seller) if isinstance(detail_seller, dict) else {}
+    if row["profile_collected_at"] is not None:
+        display_name = (
+            None if row["profile_display_name"] is None else _bounded_text(str(row["profile_display_name"]), 200)
+        )
+        metrics = _public_metrics(row["profile_metrics_json"])
+        collected_at = _parse_time(str(row["profile_collected_at"]))
+    else:
+        raw_name = detail_seller_mapping.get("display_name")
+        display_name = _bounded_text(raw_name, 200) if isinstance(raw_name, str) else None
+        metrics = _public_metrics(detail_seller_mapping.get("public_metrics"))
+        collected_at = _parse_time(str(row["collected_at"]))
+    return SellerSnapshotOutput(
+        seller_id=str(seller_id),
+        display_name=display_name,
+        collected_at=collected_at,
+        public_metrics=metrics,
+    )
+
+
+def _image_evidence(row: sqlite3.Row) -> ImageEvidenceOutput:
+    return ImageEvidenceOutput(
+        image_id=str(row["image_id"]),
+        position=int(row["position"]),
+        status=cast(Literal["metadata_only", "cached", "rejected", "failed"], str(row["status"])),
+        mime_type=(
+            None
+            if row["mime_type"] is None
+            else cast(Literal["image/jpeg", "image/png", "image/webp"], str(row["mime_type"]))
+        ),
+        byte_size=None if row["byte_size"] is None else int(row["byte_size"]),
+        width=None if row["width"] is None else int(row["width"]),
+        height=None if row["height"] is None else int(row["height"]),
+        sha256=None if row["sha256"] is None else str(row["sha256"]),
+        rejection_reason=None if row["rejection_reason"] is None else str(row["rejection_reason"]),
+    )
+
+
+def _nonnegative_integer_map(value: object) -> dict[str, int]:
+    parsed = _json_object(value)
+    return {key: raw_value for key, raw_value in parsed.items() if type(raw_value) is int and raw_value >= 0}
+
+
+def _public_metrics(value: object) -> dict[str, PublicMetric]:
+    parsed = _json_object(value) if not isinstance(value, dict) else cast(dict[str, object], value)
+    result: dict[str, PublicMetric] = {}
+    for key, raw_value in parsed.items():
+        if not key or len(key) > 100:
+            continue
+        if isinstance(raw_value, str):
+            result[key] = raw_value[:200]
+        elif type(raw_value) in {int, float, bool} and (
+            not isinstance(raw_value, float) or raw_value == raw_value and abs(raw_value) != float("inf")
+        ):
+            result[key] = cast(PublicMetric, raw_value)
+    return result
+
+
+def _json_object(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        return cast(dict[str, object], value)
+    try:
+        parsed = cast(object, json.loads(str(value)))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    unknown_mapping = cast(dict[object, object], parsed)
+    if any(not isinstance(key, str) for key in unknown_mapping):
+        return {}
+    return cast(dict[str, object], unknown_mapping)
+
+
+def _json_value(value: object) -> JsonValue:
+    try:
+        return cast(JsonValue, json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False)))
+    except (TypeError, ValueError, OverflowError):
+        raise AnalysisError("候选证据包含无法安全返回的值。") from None
+
+
+def _summary_evidence_value(key: str, value: object) -> JsonValue:
+    if isinstance(value, str):
+        maximum = {
+            "title": 1000,
+            "list_title": 1000,
+            "region": 200,
+            "condition_text": 500,
+            "published_at": 200,
+        }.get(key)
+        if maximum is not None:
+            value = _bounded_text(value, maximum)
+    return _json_value(value)
+
+
+def _validate_images_root(images_dir: Path) -> Path:
+    if not images_dir.is_absolute():
+        raise ValueError("图片缓存目录必须是绝对路径。")
+    images_dir.mkdir(parents=True, exist_ok=True)
+    if images_dir.is_symlink() or _is_reparse_point(images_dir):
+        raise ValueError("图片缓存目录不能是符号链接或重解析点。")
+    return images_dir.resolve(strict=True)
+
+
+def _assert_images_root_current(configured: Path, expected: Path) -> None:
+    if configured.is_symlink() or _is_reparse_point(configured):
+        raise ToolError(
+            ErrorEnvelope(
+                code="cached_image_invalid",
+                message="图片缓存目录完整性校验失败。",
+                retryable=False,
+                details={},
+            )
+        )
+    try:
+        current = configured.resolve(strict=True)
+    except OSError:
+        raise _tool_error(
+            "cached_image_invalid",
+            "图片缓存目录完整性校验失败。",
+            retryable=False,
+            details={},
+        ) from None
+    if current != expected:
+        raise _tool_error(
+            "cached_image_invalid",
+            "图片缓存目录完整性校验失败。",
+            retryable=False,
+            details={},
+        )
+
+
+def _cached_image_error(candidate_id: str, image_id: object) -> ToolError:
+    return _tool_error(
+        "cached_image_invalid",
+        "净化图片缓存未通过完整性校验，已拒绝返回。",
+        retryable=False,
+        details={"candidate_id": candidate_id, "image_id": str(image_id)},
+    )
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return bool(attributes & 0x400)
+
+
+def _file_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns)
+
+
+def _parse_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+
+
+@contextmanager
+def _read_snapshot(connection: sqlite3.Connection) -> Generator[None, None, None]:
+    if connection.in_transaction:
+        raise RepositoryError("候选读取不能嵌套本地数据库事务。")
+    try:
+        connection.execute("BEGIN")
+        yield
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
