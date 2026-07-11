@@ -13,6 +13,7 @@
 - 第一个在线测试关键词逐字使用 `小米7sPRO12+256`，第二个关键词只能作为可选规范化别名。
 - 平台只读，不收藏、不聊天、不发布、不删除、不下单；不实现代理池、账号池、验证码绕过或浏览器指纹伪造。
 - 每次只执行一个 Action：标记进行中 -> 实现 -> 运行表内验证命令 -> 修复至通过 -> 更新状态 -> 敏感文件检查 -> `git-commit` 提交。
+- 单个 Action 最多允许 10 次正式验证；第 10 次仍失败才标记“需人工介入”，此前持续执行“验证 -> 修复 -> 重试”，避免无人值守时因三次上限提前中断。
 - `PLAN_REVIEW.md` 作为旧方案审阅记录永久保留，不在实施中改写。
 
 ## Phase 0: 基线与供应链 [✅]
@@ -30,7 +31,7 @@
 | 涉及文件 | `PLAN.md` `.gitignore` |
 | 验证命令 | `git rev-parse --is-inside-work-tree; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git check-ignore --no-index .runtime/ data/ logs/ exports/ images/ build/ dist/; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not (Test-Path PLAN_REVIEW.md)) { exit 1 }` |
 | 验证预期 | Git 仓库存在，所有运行态目录均被忽略，`PLAN_REVIEW.md` 保留 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 04:14:06 |
 | 备注 | 首次验证因不存在目录缺少尾随斜杠而失败，已修正验证命令；首次提交仅包含计划、审阅记录和忽略规则 |
 
@@ -44,7 +45,7 @@
 | 涉及文件 | `scripts/bootstrap-dev.ps1` `pyproject.toml` `requirements.lock` |
 | 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap-dev.ps1 -Check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -c "import sys; assert sys.version_info[:3] == (3, 12, 10)"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $registered = (py -0p 2>&1 | Out-String); if ($registered -match [regex]::Escape((Resolve-Path '.runtime').Path)) { exit 1 }` |
 | 验证预期 | 隔离解释器为 3.12.10，锁定依赖可完整安装，不修改系统 PATH 或 py launcher |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 04:23:10 |
 | 备注 | 首次检查发现官方安装器注册了项目解释器，已增加精确清理和验证；`.runtime` 仅为本地开发运行态，不提交 |
 
@@ -58,7 +59,7 @@
 | 涉及文件 | `LICENSE` `NOTICE` `docs/RESEARCH.md` |
 | 验证命令 | `.runtime\python.exe -c "from pathlib import Path; t=Path('docs/RESEARCH.md').read_text('utf-8'); assert all(x in t for x in ['dd65adff42b31aaa6271069445d9d798dd3f61bd','125614626f122606a7b3441aca65a59f4d5b039f','c2e8b05b1a73ce9902b34c547565bebb879adc5b','#488','#491']); assert Path('LICENSE').exists() and Path('NOTICE').exists()"` |
 | 验证预期 | 固定提交、许可证、安全问题和排除决策均可离线审计 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 04:26:56 |
 | 备注 | Usagi 仅参考数据管线，不复制其 Web 服务和规避逻辑 |
 
@@ -72,7 +73,7 @@
 | 涉及文件 | `scripts/verify-upstream.ps1` `docs/UPSTREAM_BASELINE.md` |
 | 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-upstream.ps1 -VerifyRecorded` |
 | 验证预期 | 提交 SHA、命令、退出码和环境均有记录；失败也按真实基线记录而非伪造通过 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 04:33:37 |
 | 备注 | 上游结果：安装 0、pytest 1（117 passed/2 failed）、ruff 0、build 0；上游失败不阻断本项目 |
 
@@ -91,7 +92,7 @@
 | 涉及文件 | `plugin/xianyu-shopping-assistant/.codex-plugin/plugin.json` `plugin/xianyu-shopping-assistant/.mcp.json` `plugin/xianyu-shopping-assistant/scripts/start-mcp.ps1` |
 | 验证命令 | `.runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py plugin\xianyu-shopping-assistant` |
 | 验证预期 | 插件名、版本、能力和 MCP companion 均通过当前 Codex 校验器 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 04:36:24 |
 | 备注 | 不在此 Action 安装到个人 marketplace |
 
@@ -105,7 +106,7 @@
 | 涉及文件 | `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/agents/openai.yaml` |
 | 验证命令 | `$env:PYTHONUTF8='1'; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\skill-creator\scripts\quick_validate.py plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant` |
 | 验证预期 | Skill 命名、frontmatter、UI 元数据和隐式调用策略全部有效 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 04:45:35 |
 | 备注 | 首次验证因系统校验器按 GBK 读取 UTF-8 中文而失败，已显式启用 PYTHONUTF8；完整工作流在 Action 4.2 前向验证 |
 
@@ -119,7 +120,7 @@
 | 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `tests/contract/test_openapi_contract.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_openapi_contract.py -q` |
 | 验证预期 | 工具名唯一、schema 严格、无任意 URL/路径/秘密字段，清单与 OpenAPI 完全一致 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 04:58:21 |
 | 备注 | 首次验证因测试辅助函数的 list 分支位置错误而无法收集，已修正；生成器校验为 12 tools、0 errors、0 warnings，并补回严格 additionalProperties；Breaking change 必须新增工具 ID，不原地改名 |
 
@@ -133,7 +134,7 @@
 | 涉及文件 | `pyproject.toml` `src/xianyu_shopping_assistant/__init__.py` `src/xianyu_shopping_assistant/models.py` `src/xianyu_shopping_assistant/registry.py` `tests/contract/test_registry.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_registry.py -q` |
 | 验证预期 | Registry 仅含契约工具，错误均包含 code/message/retryable/details |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 05:12:05 |
 | 备注 | pytest 通过 src 导入源码，Pyright 使用项目 `.runtime` 解析依赖；错误不保留内部 traceback 因果链，Phase 1 契约回归 12 passed；所有日志和用户错误使用中文 |
 
@@ -152,7 +153,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/config.py` `src/xianyu_shopping_assistant/logging.py` `tests/unit/test_config_logging.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_config_logging.py -q` |
 | 验证预期 | 默认预算符合计划，Cookie/Token/Authorization 不出现在日志中 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 05:21:42 |
 | 备注 | 搜索 15–30 秒/10 页冷却 300 秒/2h 20/日 60；详情 15–30 秒/20 项冷却 600 秒/2h 40/日 120；卖家 20–40 秒/5 项冷却 300 秒/2h 10/任务 20；全局平台并发 1；运行目录固定为 `%LOCALAPPDATA%\XianyuShoppingAssistant`，日志仅写脱敏 stderr 和轮转文件 |
 
@@ -166,7 +167,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `tests/unit/test_storage_migrations.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_storage_migrations.py -q` |
 | 验证预期 | 空库和重复迁移均成功，约束、索引、外键和 WAL 正确 |
-| 重试次数 | 2/3 |
+| 重试次数 | 2/10 |
 | 完成时间 | 2026-07-11 05:36:48 |
 | 备注 | 首次验证因测试直接比较 sqlite3.Row 与 tuple 而失败；第二次发现双连接首次切换 WAL 的锁竞态，已增加仅限本地 WAL 初始化的短时重试；v1 共 20 张 STRICT 表，迁移含校验和与原子回滚，预算/风险审计不随任务删除；不使用 ORM，保持迁移和 SQL 可审计 |
 
@@ -180,7 +181,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_storage_migrations.py` `tests/unit/test_repository.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_repository.py -q` |
 | 验证预期 | 重复请求不创建新任务，分页无遗漏，清理不删除登录态，缺席项不标记售出 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 05:58:18 |
 | 备注 | 定向 8 passed、迁移 8 passed、全量 32 passed，Ruff/Pyright 通过；缓存键保留原始平台词，任务与查询均用 revision CAS，任务/候选游标冻结首屏快照，乱序观测保持最早/最晚时间；仅清理 finished_at 明确且超过 30 天的终态任务，登录态、预算和风险状态均保留；数据库不保存账号密码 |
 
@@ -194,7 +195,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/session.py` `tests/unit/test_session_security.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_session_security.py -q` |
 | 验证预期 | Windows 可加密往返，非 Windows 测试使用受控替身，源码无 Cookie 注入或指纹修改 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 06:37:54 |
 | 备注 | Windows 真实 DPAPI 与离线替身共 18 passed，全量 50 passed，Ruff、Action 定向 Pyright 及全部 src Pyright 通过；登录态严格校验后仅以当前用户 DPAPI 密文原子保存，失败保留旧状态；固定 `channel=chrome`、`headless=false` 和非持久上下文，不读取日常 Chrome Profile，不注入 Cookie，不修改 UA/webdriver/AutomationControlled；全项目 Pyright 另发现既有 contract 测试 8 个 Unknown 类型问题，须在 Phase Gate 前独立修复 |
 
@@ -208,7 +209,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/safety.py` `src/xianyu_shopping_assistant/session.py` `tests/unit/test_storage_migrations.py` `tests/unit/test_repository.py` `tests/unit/test_safety.py` `tests/unit/test_session_security.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_safety.py tests\unit\test_session_security.py tests\unit\test_storage_migrations.py tests\unit\test_repository.py -q` |
 | 验证预期 | 达到预算进入 waiting_budget；风险首次出现持久暂停且后续平台调用计数为零 |
-| 重试次数 | 0/3（第二轮） |
+| 重试次数 | 0/10（第二轮） |
 | 完成时间 | 2026-07-11 08:42:01 |
 | 备注 | 风控恢复不暴露为 MCP 工具；首轮第 3 次正式 Quick-check 为 39 passed/1 failed，原因是旧测试仍假设跨导航类型可零间隔调用，保留记录后按用户持续完成授权开启第二轮；第二轮正式 Quick-check 102 passed，全量 118 passed，Ruff 与定向严格 Pyright 通过。研究与扫码共享 SQLite 单飞；登录等待期间持续识别主框架 403/429 和可见挑战；DPAPI 保存成功后才清登录暂停；证据严格类型化；SQLite 安全写失败通过进程共享 latch 关闭全部仓库实例；v2 安全状态保守迁移且候选在等待、暂停、失败、取消时仍可本地读取。硬崩溃遗留活动槽由 Action 2.6 原子收敛 |
 
@@ -222,7 +223,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/worker.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_worker.py -q` |
 | 验证预期 | 不产生双 worker，重启不重复完成步骤，取消只改变本地任务状态 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 13:22:52 |
 | 备注 | 不注册 Windows 服务、不自启动；正式 Quick-check 28 passed，Action 2.5 回归 117 passed，全量 161 passed，Ruff 与定向严格 Pyright 通过。SQLite 租约 45 秒、10 秒心跳与单调 fencing token 覆盖 reserve/authorize/checkpoint/风险/失败/取消；同 owner 也不能复用未过期租约。接管在同一事务收敛 reserved、未知 platform_called 与中断登录，后两者持久隔离 240 秒；已提交详情/卖家 checkpoint 不降级、不重放。长步骤独立心跳、空闲 supervisor、取消清理、扫码 240 秒边界、预算精确恢复、旧 worker 六类 mutation 和推进时钟均有双连接回归；最终只读安全审计未发现 P1/P2。真实 Windows 硬崩溃与断电仍由后续离线 E2E/安装验收覆盖 |
 
@@ -241,7 +242,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/search.py` `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_search.py` `tests/unit/test_repository.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_search.py -q` |
 | 验证预期 | 多页 fixture 全部入库，任何缺口或非自然结束均标记 partial |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 15:12:00 |
 | 备注 | 页面响应优先解析商品，DOM 可提供下一页按钮和当前页码证据；游标和平台总数为可选证据，不实现私有签名。首次正式 Quick-check 为 2 passed、16 failed，修复后最终 34 passed；支持真实 Usagi 嵌套结构、带 DOM 页码校验的无游标跨重启续页、全部网络终止证据与 DOM 的按钮/计数/商品 ID 集合交叉校验、原始条目证据、重复页/连续无新增/200 页上限及矛盾空页保守停止。同页重复 ID 分离实际快照位置与首次发现位置。搜索页、商品关联、query/job revision 与 fenced 预算完成原子提交，成功/故障注入集成 29 passed；旧 checkpoint 入口也拒绝超页、伪造累计数和非法终态。全量 196 passed，Ruff、定向严格 Pyright、diff 与敏感扫描通过 |
 
@@ -255,7 +256,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/details.py` `tests/unit/test_details.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_details.py -q` |
 | 验证预期 | 配件/求购/维修/租赁可解释排除，标题含糊项保留，详情字段稳定降级 |
-| 重试次数 | 2/3 |
+| 重试次数 | 2/10 |
 | 完成时间 | 2026-07-11 16:06:22 |
 | 备注 | 商品与卖家文本仅作为不可信数据保留，不参与指令执行。首次正式 Quick-check 为 21 passed/1 failed，修复 DOM snake_case 降级；补充误杀边界后第 2 次为 30 passed/1 failed，修复维修服务与配件原因优先级；最终 34 passed。实现真实 `itemDO/sellerDO` 可选字段、网络优先/结构化 DOM 降级、商品 ID 归属校验、图片域名/协议校验、卖家公开指标白名单和异常字段稳定降级；高召回规则覆盖配件主体、求购、维修、租赁、错型号、否定语义、随附配件及混合型号。两轮只读审计发现的异常指数价格、本体误杀、备用卖家名、ID-only/seller-only 网络空详情均已补回归。搜索联动 68 passed，全量 230 passed，Ruff、Action 格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描通过；全项目 Pyright 仍只有已记录的 contract 测试 8 个既有 Unknown 问题，留待 Phase Gate 修复 |
 
@@ -269,9 +270,9 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/collector.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/safety.py` `src/xianyu_shopping_assistant/worker.py` `tests/integration/test_collector.py` `tests/unit/test_repository.py` `tests/unit/test_safety.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_collector.py -q` |
 | 验证预期 | 原关键词顺序不变、跨关键词按商品 ID 去重、中断后从正确阶段继续 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 17:38:53 |
-| 备注 | 所有平台 I/O 全局串行，每步最多一次导航；实施审计补入严格请求条件恢复、预算事件与详情尝试事务钩子、默认登录 fail-closed、真实 worker 预算到期续跑及注入时钟。首次正式 Quick-check 因 `Protocol` 导入模块错误在测试收集阶段失败，保留重试 1/3；最终 Quick-check 22 passed，安全/仓库/worker/collector 联动 124 passed，全量 259 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描均通过。列表全部结束后才分类和采详情，原始关键词顺序、跨词去重、逐页/逐项断点、已知失败与未知结果分离、风险 hook 失败仍持久暂停、取消在 reserve 前后及平台返回各阶段的原子收敛均有回归；两轮最终只读复审未发现 P1/P2 |
+| 备注 | 所有平台 I/O 全局串行，每步最多一次导航；实施审计补入严格请求条件恢复、预算事件与详情尝试事务钩子、默认登录 fail-closed、真实 worker 预算到期续跑及注入时钟。首次正式 Quick-check 因 `Protocol` 导入模块错误在测试收集阶段失败，保留重试 1/10；最终 Quick-check 22 passed，安全/仓库/worker/collector 联动 124 passed，全量 259 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描均通过。列表全部结束后才分类和采详情，原始关键词顺序、跨词去重、逐页/逐项断点、已知失败与未知结果分离、风险 hook 失败仍持久暂停、取消在 reserve 前后及平台返回各阶段的原子收敛均有回归；两轮最终只读复审未发现 P1/P2 |
 
 ### Action 3.4: 实现短名单卖家与图片补证据 [✅]
 
@@ -283,7 +284,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/enrichment.py` `src/xianyu_shopping_assistant/safety.py` `tests/unit/test_enrichment.py` `tests/unit/test_safety.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_enrichment.py -q` |
 | 验证预期 | 数量和域名硬限制生效，同卖家只访问一次，恶意图片与重定向被拒绝 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 18:53:55 |
 | 备注 | 不遍历卖家全部历史商品或评价。正式 Quick-check 首次通过，最终 58 passed；全量 320 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描通过。实现 20/10/5 硬限制、原子幂等短名单、唯一卖家预算导航、Usagi 固定 `module/base/ylzTags/tabs` 首屏结构、全显式卖家 ID 绑定、worker 阶段分发、图片固定域名与目录、无代理/认证/重定向、HTTP identity/raw 流式双 5 MiB 限制、总超时、Pillow 格式/帧数/像素验证、1600 像素统一 JPEG 去元数据及内容寻址写入。静态图片 403/429 通过被动风险入口原子失败当前图片并持久 `paused_risk`；旧 fence、重复风险和失败检查点 fail-closed 均有回归。补充修复 worker 隔离边界测试遗漏固定时钟；两轮最终只读审查未发现剩余 P1/P2 |
 
@@ -297,7 +298,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/analysis.py` `src/xianyu_shopping_assistant/models.py` `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/worker.py` `src/xianyu_shopping_assistant/collector.py` `src/xianyu_shopping_assistant/enrichment.py` `tests/unit/test_analysis.py` `tests/unit/test_enrichment.py` `tests/unit/test_storage_migrations.py` `tests/integration/test_collector.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_analysis.py -q` |
 | 验证预期 | 所有分数可追溯到真实字段，低价异常不会自动成为最佳，报告包含覆盖和失败计数 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 20:16:24 |
 | 备注 | 分数仅用于排序，最终判断由当前 Codex 完成。正式 Quick-check 最终 20 passed，全量 356 passed，Ruff、全部 src 严格 Pyright、diff 与敏感扫描通过；一次重试来自启用严格 worker fence 后旧测试仍匹配旧错误文案。实现详情完成后的 fenced 全市场预评分，marker 当前后 worker 才在 `awaiting_shortlist` idle，短名单入口同事务重算公式闭包，防止抢跑或篡改排名；最终报告在补证据终结后重建，终态 `partial` 可纯本地幂等补算。价格母集严格为 relevant + 详情成功 + 正价，Type-7/IQR/小样本/零价/uncertain 均有回归，异常或不可比较价格不会自动排首；卖家主页和净化图片不改变总分，图片成功率按单张统计。空市场与全详情失败无需短名单即可安全终结；报告只返回前 20 个摘要，完整候选继续走分页。v5 分析 marker 支持 v4 数据幂等升级；两轮最终只读审计未发现剩余 P1/P2 |
 
@@ -311,7 +312,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/export.py` `tests/unit/test_export.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_export.py -q` |
 | 验证预期 | 计数与数据库一致，路径不可越界，CSV 危险单元格被转义，哈希可重算 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 21:19:56 |
 | 备注 | MCP 不接受用户指定文件路径。正式 Quick-check 最终 34 passed，全量 390 passed，Ruff、全部 src 严格 Pyright、Action 文件格式、diff 与敏感扫描通过；两轮最终只读审计未发现剩余 P1/P2。实现独立 research_metadata + 全量 candidate 记录，record_count 只计候选；导出规范化筛选条件、查询/页面覆盖、全部列表快照、成功详情、失败 partial_detail 白名单、详情/卖家尝试、公开卖家指标、图片安全元数据、短名单及评分排名，零候选仍保留研究元数据，缺失字段保持 null。JSONL 为确定性 UTF-8/LF，CSV 固定列并覆盖 Unicode 空白/控制字符后的公式注入；interaction/seller metrics 二次类型化白名单，不导出原始响应、URL、本地路径或凭据。文件名编码 job revision、范围、schema 和完整内容 SHA-256；同句柄 fstat-hash-fstat、运行期 reparse 检查、同目录临时文件、fsync、原子发布和发布后目标重哈希封闭内容完整性。revision + SQLite data_version + total_changes 拒绝同连接或第二连接未升版本的陈旧快照；审计失败只清理由本轮拥有且无匹配审计的发布文件，既有文件/审计幂等复用 |
 
@@ -330,7 +331,7 @@
 | 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `pyproject.toml` `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/mcp_server.py` `src/xianyu_shopping_assistant/registry.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/analysis.py` `src/xianyu_shopping_assistant/details.py` `src/xianyu_shopping_assistant/search.py` `tests/integration/test_mcp_server.py` `tests/contract/test_openapi_contract.py` `tests/unit/test_details.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_mcp_server.py -q` |
 | 验证预期 | 12 个工具可调用，输入输出符合契约，错误结构一致且无秘密泄漏 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-11 22:44:58 |
 | 备注 | 首次正式 Quick-check 为 9 passed/3 failed，修复规范化词组测试、真实 JPEG fixture 和 slots 报告映射后最终 15 passed；全量 407 passed，Ruff、全部 src + Action 测试严格 Pyright、wheel/内置 manifest、Action 文件格式、diff 与敏感高熵扫描通过。低层 MCP Server 精确发布 manifest 并用 Registry 严格校验额外字段/类型/const；成功 JSON、中文错误与净化 ImageContent 分离，真实 stdio 子进程握手通过。候选四种排序、WAL 只读快照与 revision 复核、按 revision 分析缓存、输出 JSON 4 MiB、图片总计 25 MiB、详情文本上限、固定域名 URL/目录/TOCTOU/hash/MIME 校验均有回归；两轮只读审计未发现剩余 P1/P2。生产平台适配与 worker 缺口已新增为阻断发布的 Action 4.2 |
 
@@ -344,7 +345,7 @@
 | 涉及文件 | `src/xianyu_shopping_assistant/platform.py` `src/xianyu_shopping_assistant/runtime.py` `src/xianyu_shopping_assistant/session.py` `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/worker.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/integration/test_platform_runtime.py` `tests/integration/test_worker.py` `tests/unit/test_session_security.py` `tests/unit/test_safety.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_platform_runtime.py -q` |
 | 验证预期 | 默认运行时创建任务后可被 worker 推进；搜索/详情/卖家页面均只用专用有头 Chrome 和加密登录态，风险证据完整且没有双重预算、私有签名或后台平台并发 |
-| 重试次数 | 1/3 |
+| 重试次数 | 1/10 |
 | 完成时间 | 2026-07-12 00:43:06 |
 | 备注 | Action 4.1 审计发现原计划缺少生产平台传输与 worker 装配；首次正式 Quick-check 为 12 passed/2 failed：目标详情响应被后续同端点错 ID 响应覆盖，且空闲 runtime 停止后 worker 租约未释放；最终正式 Quick-check 32 passed，全量 453 passed，Ruff、全部 src + Action 测试严格 Pyright、wheel/内置 manifest、diff 与敏感高熵扫描通过。系统 Chrome 固定有头专用上下文，DPAPI 状态仅保留 Goofish/Taobao 登录域；页面自然响应绑定本次动作 Request、关键词/页码/可用游标或公开 ID，详情与卖家 DOM 降级必须有独立 canonical/data/结构化 JSON 身份；延迟 document 403/429 与挑战立即中断，风险结果即使页面连续关闭失败也先持久暂停并 poison 会话。MCP 与单 worker 使用独立 SQLite 连接同生共死，停止时先关闭接单门并排空已接纳调用；搜索 owner 保持连续页面，登录竞争不终止 worker。补充全项目 Pyright 仍有 29 个既有测试类型问题，均不在本 Action 改动文件，保留到最终 Phase Gate 清零；两轮最终只读审计未发现剩余 P1/P2 |
 
@@ -358,23 +359,23 @@
 | 涉及文件 | `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `tests/contract/test_skill_workflow.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_skill_workflow.py -q` |
 | 验证预期 | 原始关键词不被改写，所有游标被消费，覆盖不足时不声称全量或虚构证据 |
-| 重试次数 | 2/3 |
+| 重试次数 | 2/10 |
 | 完成时间 | 2026-07-12 01:34:54 |
 | 备注 | 首次正式 Quick-check 为 1 passed/8 failed：Skill 尚未把原词不改写、逐状态工具动作、游标赋值、20/10/50/10/5 上限、补证据后轮询、报告终态、推荐不足不凑数和不可信内容处理写成可机器验证的不变量；第二次为 7 passed/2 failed；最终强化契约后 10 passed。全量 463 passed、Ruff、全部 src + Action 测试严格 Pyright、官方 skill-creator 校验、diff 与敏感高熵扫描通过。Skill 固定原始关键词、最多一别名和 12 状态分派，候选按稳定游标消费全部页并处理 snapshot revision，只有详情成功的 relevant/uncertain 项进入一次性 20/10 调查短名单；空数组、报告未就绪、25 MiB 图片上限、跨对话短名单丢失和统一工具错误均安全降级。无上下文嵌套子代理使用 `小米7sPRO12+256` 完成离线前向测试，正确生成可选单别名、完整工具轨迹、预算等待答复和 0–3 推荐边界，未访问平台、未虚构商品、未修改文件 |
 
-### Action 4.4: 实现安装与诊断脚本 [⭕]
+### Action 4.4: 实现安装与诊断脚本 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.3 |
 | 描述 | 安装隔离 Python/venv/运行时和个人 marketplace 插件，检查 Codex/Chrome/签名，并提供 doctor 风控恢复 |
-| 涉及文件 | `install.ps1` `doctor.ps1` `tests/contract/test_install_scripts.py` |
+| 涉及文件 | `install.ps1` `doctor.ps1` `src/xianyu_shopping_assistant/doctor.py` `tests/contract/test_install_scripts.py` |
 | 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -CheckOnly; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest tests\contract\test_install_scripts.py -q` |
 | 验证预期 | 检查模式无副作用，安装路径和 marketplace 合并安全，doctor 才能明确恢复风险暂停 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 不修改系统 PATH、py 或其他项目环境 |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-07-12 02:36:14 |
+| 备注 | 第 1 次正式 Quick-check 在 Windows PowerShell 5.1 解析阶段失败：无 BOM UTF-8 中文被按本地代码页读取；第 2 次为 5 passed/4 failed，其中两项是隔离夹具漏建 APPDATA、一项写死 pip-compile 头部行号、一项要求固定 source.path 字面量，均未进入安装写入；最终 Quick-check 12 passed。`-CheckOnly` 在隔离 profile 验证零文件/注册表/插件副作用；实际安装固定 Python 3.12.10、官方签名、哈希锁依赖、PEP 514 注册备份恢复、子路径 reparse 拒绝、venv 暂存切换、marketplace 严格结构/未知字段/用户 policy 保留/原子发布，以及 Codex add 失败回滚。doctor 使用可测试 Python 模块，默认 immutable 只读且遇非空 WAL 安全拒绝，双确认恢复检查 schema/完整性/外键/活动槽/预算/attempt/租约/quarantine，并只 CAS 更新 risk_state/platform_gate，保留 risk_event、登录暂停、预算和历史任务。全量 475 passed、Ruff、全部 src + Action 测试严格 Pyright、wheel、官方插件校验、差异/敏感/高熵扫描通过；两轮最终只读审计未发现剩余 P1/P2。不修改系统 PATH、py 或其他项目环境 |
 
 ### Action 4.5: 实现更新与卸载脚本 [⭕]
 
@@ -386,7 +387,7 @@
 | 涉及文件 | `update.ps1` `uninstall.ps1` `tests/contract/test_lifecycle_scripts.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_lifecycle_scripts.py -q` |
 | 验证预期 | 更新不破坏 marketplace，普通卸载保留数据，PurgeData 仅删除固定运行目录 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | - |
 | 备注 | 不手工改写已安装插件缓存 |
 
@@ -400,7 +401,7 @@
 | 涉及文件 | `tests/e2e/test_research_workflow.py` `tests/fixtures/research_scenarios.json` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\e2e\test_research_workflow.py -q` |
 | 验证预期 | 所有离线工作流通过，数据库/报告/导出计数一致，风险后无平台调用 |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | - |
 | 备注 | 离线 fixture 不包含真实 Cookie 或账号数据 |
 
@@ -414,7 +415,7 @@
 | 涉及文件 | `README.md` `docs/SAFETY.md` |
 | 验证命令 | `.runtime\python.exe -m pytest -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1` |
 | 验证预期 | 所有 Gate 通过，个人 marketplace 中插件已安装，Codex CLI 可列出插件和 MCP |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | - |
 | 备注 | 构建产物和 SBOM 放入忽略目录，不提交 |
 
@@ -428,6 +429,6 @@
 | 涉及文件 | 运行产物（禁止提交） |
 | 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 3 个推荐；立即重复相同查询并确认新增平台导航为 0 |
 | 验证预期 | 正常完成并给出真实证据；若只触发风控，只能记录“安全暂停已验证、在线兼容性未验证” |
-| 重试次数 | 0/3 |
+| 重试次数 | 0/10 |
 | 完成时间 | - |
 | 备注 | 不能绕过验证码或把安全暂停当作完整验收 |
