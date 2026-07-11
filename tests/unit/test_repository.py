@@ -271,6 +271,50 @@ def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(
         coverage_state="collecting",
     )
     assert collecting.state is TaskState.COLLECTING_SEARCH
+    with pytest.raises(RepositoryError, match="200 页"):
+        repo.update_query_checkpoint(
+            job.job_id,
+            1,
+            expected_job_revision=collecting.revision,
+            expected_query_revision=0,
+            state="partial",
+            coverage_state="partial",
+            page_count=201,
+            raw_item_count=201,
+            unique_item_count=201,
+            relevant_item_count=0,
+            stop_reason=StopReason.PAGE_CAP,
+            now=now + timedelta(seconds=1),
+        )
+    with pytest.raises(RepositoryError, match="计数关系"):
+        repo.update_query_checkpoint(
+            job.job_id,
+            1,
+            expected_job_revision=collecting.revision,
+            expected_query_revision=0,
+            state="partial",
+            coverage_state="partial",
+            page_count=0,
+            raw_item_count=1,
+            unique_item_count=2,
+            relevant_item_count=0,
+            stop_reason=StopReason.PARSE_ERROR,
+            now=now + timedelta(seconds=2),
+        )
+    with pytest.raises(RepositoryError, match="自然结束"):
+        repo.update_query_checkpoint(
+            job.job_id,
+            1,
+            expected_job_revision=collecting.revision,
+            expected_query_revision=0,
+            state="completed",
+            coverage_state="not_started",
+            page_count=0,
+            raw_item_count=0,
+            unique_item_count=0,
+            relevant_item_count=0,
+            now=now + timedelta(seconds=3),
+        )
     query = repo.update_query_checkpoint(
         job.job_id,
         1,
@@ -278,14 +322,18 @@ def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(
         expected_query_revision=0,
         state="partial",
         coverage_state="partial",
-        page_count=3,
-        raw_item_count=80,
-        unique_item_count=70,
-        relevant_item_count=55,
+        page_count=0,
+        raw_item_count=0,
+        unique_item_count=0,
+        relevant_item_count=0,
         stop_reason=StopReason.RISK_DETECTED,
         now=now + timedelta(minutes=1),
     )
-    assert (query.page_count, query.unique_item_count, query.stop_reason) == (3, 70, StopReason.RISK_DETECTED)
+    assert (query.page_count, query.unique_item_count, query.stop_reason) == (
+        0,
+        0,
+        StopReason.RISK_DETECTED,
+    )
     assert query.revision == 1
 
     with pytest.raises(RepositoryError, match="状态已变化"):
@@ -458,7 +506,7 @@ def test_two_connections_cannot_overwrite_the_same_query_checkpoint(tmp_path: Pa
         initial_connection.close()
     barrier = Barrier(2)
 
-    def update(page_count: int) -> str:
+    def update(_: int) -> str:
         connection = initialize_database(config.paths.database_path)
         try:
             barrier.wait(timeout=10)
@@ -468,12 +516,13 @@ def test_two_connections_cannot_overwrite_the_same_query_checkpoint(tmp_path: Pa
                     1,
                     expected_job_revision=job.revision,
                     expected_query_revision=query.revision,
-                    state="collecting",
-                    coverage_state="collecting",
-                    page_count=page_count,
-                    raw_item_count=page_count * 10,
-                    unique_item_count=page_count * 8,
-                    relevant_item_count=page_count * 6,
+                    state="partial",
+                    coverage_state="partial",
+                    page_count=0,
+                    raw_item_count=0,
+                    unique_item_count=0,
+                    relevant_item_count=0,
+                    stop_reason=StopReason.FETCH_ERROR,
                 )
                 return "成功"
             except RepositoryError:
@@ -491,22 +540,23 @@ def test_two_connections_cannot_overwrite_the_same_query_checkpoint(tmp_path: Pa
         final_query = final_repo.get_query_checkpoints(job.job_id)[0]
         final_job = final_repo.get_job(job.job_id)
         assert final_query.revision == 1
-        assert final_query.page_count in {1, 2}
+        assert final_query.page_count == 0
         assert final_job is not None
         assert final_job.revision == job.revision + 1
         before_rollback = final_query
-        with pytest.raises(RepositoryError, match="已变化"):
+        with pytest.raises(RepositoryError, match="终态|已变化"):
             final_repo.update_query_checkpoint(
                 job.job_id,
                 1,
                 expected_job_revision=job.revision,
                 expected_query_revision=final_query.revision,
-                state="collecting",
-                coverage_state="collecting",
-                page_count=final_query.page_count + 10,
-                raw_item_count=999,
-                unique_item_count=888,
-                relevant_item_count=777,
+                state="partial",
+                coverage_state="partial",
+                page_count=0,
+                raw_item_count=0,
+                unique_item_count=0,
+                relevant_item_count=0,
+                stop_reason=StopReason.FETCH_ERROR,
             )
         assert final_repo.get_query_checkpoints(job.job_id)[0] == before_rollback
         assert final_repo.get_job(job.job_id) == final_job

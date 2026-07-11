@@ -231,19 +231,19 @@
 > 状态: 待办
 > 说明: 实现先全列表、后全相关详情、再短名单证据的保守采集链路
 
-### Action 3.1: 实现搜索响应解析与安全翻页 [⭕]
+### Action 3.1: 实现搜索响应解析与安全翻页 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Phase 2 全部 |
 | 描述 | 解析搜索响应，记录页面指纹/游标/平台计数，处理自然结束、重复页、连续空页和 200 页上限 |
-| 涉及文件 | `src/xianyu_shopping_assistant/search.py` `tests/unit/test_search.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/search.py` `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_search.py` `tests/unit/test_repository.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_search.py -q` |
 | 验证预期 | 多页 fixture 全部入库，任何缺口或非自然结束均标记 partial |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 页面自身响应优先，DOM 只作降级；不实现私有签名 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 15:12:00 |
+| 备注 | 页面响应优先解析商品，DOM 可提供下一页按钮和当前页码证据；游标和平台总数为可选证据，不实现私有签名。首次正式 Quick-check 为 2 passed、16 failed，修复后最终 34 passed；支持真实 Usagi 嵌套结构、带 DOM 页码校验的无游标跨重启续页、全部网络终止证据与 DOM 的按钮/计数/商品 ID 集合交叉校验、原始条目证据、重复页/连续无新增/200 页上限及矛盾空页保守停止。同页重复 ID 分离实际快照位置与首次发现位置。搜索页、商品关联、query/job revision 与 fenced 预算完成原子提交，成功/故障注入集成 29 passed；旧 checkpoint 入口也拒绝超页、伪造累计数和非法终态。全量 196 passed，Ruff、定向严格 Pyright、diff 与敏感扫描通过 |
 
 ### Action 3.2: 实现高召回初筛与详情解析 [⭕]
 

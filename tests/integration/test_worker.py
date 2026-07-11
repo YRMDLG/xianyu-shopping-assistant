@@ -26,7 +26,13 @@ from xianyu_shopping_assistant.safety import (
     RiskKind,
     RiskSignal,
     SafetyRepository,
+    SafetyStorageError,
     WorkerLeaseLostError,
+)
+from xianyu_shopping_assistant.search import (
+    ParsedSearchPage,
+    apply_search_page_checkpoint,
+    parse_search_page,
 )
 from xianyu_shopping_assistant.storage import initialize_database
 from xianyu_shopping_assistant.worker import (
@@ -488,6 +494,25 @@ async def test_guarded_navigation_preserves_worker_fence_through_atomic_checkpoi
     now = datetime(2026, 7, 11, 10, 0, tzinfo=UTC)
     lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-a", now=now)
     job = _create_active_job(connection, "完整 fencing 调用链", now)
+    query = ResearchRepository(connection).get_query_checkpoints(job.job_id)[0]
+    page = parse_search_page(
+        {
+            "data": {
+                "resultList": [
+                    {
+                        "item_id": "fenced-item",
+                        "title": "原子提交商品",
+                        "price_cents": 159900,
+                    }
+                ],
+                "hasMore": False,
+                "nextCursor": None,
+                "totalCount": 1,
+            }
+        },
+        None,
+        cursor_in=None,
+    )
     safety = SafetyRepository(connection)
     operation_id = "fenced-full-chain"
 
@@ -527,7 +552,7 @@ async def test_guarded_navigation_preserves_worker_fence_through_atomic_checkpoi
 
     transport_calls = 0
 
-    async def operation() -> NavigationResponse[str]:
+    async def operation() -> NavigationResponse[ParsedSearchPage]:
         nonlocal transport_calls
         transport_calls += 1
         called_event = connection.execute(
@@ -554,13 +579,21 @@ async def test_guarded_navigation_preserves_worker_fence_through_atomic_checkpoi
             str(called_gate["active_worker_owner_id"]),
             int(called_gate["active_fencing_token"]),
         ) == ("platform_called", lease.fence.owner_id, lease.fence.fencing_token)
-        return NavigationResponse(value="已提交页面", evidence=ResponseEvidence())
+        return NavigationResponse(value=page, evidence=ResponseEvidence())
 
     def commit_success(
         checkpoint_connection: sqlite3.Connection,
-        value: str,
+        value: ParsedSearchPage,
     ) -> None:
-        _insert_search_checkpoint(checkpoint_connection, job, value=value, now=now)
+        apply_search_page_checkpoint(
+            checkpoint_connection,
+            job_id=job.job_id,
+            query_id=query.query_id,
+            expected_job_revision=job.revision,
+            expected_query_revision=query.revision,
+            page=value,
+            observed_at=now,
+        )
 
     result = await GuardedPlatformNavigator(
         safety,
@@ -589,7 +622,7 @@ async def test_guarded_navigation_preserves_worker_fence_through_atomic_checkpoi
         FROM platform_gate WHERE singleton_id = 1
         """
     ).fetchone()
-    assert result == "已提交页面"
+    assert result == page
     assert transport_calls == 1
     assert completed_event is not None and completed_gate is not None
     assert (
@@ -602,8 +635,112 @@ async def test_guarded_navigation_preserves_worker_fence_through_atomic_checkpoi
     assert completed_gate["active_fencing_token"] is None
     assert connection.execute(
         "SELECT count(*) FROM search_page WHERE query_id = ?",
-        (ResearchRepository(connection).get_query_checkpoints(job.job_id)[0].query_id,),
+        (query.query_id,),
     ).fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM query_item").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM research_item").fetchone()[0] == 1
+    committed_query = ResearchRepository(connection).get_query_checkpoints(job.job_id)[0]
+    committed_job = ResearchRepository(connection).get_job(job.job_id)
+    assert committed_query.revision == query.revision + 1
+    assert committed_query.state == "completed"
+    assert committed_job is not None
+    assert committed_job.revision == job.revision + 1
+
+
+@pytest.mark.asyncio
+async def test_search_checkpoint_failure_rolls_back_domain_data_and_keeps_unknown_call(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 10, 5, tzinfo=UTC)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-a", now=now)
+    job = _create_active_job(connection, "搜索 checkpoint 故障回滚", now)
+    query = ResearchRepository(connection).get_query_checkpoints(job.job_id)[0]
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    operation_id = "search-checkpoint-rollback"
+    page = parse_search_page(
+        {
+            "data": {
+                "resultList": [
+                    {
+                        "item_id": "rollback-fenced-item",
+                        "title": "不得残留",
+                        "price_cents": 10000,
+                    }
+                ],
+                "hasMore": False,
+                "nextCursor": None,
+                "totalCount": 1,
+            }
+        },
+        None,
+        cursor_in=None,
+    )
+    connection.execute(
+        """
+        CREATE TRIGGER test_abort_fenced_search_checkpoint
+        BEFORE UPDATE OF page_count ON query_variant
+        WHEN NEW.page_count > OLD.page_count
+        BEGIN
+            SELECT RAISE(ABORT, '测试 fenced 搜索回滚');
+        END
+        """
+    )
+
+    async def operation() -> NavigationResponse[ParsedSearchPage]:
+        return NavigationResponse(value=page, evidence=ResponseEvidence())
+
+    def commit_success(
+        checkpoint_connection: sqlite3.Connection,
+        value: ParsedSearchPage,
+    ) -> None:
+        apply_search_page_checkpoint(
+            checkpoint_connection,
+            job_id=job.job_id,
+            query_id=query.query_id,
+            expected_job_revision=job.revision,
+            expected_query_revision=query.revision,
+            page=value,
+            observed_at=now,
+        )
+
+    with pytest.raises(SafetyStorageError, match="当前进程已停止平台外呼"):
+        await GuardedPlatformNavigator(
+            safety,
+            lease.fence,
+            clock=lambda: now,
+        ).execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key=operation_id,
+            operation=operation,
+            commit_success=commit_success,
+            now=now,
+        )
+
+    for table in ("search_page", "catalog_item", "item_snapshot", "query_item", "research_item"):
+        assert connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    unchanged_query = ResearchRepository(connection).get_query_checkpoints(job.job_id)[0]
+    unchanged_job = ResearchRepository(connection).get_job(job.job_id)
+    assert unchanged_query.revision == query.revision
+    assert unchanged_job is not None and unchanged_job.revision == job.revision
+    event = connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = ?",
+        (operation_id,),
+    ).fetchone()
+    gate = connection.execute(
+        "SELECT active_operation_id, active_operation_phase FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    assert event is not None and str(event["outcome"]) == "platform_called"
+    assert process_latch.failed is True
+    assert gate is not None
+    assert (str(gate["active_operation_id"]), str(gate["active_operation_phase"])) == (
+        operation_id,
+        "platform_called",
+    )
 
 
 def test_expired_worker_cannot_authorize_reserved_call_before_takeover(

@@ -48,6 +48,7 @@ _CANDIDATE_READ_STATES: Final = frozenset(
         TaskState.CANCELLED,
     }
 )
+_MAX_QUERY_PAGE_COUNT: Final = 200
 
 
 class RepositoryError(RuntimeError):
@@ -393,19 +394,48 @@ class ResearchRepository:
         counts = (page_count, raw_item_count, unique_item_count, relevant_item_count)
         if any(value < 0 for value in counts):
             raise RepositoryError("查询检查点计数不能为负数。")
+        _validate_query_checkpoint_shape(
+            state=state,
+            coverage_state=coverage_state,
+            page_count=page_count,
+            raw_item_count=raw_item_count,
+            unique_item_count=unique_item_count,
+            relevant_item_count=relevant_item_count,
+            stop_reason=stop_reason,
+        )
         timestamp = _format_time(_ensure_utc(now))
         finished_at = timestamp if state in {"completed", "partial"} else None
         with self._transaction():
             current = self._connection.execute(
-                "SELECT revision, page_count FROM query_variant WHERE job_id = ? AND position = ?",
+                "SELECT revision, page_count, state FROM query_variant WHERE job_id = ? AND position = ?",
                 (job_id, position),
             ).fetchone()
             if current is None:
                 raise RepositoryError("查询检查点不存在。")
             if int(current["revision"]) != expected_query_revision:
                 raise RepositoryError("查询检查点已变化，请刷新后重试。")
-            if page_count < int(current["page_count"]):
-                raise RepositoryError("查询页数检查点不能回退。")
+            if str(current["state"]) in {"completed", "partial"}:
+                raise RepositoryError("终态查询检查点不能再次更新。")
+            persisted = self._connection.execute(
+                """
+                SELECT
+                    (SELECT count(*) FROM search_page WHERE query_id = q.query_id),
+                    (SELECT COALESCE(sum(raw_item_count), 0) FROM search_page WHERE query_id = q.query_id),
+                    (SELECT count(*) FROM query_item WHERE query_id = q.query_id),
+                    (
+                        SELECT count(*)
+                        FROM query_item qi
+                        JOIN research_item ri
+                          ON ri.job_id = qi.job_id AND ri.item_id = qi.item_id
+                        WHERE qi.query_id = q.query_id AND ri.relevance = 'relevant'
+                    )
+                FROM query_variant q
+                WHERE q.job_id = ? AND q.position = ?
+                """,
+                (job_id, position),
+            ).fetchone()
+            if persisted is None or tuple(int(value) for value in persisted) != counts:
+                raise RepositoryError("查询检查点累计数必须来自已持久化的搜索页面。")
             cursor = self._connection.execute(
                 """
                 UPDATE query_variant
@@ -709,6 +739,38 @@ class ResearchRepository:
         except Exception:
             self._connection.rollback()
             raise
+
+
+def _validate_query_checkpoint_shape(
+    *,
+    state: str,
+    coverage_state: str,
+    page_count: int,
+    raw_item_count: int,
+    unique_item_count: int,
+    relevant_item_count: int,
+    stop_reason: StopReason | None,
+) -> None:
+    if page_count > _MAX_QUERY_PAGE_COUNT:
+        raise RepositoryError("查询页数超过 200 页安全上限。")
+    if unique_item_count > raw_item_count or relevant_item_count > unique_item_count:
+        raise RepositoryError("查询检查点计数关系无效。")
+    if state == "pending":
+        if coverage_state != "not_started" or any(
+            (page_count, raw_item_count, unique_item_count, relevant_item_count)
+        ) or stop_reason is not None:
+            raise RepositoryError("待执行查询不能包含采集计数或停止原因。")
+        return
+    if state == "collecting":
+        if coverage_state not in {"collecting", "partial"} or stop_reason is not None:
+            raise RepositoryError("采集中查询的覆盖状态或停止原因无效。")
+        return
+    if state == "completed":
+        if coverage_state != "complete" or stop_reason is not StopReason.NATURAL_END:
+            raise RepositoryError("完整查询只能由自然结束形成。")
+        return
+    if coverage_state != "partial" or stop_reason is None:
+        raise RepositoryError("部分查询必须包含部分覆盖状态和停止原因。")
 
 
 def _request_identity(request: ResearchRequest) -> tuple[str, str]:
