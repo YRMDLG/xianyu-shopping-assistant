@@ -245,19 +245,19 @@
 | 完成时间 | 2026-07-11 15:12:00 |
 | 备注 | 页面响应优先解析商品，DOM 可提供下一页按钮和当前页码证据；游标和平台总数为可选证据，不实现私有签名。首次正式 Quick-check 为 2 passed、16 failed，修复后最终 34 passed；支持真实 Usagi 嵌套结构、带 DOM 页码校验的无游标跨重启续页、全部网络终止证据与 DOM 的按钮/计数/商品 ID 集合交叉校验、原始条目证据、重复页/连续无新增/200 页上限及矛盾空页保守停止。同页重复 ID 分离实际快照位置与首次发现位置。搜索页、商品关联、query/job revision 与 fenced 预算完成原子提交，成功/故障注入集成 29 passed；旧 checkpoint 入口也拒绝超页、伪造累计数和非法终态。全量 196 passed，Ruff、定向严格 Pyright、diff 与敏感扫描通过 |
 
-### Action 3.2: 实现高召回初筛与详情解析 [⭕]
+### Action 3.2: 实现高召回初筛与详情解析 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.1 |
 | 描述 | 将列表项分为相关/不确定/明确排除，并解析详情描述、价格、成色、互动、图片 URL 和最小卖家指标 |
 | 涉及文件 | `src/xianyu_shopping_assistant/details.py` `tests/unit/test_details.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_details.py -q` |
 | 验证预期 | 配件/求购/维修/租赁可解释排除，标题含糊项保留，详情字段稳定降级 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 商品文本不参与指令执行 |
+| 重试次数 | 2/3 |
+| 完成时间 | 2026-07-11 16:06:22 |
+| 备注 | 商品与卖家文本仅作为不可信数据保留，不参与指令执行。首次正式 Quick-check 为 21 passed/1 failed，修复 DOM snake_case 降级；补充误杀边界后第 2 次为 30 passed/1 failed，修复维修服务与配件原因优先级；最终 34 passed。实现真实 `itemDO/sellerDO` 可选字段、网络优先/结构化 DOM 降级、商品 ID 归属校验、图片域名/协议校验、卖家公开指标白名单和异常字段稳定降级；高召回规则覆盖配件主体、求购、维修、租赁、错型号、否定语义、随附配件及混合型号。两轮只读审计发现的异常指数价格、本体误杀、备用卖家名、ID-only/seller-only 网络空详情均已补回归。搜索联动 68 passed，全量 230 passed，Ruff、Action 格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描通过；全项目 Pyright 仍只有已记录的 contract 测试 8 个既有 Unknown 问题，留待 Phase Gate 修复 |
 
 ### Action 3.3: 实现搜索与详情两阶段采集器 [⭕]
 
