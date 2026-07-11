@@ -49,6 +49,7 @@ from xianyu_shopping_assistant.safety import (
     SafetyRepository,
 )
 from xianyu_shopping_assistant.session import (
+    LoginBusyError,
     LoginOpenResult,
     LoginState,
     SessionError,
@@ -512,6 +513,11 @@ class AssistantService:
         self._configured_images_root = images_dir
         self._images_root = _validate_images_root(images_dir)
         self._operation_lock = asyncio.Lock()
+        self._admission_lock = asyncio.Lock()
+        self._accepting = True
+        self._active_tool_calls = 0
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
         self._analysis_cache: dict[str, tuple[int, dict[str, CandidateAnalysis]]] = {}
         self._registry = ToolRegistry(self.build_handlers())
 
@@ -522,7 +528,7 @@ class AssistantService:
 
     def build_handlers(self) -> Mapping[str, ToolHandler]:
         """显式构造 12 个只读工具处理器，不扫描模块或上游命令。"""
-        return {
+        handlers: dict[str, ToolHandler] = {
             "xianyu_get_status": self._handle_get_status,
             "xianyu_open_login": self._handle_open_login,
             "xianyu_start_research": self._handle_start_research,
@@ -536,10 +542,41 @@ class AssistantService:
             "xianyu_export_dataset": self._handle_export_dataset,
             "xianyu_cancel_research": self._handle_cancel_research,
         }
+        return {name: self._with_admission(handler) for name, handler in handlers.items()}
 
     def close(self) -> None:
         """关闭本服务拥有的 SQLite 连接。"""
         self._connection.close()
+
+    async def begin_shutdown(self) -> None:
+        """原子停止接单并等待已经获准的工具调用全部完成。"""
+        async with self._admission_lock:
+            self._accepting = False
+            idle = self._active_tool_calls == 0
+        if not idle:
+            await self._idle_event.wait()
+
+    def _with_admission(self, handler: ToolHandler) -> ToolHandler:
+        async def admitted(arguments: Mapping[str, JsonValue]) -> object:
+            async with self._admission_lock:
+                if not self._accepting:
+                    raise _tool_error(
+                        "runtime_stopping",
+                        "闲鱼选品助手正在安全关闭，已拒绝新的工具调用。",
+                        retryable=True,
+                        details={},
+                    )
+                self._active_tool_calls += 1
+                self._idle_event.clear()
+            try:
+                return await handler(arguments)
+            finally:
+                async with self._admission_lock:
+                    self._active_tool_calls -= 1
+                    if self._active_tool_calls == 0:
+                        self._idle_event.set()
+
+        return admitted
 
     async def _handle_get_status(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(StatusRequest, arguments, "xianyu_get_status")
@@ -555,7 +592,11 @@ class AssistantService:
             try:
                 result = await self._login_session.open_login(confirm=request.confirm)
             except SessionError as error:
-                raise _domain_error("login_failed", error, retryable=False) from None
+                raise _domain_error(
+                    "login_failed",
+                    error,
+                    retryable=isinstance(error, LoginBusyError),
+                ) from None
         return _model_payload(
             LoginOutput(
                 opened=result.opened,

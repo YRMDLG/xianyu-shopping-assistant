@@ -334,19 +334,19 @@
 | 完成时间 | 2026-07-11 22:44:58 |
 | 备注 | 首次正式 Quick-check 为 9 passed/3 failed，修复规范化词组测试、真实 JPEG fixture 和 slots 报告映射后最终 15 passed；全量 407 passed，Ruff、全部 src + Action 测试严格 Pyright、wheel/内置 manifest、Action 文件格式、diff 与敏感高熵扫描通过。低层 MCP Server 精确发布 manifest 并用 Registry 严格校验额外字段/类型/const；成功 JSON、中文错误与净化 ImageContent 分离，真实 stdio 子进程握手通过。候选四种排序、WAL 只读快照与 revision 复核、按 revision 分析缓存、输出 JSON 4 MiB、图片总计 25 MiB、详情文本上限、固定域名 URL/目录/TOCTOU/hash/MIME 校验均有回归；两轮只读审计未发现剩余 P1/P2。生产平台适配与 worker 缺口已新增为阻断发布的 Action 4.2 |
 
-### Action 4.2: 实现有头网页适配器与 worker 运行时装配 [⭕]
+### Action 4.2: 实现有头网页适配器与 worker 运行时装配 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.1 |
 | 描述 | 实现只读 CollectorPlatform/SellerProfilePlatform 页面适配器，捕捉自然响应与结构化 DOM 降级证据；用独立 SQLite 连接装配 ResearchCollector、ResearchEnricher、ResearchAnalyzer 和单例 worker，并由 MCP stdio 生命周期安全启动/停止 |
-| 涉及文件 | `src/xianyu_shopping_assistant/platform.py` `src/xianyu_shopping_assistant/runtime.py` `src/xianyu_shopping_assistant/session.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/integration/test_platform_runtime.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/platform.py` `src/xianyu_shopping_assistant/runtime.py` `src/xianyu_shopping_assistant/session.py` `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/worker.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/integration/test_platform_runtime.py` `tests/integration/test_worker.py` `tests/unit/test_session_security.py` `tests/unit/test_safety.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_platform_runtime.py -q` |
 | 验证预期 | 默认运行时创建任务后可被 worker 推进；搜索/详情/卖家页面均只用专用有头 Chrome 和加密登录态，风险证据完整且没有双重预算、私有签名或后台平台并发 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | Action 4.1 审计发现原计划缺少生产平台传输与 worker 装配；本 Action 先于 Skill 和安装，禁止用不可用占位实现进入发布 Gate |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-12 00:43:06 |
+| 备注 | Action 4.1 审计发现原计划缺少生产平台传输与 worker 装配；首次正式 Quick-check 为 12 passed/2 failed：目标详情响应被后续同端点错 ID 响应覆盖，且空闲 runtime 停止后 worker 租约未释放；最终正式 Quick-check 32 passed，全量 453 passed，Ruff、全部 src + Action 测试严格 Pyright、wheel/内置 manifest、diff 与敏感高熵扫描通过。系统 Chrome 固定有头专用上下文，DPAPI 状态仅保留 Goofish/Taobao 登录域；页面自然响应绑定本次动作 Request、关键词/页码/可用游标或公开 ID，详情与卖家 DOM 降级必须有独立 canonical/data/结构化 JSON 身份；延迟 document 403/429 与挑战立即中断，风险结果即使页面连续关闭失败也先持久暂停并 poison 会话。MCP 与单 worker 使用独立 SQLite 连接同生共死，停止时先关闭接单门并排空已接纳调用；搜索 owner 保持连续页面，登录竞争不终止 worker。补充全项目 Pyright 仍有 29 个既有测试类型问题，均不在本 Action 改动文件，保留到最终 Phase Gate 清零；两轮最终只读审计未发现剩余 P1/P2 |
 
 ### Action 4.3: 完成 Skill 工作流并独立前向测试 [⭕]
 

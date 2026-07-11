@@ -18,6 +18,7 @@ from xianyu_shopping_assistant.safety import (
     GuardedPlatformNavigator,
     NavigationKind,
     NavigationResponse,
+    PlatformCallBusyError,
     PlatformRecoveryWaitingError,
     ProcessSafetyLatch,
     ReservationStatus,
@@ -204,6 +205,52 @@ class AuthorizedBlockingStepRunner:
             commit_success=lambda _connection, _value: None,
             now=now,
         )
+
+
+class LoginRaceStepRunner:
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+        self.busy_observed = asyncio.Event()
+        self.continued = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def run_step(
+        self,
+        job: JobRecord,
+        *,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            safety = SafetyRepository(self._connection)
+            operation_id = "login-race-after-prepare"
+            safety.begin_login_call(operation_id, now=now)
+            try:
+                try:
+                    safety.reserve(
+                        job.job_id,
+                        NavigationKind.SEARCH,
+                        "research-loses-login-race",
+                        expected_job_revision=job.revision,
+                        worker_fence=worker_fence,
+                        now=now,
+                    )
+                except PlatformCallBusyError:
+                    self.busy_observed.set()
+                    raise
+            finally:
+                safety.abort_login_call(operation_id)
+            raise AssertionError("登录占用平台闸门时，研究预留必须返回忙碌错误。")
+
+        self.continued.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
 
 
 def test_lease_is_singleton_and_exact_expiry_takeover_fences_old_owner(
@@ -1841,6 +1888,186 @@ async def test_run_once_with_stale_fence_stops_before_step_and_does_not_trip_saf
     assert resumer.calls == []
     assert runner.calls == []
     assert process_latch.failed is False
+
+
+@pytest.mark.asyncio
+async def test_collecting_search_owner_advances_before_older_runnable_jobs(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 12, 20, tzinfo=UTC)
+    repository = ResearchRepository(connection)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-a", now=now)
+    older_created = repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="较早的详情任务"),
+        now=now,
+    ).job
+    older_details = repository.compare_and_set_job_state(
+        older_created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=older_created.revision,
+        target_state=TaskState.COLLECTING_DETAILS,
+        now=now,
+    )
+    search_owner = _create_active_job(
+        connection,
+        "较晚的搜索 owner",
+        now + timedelta(seconds=1),
+    )
+    queued = repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="不得启动的排队任务"),
+        now=now + timedelta(seconds=2),
+    ).job
+    runner = RecordingStepRunner(connection)
+    worker = ResearchWorker(connection, RecordingResumer(connection), runner)
+
+    result = await worker.run_once(lease.fence, now=now + timedelta(seconds=3))
+
+    assert result.action is WorkerRunAction.RAN_STEP
+    assert result.job_id == search_owner.job_id
+    assert [call[0] for call in runner.calls] == [search_owner.job_id]
+    assert repository.get_job(older_details.job_id) == older_details
+    assert repository.get_job(queued.job_id) == queued
+
+
+@pytest.mark.asyncio
+async def test_waiting_search_owner_blocks_other_jobs_until_its_deadline(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 12, 30, tzinfo=UTC)
+    repository = ResearchRepository(connection)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-a", now=now)
+    details_created = repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="不得推进的详情任务"),
+        now=now,
+    ).job
+    details = repository.compare_and_set_job_state(
+        details_created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=details_created.revision,
+        target_state=TaskState.COLLECTING_DETAILS,
+        now=now,
+    )
+    search_owner = _create_active_job(
+        connection,
+        "预算等待中的搜索 owner",
+        now + timedelta(seconds=1),
+    )
+    resume_at = now + timedelta(seconds=20)
+    _set_waiting(
+        connection,
+        search_owner.job_id,
+        blocked_from=TaskState.COLLECTING_SEARCH,
+        resume_at=resume_at,
+    )
+    queued = repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="不得启动的后续任务"),
+        now=now + timedelta(seconds=2),
+    ).job
+    resumer = RecordingResumer(connection)
+    runner = RecordingStepRunner(connection)
+    worker = ResearchWorker(connection, resumer, runner)
+
+    result = await worker.run_once(lease.fence, now=resume_at - timedelta(milliseconds=1))
+
+    assert result.action is WorkerRunAction.IDLE
+    assert result.next_wake_at == resume_at
+    assert resumer.calls == []
+    assert runner.calls == []
+    assert repository.get_job(details.job_id) == details
+    assert repository.get_job(queued.job_id) == queued
+
+
+@pytest.mark.asyncio
+async def test_due_waiting_search_owner_resumes_before_earlier_due_other_job(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 12, 40, tzinfo=UTC)
+    repository = ResearchRepository(connection)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-a", now=now)
+    details_created = repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="更早到期的详情等待任务"),
+        now=now,
+    ).job
+    details = repository.compare_and_set_job_state(
+        details_created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=details_created.revision,
+        target_state=TaskState.COLLECTING_DETAILS,
+        now=now,
+    )
+    _set_waiting(
+        connection,
+        details.job_id,
+        blocked_from=TaskState.COLLECTING_DETAILS,
+        resume_at=now + timedelta(seconds=5),
+    )
+    search_owner = _create_active_job(
+        connection,
+        "稍后到期的搜索 owner",
+        now + timedelta(seconds=1),
+    )
+    owner_resume_at = now + timedelta(seconds=10)
+    _set_waiting(
+        connection,
+        search_owner.job_id,
+        blocked_from=TaskState.COLLECTING_SEARCH,
+        resume_at=owner_resume_at,
+    )
+    resumer = RecordingResumer(connection)
+    runner = RecordingStepRunner(connection)
+    worker = ResearchWorker(connection, resumer, runner)
+
+    result = await worker.run_once(lease.fence, now=owner_resume_at)
+
+    assert result.action is WorkerRunAction.RESUMED_WAITING
+    assert result.job_id == search_owner.job_id
+    assert result.state is TaskState.COLLECTING_SEARCH
+    assert [call[0] for call in resumer.calls] == [search_owner.job_id]
+    assert runner.calls == []
+    waiting_details = repository.get_job(details.job_id)
+    assert waiting_details is not None
+    assert waiting_details.state is TaskState.WAITING_BUDGET
+
+
+@pytest.mark.asyncio
+async def test_run_until_stopped_survives_login_race_after_prepare_run_and_continues(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 12, 50, tzinfo=UTC)
+    _create_active_job(connection, "登录抢闸门后继续", now)
+    runner = LoginRaceStepRunner(connection)
+    stop_event = asyncio.Event()
+    worker = ResearchWorker(
+        connection,
+        RecordingResumer(connection),
+        runner,
+        clock=lambda: now,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    serve_task = asyncio.create_task(
+        worker.run_until_stopped(stop_event, poll_interval_seconds=0.01)
+    )
+    try:
+        await asyncio.wait_for(runner.busy_observed.wait(), timeout=1)
+        await asyncio.wait_for(runner.continued.wait(), timeout=1)
+        assert serve_task.done() is False
+        assert runner.calls == 2
+        assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+        gate = connection.execute(
+            "SELECT active_operation_id, active_operation_kind FROM platform_gate"
+        ).fetchone()
+        assert gate is not None
+        assert gate["active_operation_id"] is None
+        assert gate["active_operation_kind"] is None
+    finally:
+        stop_event.set()
+        await asyncio.wait_for(serve_task, timeout=1)
+    assert runner.cancelled.is_set()
 
 
 def _create_active_job(

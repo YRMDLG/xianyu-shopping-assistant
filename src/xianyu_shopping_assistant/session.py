@@ -12,8 +12,10 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppres
 from ctypes import wintypes
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from typing import Final, Literal, Protocol, Self, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playwright.async_api import (
@@ -27,6 +29,9 @@ from playwright.async_api import (
     Error as PlaywrightError,
 )
 from playwright.async_api import (
+    Request as Request,
+)
+from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -38,6 +43,7 @@ from xianyu_shopping_assistant.safety import (
     GuardedPlatformNavigator,
     NavigationKind,
     NavigationResponse,
+    PlatformCallBusyError,
     ResponseEvidence,
     SafePlatformOperationError,
     SafetyRepository,
@@ -185,6 +191,22 @@ class StorageStateModel(_StrictStateModel):
     def to_playwright(self) -> StorageState:
         """转换为 Playwright 官方内存 storage_state 类型。"""
         return cast(StorageState, self.model_dump(mode="python", by_alias=True))
+
+    def restricted_to_auth_domains(self) -> StorageStateModel:
+        """只保留闲鱼登录所需根域的 Cookie 与 HTTPS origin。"""
+        payload: dict[str, object] = {
+            "cookies": [
+                cookie.model_dump(mode="python", by_alias=True)
+                for cookie in self.cookies
+                if _is_allowed_auth_cookie_domain(cookie.domain)
+            ],
+            "origins": [
+                origin.model_dump(mode="python", by_alias=True)
+                for origin in self.origins
+                if _is_allowed_auth_origin(origin.origin)
+            ],
+        }
+        return StorageStateModel.from_mapping(payload)
 
 
 class DataProtector(Protocol):
@@ -341,11 +363,12 @@ class EncryptedStorageStateStore:
             raise
         except Exception:
             raise SessionStateError("本地登录态无法解密，未进行明文降级。") from None
-        return StorageStateModel.from_json_bytes(plaintext)
+        return StorageStateModel.from_json_bytes(plaintext).restricted_to_auth_domains()
 
     def save(self, state: StorageStateModel | Mapping[str, object]) -> None:
         """严格校验后先加密，再将完整密文原子替换到固定路径。"""
-        model = state if isinstance(state, StorageStateModel) else StorageStateModel.from_mapping(state)
+        raw_model = state if isinstance(state, StorageStateModel) else StorageStateModel.from_mapping(state)
+        model = raw_model.restricted_to_auth_domains()
         plaintext = model.to_json_bytes()
         try:
             ciphertext = self._protector.protect(plaintext)
@@ -677,6 +700,102 @@ class PlaywrightChromeBackend:
                     await browser.close()
 
 
+class AuthenticatedPageSession:
+    """只恢复加密登录态并串行借出专用页面，不参与预算或风险记账。"""
+
+    def __init__(
+        self,
+        store: EncryptedStorageStateStore,
+        backend: BrowserBackend,
+    ) -> None:
+        self._store = store
+        self._backend = backend
+        self._page_context: AbstractAsyncContextManager[Page] | None = None
+        self._page: Page | None = None
+        self._state_digest: bytes | None = None
+        self._operation_lock = asyncio.Lock()
+        self._closed = False
+        self._poisoned = False
+
+    async def run_authenticated[T](
+        self,
+        operation: Callable[[Page], Awaitable[T]],
+        *,
+        discard_when: Callable[[T], bool] | None = None,
+    ) -> T:
+        """在同一专用页面上执行一次已由外层安全门授权的页面操作。"""
+        async with self._operation_lock:
+            if self._closed or self._poisoned:
+                raise BrowserSessionError("专用浏览器页面会话已经关闭。")
+            state = self._store.load()
+            if state is None or not _storage_state_has_required_markers(state):
+                raise LoginRequiredError("尚无有效本地登录态，请先明确打开扫码登录。")
+            digest = sha256(state.to_json_bytes()).digest()
+            if self._page is None or self._state_digest != digest or self._page.is_closed():
+                await self._close_page()
+                context = self._backend.open_page(state)
+                page = await context.__aenter__()
+                self._page_context = context
+                self._page = page
+                self._state_digest = digest
+            try:
+                result = await operation(self._page)
+                if discard_when is not None and discard_when(result):
+                    await self._discard_page()
+                return result
+            except PlaywrightError:
+                await self._discard_page()
+                raise BrowserSessionError("无法控制专用系统 Chrome 页面，请运行本地诊断。") from None
+            except BaseException:
+                await self._discard_page()
+                raise
+
+    async def aclose(self) -> None:
+        """等待当前页面操作结束后幂等关闭页面、上下文和浏览器。"""
+        async with self._operation_lock:
+            if self._closed:
+                return
+            await self._close_page_protected()
+            self._closed = True
+            self._poisoned = False
+
+    async def _close_page(self) -> None:
+        context = self._page_context
+        if context is not None:
+            try:
+                await context.__aexit__(None, None, None)
+            except BaseException:
+                page = self._page
+                close_page = None if page is None else getattr(page, "close", None)
+                if callable(close_page):
+                    with suppress(Exception, asyncio.CancelledError):
+                        await cast(Callable[[], Awaitable[None]], close_page)()
+                raise
+            if self._page_context is context:
+                self._page_context = None
+                self._page = None
+                self._state_digest = None
+
+    async def _close_page_protected(self) -> None:
+        close_task = asyncio.create_task(self._close_page())
+        try:
+            await asyncio.shield(close_task)
+        except asyncio.CancelledError:
+            await close_task
+            raise
+
+    async def _discard_page(self) -> None:
+        for _attempt in range(2):
+            try:
+                await self._close_page_protected()
+            except (Exception, asyncio.CancelledError):
+                if self._page_context is None:
+                    return
+                continue
+            return
+        self._poisoned = True
+
+
 class ChromeLoginSession:
     """协调显式扫码、加密持久化和后续专用页面。"""
 
@@ -707,16 +826,20 @@ class ChromeLoginSession:
         if self._login_lock.locked():
             raise LoginBusyError("已有扫码登录窗口正在等待处理，请勿重复打开。")
         async with self._login_lock:
+
             def persist_login_state(state: StorageStateModel | None) -> None:
                 if state is None or not _storage_state_has_required_markers(state):
                     raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
                 self._store.save(state)
 
-            state = await self._login_navigator.execute(
-                operation_key=f"login-{uuid4().hex}",
-                operation=lambda: self._backend.capture_login_state(LOGIN_TIMEOUT_SECONDS),
-                persist_success=persist_login_state,
-            )
+            try:
+                state = await self._login_navigator.execute(
+                    operation_key=f"login-{uuid4().hex}",
+                    operation=lambda: self._backend.capture_login_state(LOGIN_TIMEOUT_SECONDS),
+                    persist_success=persist_login_state,
+                )
+            except PlatformCallBusyError:
+                raise LoginBusyError("后台研究正在使用平台页面，请稍后再打开扫码登录。") from None
             if state is None:
                 raise LoginPageError("登录安全编排未返回有效状态。")
             return LoginOpenResult(
@@ -780,6 +903,15 @@ def create_chrome_login_session(
     )
 
 
+def create_authenticated_page_session(config: AppConfig) -> AuthenticatedPageSession:
+    """创建仅借出专用认证页面、绝不重复预算编排的生产会话。"""
+    store = EncryptedStorageStateStore(
+        config.paths.encrypted_session_path,
+        WindowsDpapiProtector(),
+    )
+    return AuthenticatedPageSession(store, PlaywrightChromeBackend())
+
+
 def _has_required_login_markers(cookies: Sequence[Mapping[str, object]]) -> bool:
     found: set[str] = set()
     for cookie in cookies:
@@ -813,6 +945,25 @@ def _storage_state_has_required_markers(state: StorageStateModel) -> bool:
 def _is_allowed_auth_cookie_domain(domain: str) -> bool:
     normalized = domain.casefold().lstrip(".")
     return any(normalized == root or normalized.endswith(f".{root}") for root in _AUTH_COOKIE_ROOT_DOMAINS)
+
+
+def _is_allowed_auth_origin(origin: str) -> bool:
+    try:
+        parsed = urlsplit(origin)
+        port = parsed.port
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").casefold()
+    return (
+        parsed.scheme.casefold() == "https"
+        and parsed.username is None
+        and parsed.password is None
+        and port in {None, 443}
+        and not parsed.path.rstrip("/")
+        and not parsed.query
+        and not parsed.fragment
+        and any(hostname == root or hostname.endswith(f".{root}") for root in _AUTH_COOKIE_ROOT_DOMAINS)
+    )
 
 
 def _is_windows() -> bool:

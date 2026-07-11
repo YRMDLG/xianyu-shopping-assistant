@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
-from xianyu_shopping_assistant.safety import WorkerLeaseLostError
+from xianyu_shopping_assistant.safety import PlatformCallBusyError, WorkerLeaseLostError
 
 WORKER_LEASE_TTL: Final = timedelta(seconds=45)
 WORKER_HEARTBEAT_INTERVAL: Final = timedelta(seconds=10)
@@ -897,7 +897,14 @@ class ResearchWorker:
             while not stop_event.is_set():
                 loop_now = _ensure_utc(self._clock())
                 self._leases.heartbeat(fence, now=loop_now)
-                result = await self._run_once_or_stop(fence, stop_event)
+                try:
+                    result = await self._run_once_or_stop(fence, stop_event)
+                except PlatformCallBusyError:
+                    result = WorkerRunResult(
+                        action=WorkerRunAction.IDLE,
+                        job_id=None,
+                        state=None,
+                    )
                 if result is None:
                     break
                 if stop_event.is_set():
@@ -1006,6 +1013,15 @@ class ResearchWorker:
             self._leases.heartbeat(fence, now=_ensure_utc(self._clock()))
 
     def _select_due_waiting(self, now: datetime) -> JobRecord | None:
+        search_owner = self._select_search_owner()
+        if search_owner is not None:
+            if (
+                search_owner.state is TaskState.WAITING_BUDGET
+                and search_owner.resume_at is not None
+                and search_owner.resume_at <= now
+            ):
+                return search_owner
+            return None
         row = self._connection.execute(
             """
             SELECT job_id FROM research_job
@@ -1021,6 +1037,9 @@ class ResearchWorker:
         return self._jobs.get_job(str(row["job_id"]))
 
     def _select_runnable_job(self) -> JobRecord | None:
+        search_owner = self._select_search_owner()
+        if search_owner is not None:
+            return search_owner if search_owner.state is TaskState.COLLECTING_SEARCH else None
         placeholders = ",".join("?" for _ in _RUNNABLE_STATES)
         row = self._connection.execute(
             f"""
@@ -1035,6 +1054,23 @@ class ResearchWorker:
             LIMIT 1
             """,
             (*tuple(state.value for state in _RUNNABLE_STATES), CURRENT_ANALYSIS_VERSION),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._jobs.get_job(str(row["job_id"]))
+
+    def _select_search_owner(self) -> JobRecord | None:
+        row = self._connection.execute(
+            """
+            SELECT job_id FROM research_job
+            WHERE cancel_requested = 0
+              AND (
+                    state = 'collecting_search'
+                    OR (state = 'waiting_budget' AND blocked_from_state = 'collecting_search')
+                  )
+            ORDER BY COALESCE(started_at, created_at), created_at, job_id
+            LIMIT 1
+            """
         ).fetchone()
         if row is None:
             return None

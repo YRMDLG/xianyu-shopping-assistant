@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -24,19 +26,30 @@ from playwright.async_api import (
 )
 
 import xianyu_shopping_assistant.session as session_module
+from xianyu_shopping_assistant.config import load_config
+from xianyu_shopping_assistant.models import TaskState, ToolError
+from xianyu_shopping_assistant.platform import PageSession
+from xianyu_shopping_assistant.repository import ResearchRepository, ResearchRequest
+from xianyu_shopping_assistant.runtime import RuntimeDependencies, create_runtime
 from xianyu_shopping_assistant.safety import (
     ChallengeMarker,
+    GuardedPlatformNavigator,
     NavigationKind,
     NavigationResponse,
     ResponseEvidence,
+    RiskPausedError,
+    SafetyRepository,
 )
+from xianyu_shopping_assistant.service import LoginSession
 from xianyu_shopping_assistant.session import (
+    AuthenticatedPageSession,
     BrowserBackend,
     BrowserSessionError,
     ChromeLoginSession,
     EncryptedStorageStateStore,
     LoginBusyError,
     LoginConfirmationError,
+    LoginOpenResult,
     LoginPageError,
     LoginRequiredError,
     LoginSafetyNavigator,
@@ -50,6 +63,7 @@ from xianyu_shopping_assistant.session import (
     WindowsDpapiProtector,
     wait_for_goofish_login,
 )
+from xianyu_shopping_assistant.storage import initialize_database
 
 
 def _cookie(name: str, value: str, domain: str = ".taobao.com") -> dict[str, object]:
@@ -280,9 +294,7 @@ class _FakePage:
         self.main_frame = object()
         self.goto_calls: list[tuple[str, dict[str, object]]] = []
         self.target_response = (
-            None
-            if target_status is None
-            else cast(Response, _FakeResponse(target_status, self.main_frame))
+            None if target_status is None else cast(Response, _FakeResponse(target_status, self.main_frame))
         )
         self.visible_selectors = set(visible_selectors)
         self.response_listeners: list[Callable[[Response], None]] = []
@@ -420,9 +432,7 @@ async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_st
 
     assert chromium.launch_calls == [{"channel": "chrome", "headless": False}]
     assert browser.new_context_calls == [{}]
-    assert context.page.goto_calls == [
-        (session_module.GOOFISH_HOME_URL, {"wait_until": "domcontentloaded"})
-    ]
+    assert context.page.goto_calls == [(session_module.GOOFISH_HOME_URL, {"wait_until": "domcontentloaded"})]
     assert context.storage_state_calls == [{"indexed_db": False}]
     assert captured == StorageStateModel.from_mapping(_valid_state("browser"))
     assert captured_response.evidence == ResponseEvidence()
@@ -531,9 +541,7 @@ async def test_playwright_backend_monitors_risk_throughout_qr_wait(
         target_status=200,
     )
     monkeypatch.setattr(session_module, "LOGIN_RISK_POLL_SECONDS", 0.01)
-    capture_task = asyncio.create_task(
-        PlaywrightChromeBackend(login_probe=waiting_probe).capture_login_state(3)
-    )
+    capture_task = asyncio.create_task(PlaywrightChromeBackend(login_probe=waiting_probe).capture_login_state(3))
     await probe_started.wait()
     if risk_kind == "document_429":
         context.page.emit_response(429)
@@ -569,9 +577,7 @@ async def test_playwright_backend_ignores_subresource_429_during_qr_wait(
         _valid_state("subresource-risk"),
         target_status=200,
     )
-    capture_task = asyncio.create_task(
-        PlaywrightChromeBackend(login_probe=waiting_probe).capture_login_state(3)
-    )
+    capture_task = asyncio.create_task(PlaywrightChromeBackend(login_probe=waiting_probe).capture_login_state(3))
     await probe_started.wait()
     context.page.emit_response(429, resource_type="fetch")
     probe_release.set()
@@ -713,6 +719,348 @@ class _FakeBackend:
     async def open_page(self, state: StorageStateModel) -> AsyncGenerator[Page, None]:
         self.open_states.append(state)
         yield self.page
+
+
+class _ReusablePage:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+class _ReusablePageContext:
+    def __init__(self, timeline: list[str]) -> None:
+        self.page = _ReusablePage()
+        self.timeline = timeline
+        self.enter_calls = 0
+        self.exit_calls = 0
+        self.close_failures_remaining = 0
+        self.close_started = asyncio.Event()
+        self.close_release: asyncio.Event | None = None
+        self.close_was_cancelled = False
+        self.closed = False
+
+    async def __aenter__(self) -> Page:
+        self.enter_calls += 1
+        return cast(Page, self.page)
+
+    async def __aexit__(self, _type: object, _value: object, _traceback: object) -> bool:
+        self.exit_calls += 1
+        self.close_started.set()
+        try:
+            if self.close_release is not None:
+                await self.close_release.wait()
+        except asyncio.CancelledError:
+            self.close_was_cancelled = True
+            raise
+        if self.close_failures_remaining > 0:
+            self.close_failures_remaining -= 1
+            raise RuntimeError("测试页面上下文关闭失败")
+        self.closed = True
+        self.page.closed = True
+        self.timeline.append("closed")
+        return False
+
+
+class _ReusablePageBackend:
+    def __init__(self) -> None:
+        self.timeline: list[str] = []
+        self.open_states: list[StorageStateModel] = []
+        self.contexts: list[_ReusablePageContext] = []
+
+    def open_page(self, state: StorageStateModel) -> AbstractAsyncContextManager[Page]:
+        context = _ReusablePageContext(self.timeline)
+        self.open_states.append(state)
+        self.contexts.append(context)
+        return cast(AbstractAsyncContextManager[Page], context)
+
+
+def _create_authenticated_page_session(
+    tmp_path: Path,
+) -> tuple[EncryptedStorageStateStore, _ReusablePageBackend, AuthenticatedPageSession]:
+    store = EncryptedStorageStateStore(
+        (tmp_path / "reusable-storage-state.dpapi").resolve(),
+        _ReversingProtector(),
+    )
+    store.save(_valid_state("reusable"))
+    backend = _ReusablePageBackend()
+    session = AuthenticatedPageSession(store, cast(BrowserBackend, backend))
+    return store, backend, session
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_reuses_page_for_unchanged_encrypted_state(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+
+    async def return_page(page: Page) -> Page:
+        return page
+
+    first = await session.run_authenticated(return_page)
+    second = await session.run_authenticated(return_page)
+
+    assert first is second
+    assert len(backend.contexts) == 1
+    assert backend.contexts[0].enter_calls == 1
+    assert len(backend.open_states) == 1
+    await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_rebuilds_for_state_change_or_closed_page(
+    tmp_path: Path,
+) -> None:
+    store, backend, session = _create_authenticated_page_session(tmp_path)
+
+    async def return_page(page: Page) -> Page:
+        return page
+
+    first = await session.run_authenticated(return_page)
+    first_context = backend.contexts[0]
+
+    rotated_state = StorageStateModel.from_mapping(_valid_state("rotated"))
+    store.save(rotated_state)
+    second = await session.run_authenticated(return_page)
+    second_context = backend.contexts[1]
+
+    assert second is not first
+    assert first_context.closed is True
+    assert first_context.exit_calls == 1
+    assert backend.open_states == [
+        StorageStateModel.from_mapping(_valid_state("reusable")),
+        rotated_state,
+    ]
+
+    second_context.page.closed = True
+    third = await session.run_authenticated(return_page)
+
+    assert third is not second
+    assert second_context.closed is True
+    assert second_context.exit_calls == 1
+    assert len(backend.contexts) == 3
+    assert backend.open_states[-1] == rotated_state
+    await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_discards_risk_page_before_return(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+    risk_response = NavigationResponse(value="risk", evidence=ResponseEvidence(http_status=429))
+
+    async def return_risk(_page: Page) -> NavigationResponse[str]:
+        backend.timeline.append("operation")
+        return risk_response
+
+    result = await session.run_authenticated(
+        return_risk,
+        discard_when=lambda response: response.evidence.http_status in {403, 429},
+    )
+    backend.timeline.append("returned")
+
+    assert result is risk_response
+    assert backend.timeline == ["operation", "closed", "returned"]
+    assert backend.contexts[0].closed is True
+    await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_returns_risk_and_poisoned_after_repeated_close_failure(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+    connection = initialize_database(tmp_path / "risk-close.sqlite3")
+    operation_calls = 0
+    now = datetime(2026, 7, 12, 1, 0, tzinfo=UTC)
+
+    async def open_page(_page: Page) -> None:
+        return None
+
+    async def return_risk(_page: Page) -> NavigationResponse[str]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value="risk", evidence=ResponseEvidence(http_status=429))
+
+    async def must_not_run(_page: Page) -> None:
+        nonlocal operation_calls
+        operation_calls += 1
+
+    await session.run_authenticated(open_page)
+    page_context = backend.contexts[0]
+    page_context.close_failures_remaining = 2
+
+    try:
+        repository = ResearchRepository(connection)
+        created = repository.create_or_reuse_job(
+            ResearchRequest(original_keyword="风险页面关闭失败"),
+            now=now,
+        ).job
+        active = repository.compare_and_set_job_state(
+            created.job_id,
+            expected_state=TaskState.QUEUED,
+            expected_revision=created.revision,
+            target_state=TaskState.COLLECTING_SEARCH,
+            now=now,
+        )
+        navigator = GuardedPlatformNavigator(SafetyRepository(connection))
+
+        async def collect_risk() -> NavigationResponse[str]:
+            return await session.run_authenticated(
+                return_risk,
+                discard_when=lambda response: response.evidence.http_status in {403, 429},
+            )
+
+        with pytest.raises(RiskPausedError):
+            await navigator.execute(
+                job_id=active.job_id,
+                expected_job_revision=active.revision,
+                kind=NavigationKind.SEARCH,
+                operation_key="risk-close-failure",
+                operation=collect_risk,
+                now=now,
+            )
+
+        assert page_context.exit_calls == 2
+        assert page_context.closed is False
+        assert connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()[0] == 1
+        assert operation_calls == 1
+
+        with pytest.raises(RiskPausedError):
+            await navigator.execute(
+                job_id=active.job_id,
+                expected_job_revision=active.revision,
+                kind=NavigationKind.SEARCH,
+                operation_key="risk-close-followup",
+                operation=collect_risk,
+                now=now,
+            )
+        with pytest.raises(BrowserSessionError, match="已经关闭"):
+            await session.run_authenticated(must_not_run)
+        assert operation_calls == 1
+
+        await session.aclose()
+        assert page_context.closed is True
+    finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exception_type", [asyncio.CancelledError, RuntimeError])
+async def test_authenticated_page_session_closes_before_propagating_operation_error(
+    tmp_path: Path,
+    exception_type: type[BaseException],
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+
+    async def fail_operation(_page: Page) -> None:
+        backend.timeline.append("operation")
+        raise exception_type("测试操作失败")
+
+    with pytest.raises(exception_type):
+        await session.run_authenticated(fail_operation)
+    backend.timeline.append("raised")
+
+    assert backend.timeline == ["operation", "closed", "raised"]
+    assert backend.contexts[0].closed is True
+    await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_poisoned_when_operation_and_close_both_fail(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+    operation_calls = 0
+
+    async def open_page(_page: Page) -> None:
+        return None
+
+    async def fail_operation(_page: Page) -> None:
+        nonlocal operation_calls
+        operation_calls += 1
+        raise RuntimeError("原始页面操作失败")
+
+    await session.run_authenticated(open_page)
+    context = backend.contexts[0]
+    context.close_failures_remaining = 2
+
+    with pytest.raises(RuntimeError, match="原始页面操作失败"):
+        await session.run_authenticated(fail_operation)
+
+    assert context.exit_calls == 2
+    assert context.closed is False
+    with pytest.raises(BrowserSessionError, match="已经关闭"):
+        await session.run_authenticated(fail_operation)
+    assert operation_calls == 1
+
+    await session.aclose()
+    assert context.closed is True
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_aclose_is_idempotent_and_retries_failed_close(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+
+    async def no_op(_page: Page) -> None:
+        return None
+
+    await session.run_authenticated(no_op)
+    context = backend.contexts[0]
+    context.close_failures_remaining = 1
+
+    with pytest.raises(RuntimeError, match="关闭失败"):
+        await session.aclose()
+    assert context.exit_calls == 1
+    assert context.closed is False
+
+    await session.aclose()
+    await session.aclose()
+
+    assert context.exit_calls == 2
+    assert context.closed is True
+    assert len(backend.contexts) == 1
+    with pytest.raises(BrowserSessionError, match="已经关闭"):
+        await session.run_authenticated(no_op)
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_aclose_cancellation_finishes_context_close(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+
+    async def no_op(_page: Page) -> None:
+        return None
+
+    await session.run_authenticated(no_op)
+    context = backend.contexts[0]
+    close_release = asyncio.Event()
+    context.close_release = close_release
+
+    close_task = asyncio.create_task(session.aclose())
+    await context.close_started.wait()
+    close_task.cancel()
+    await asyncio.sleep(0)
+
+    assert close_task.done() is False
+    assert context.closed is False
+    assert context.close_was_cancelled is False
+
+    close_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert context.closed is True
+    assert context.close_was_cancelled is False
+    assert context.exit_calls == 1
+    await session.aclose()
+    await session.aclose()
+    assert context.exit_calls == 1
 
 
 class _FakeLoginNavigator:
@@ -863,6 +1211,127 @@ async def test_login_save_failure_does_not_replace_previous_state(tmp_path: Path
 
     assert state_path.read_bytes() == old_ciphertext
     assert navigator.persist_calls == 0
+
+
+class _RuntimeConnectionFactory:
+    def __init__(self) -> None:
+        self.connections: list[sqlite3.Connection] = []
+
+    def __call__(self, database_path: Path) -> sqlite3.Connection:
+        connection = initialize_database(database_path)
+        self.connections.append(connection)
+        return connection
+
+
+class _BlockingGateLoginSession:
+    def __init__(self, connections: _RuntimeConnectionFactory, timeline: list[str]) -> None:
+        self._connections = connections
+        self._timeline = timeline
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def status(self) -> LoginState:
+        return LoginState.NOT_LOGGED_IN
+
+    async def open_login(self, *, confirm: bool) -> LoginOpenResult:
+        assert confirm is True
+        safety = SafetyRepository(self._connections.connections[0])
+        operation_id = "runtime-blocking-login"
+        safety.begin_login_call(operation_id)
+        self._timeline.append("login_started")
+        self.started.set()
+        try:
+            await self.release.wait()
+        finally:
+            safety.abort_login_call(operation_id)
+            self._timeline.append("login_gate_released")
+        return LoginOpenResult(
+            opened=True,
+            state=LoginState.SAVED,
+            message="离线阻塞登录已完成。",
+        )
+
+
+class _RuntimePageSession:
+    def __init__(self, connections: _RuntimeConnectionFactory, timeline: list[str]) -> None:
+        self._connections = connections
+        self._timeline = timeline
+        self.closed = False
+
+    async def run_authenticated(
+        self,
+        _operation: Callable[[Page], Awaitable[object]],
+        *,
+        discard_when: Callable[[object], bool] | None = None,
+    ) -> object:
+        del discard_when
+        raise AssertionError("运行时关闭回归不允许访问平台页面。")
+
+    async def aclose(self) -> None:
+        gate = self._connections.connections[0].execute(
+            "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+        ).fetchone()
+        assert gate is not None and gate["active_operation_id"] is None
+        self._timeline.append("platform_closed")
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_runtime_stop_closes_admission_then_waits_login_gate_before_database_close(
+    tmp_path: Path,
+) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    connections = _RuntimeConnectionFactory()
+    timeline: list[str] = []
+    login = _BlockingGateLoginSession(connections, timeline)
+    page_session = _RuntimePageSession(connections, timeline)
+    runtime = create_runtime(
+        config,
+        dependencies=RuntimeDependencies(
+            page_session=cast(PageSession, page_session),
+            login_session=cast(LoginSession, login),
+            connection_factory=connections,
+            poll_interval_seconds=0.001,
+        ),
+    )
+    await runtime.start()
+    login_task = asyncio.create_task(
+        runtime.service.registry.invoke("xianyu_open_login", {"confirm": True})
+    )
+    await login.started.wait()
+
+    stop_task = asyncio.create_task(runtime.stop())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    with pytest.raises(ToolError) as stopping:
+        await runtime.service.registry.invoke(
+            "xianyu_get_status",
+            {"include_recent_events": False},
+        )
+    assert stopping.value.error.code == "runtime_stopping"
+    assert stopping.value.error.retryable is True
+    assert stop_task.done() is False
+    assert page_session.closed is False
+    gate = connections.connections[0].execute(
+        "SELECT active_operation_id, active_operation_kind FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    assert gate is not None
+    assert (gate["active_operation_id"], gate["active_operation_kind"]) == (
+        "runtime-blocking-login",
+        "login",
+    )
+
+    login.release.set()
+    login_result = await login_task
+    assert isinstance(login_result, dict)
+    assert login_result["login_state"] == "logged_in"
+    await stop_task
+
+    assert timeline == ["login_started", "login_gate_released", "platform_closed"]
+    for connection in connections.connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
 
 
 def test_session_source_contains_no_cookie_injection_profile_or_fingerprint_bypass() -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -25,19 +26,11 @@ from mcp.types import (
 from pydantic import JsonValue
 
 from xianyu_shopping_assistant.config import AppConfig, load_config
-from xianyu_shopping_assistant.enrichment import (
-    ImageFetchCapture,
-    ImageStore,
-    ResearchEnricher,
-    SellerProfileCapture,
-)
 from xianyu_shopping_assistant.logging import configure_logging, log_event
 from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError
 from xianyu_shopping_assistant.registry import CONTRACT_TOOL_NAMES, RichToolResult, ToolRegistry
-from xianyu_shopping_assistant.safety import NavigationResponse, SafetyRepository
+from xianyu_shopping_assistant.runtime import AssistantRuntime, create_runtime
 from xianyu_shopping_assistant.service import AssistantService
-from xianyu_shopping_assistant.session import create_chrome_login_session
-from xianyu_shopping_assistant.storage import initialize_database
 
 _SERVER_NAME: Final = "xianyu-shopping-assistant"
 _READ_ONLY_TOOLS: Final = frozenset(
@@ -51,21 +44,6 @@ _READ_ONLY_TOOLS: Final = frozenset(
         "xianyu_get_research_report",
     }
 )
-
-
-class _UnavailableSellerPlatform:
-    async def fetch_seller_profile(
-        self,
-        seller_id: str,
-    ) -> NavigationResponse[SellerProfileCapture]:
-        del seller_id
-        raise RuntimeError("卖家页面传输组件尚未装配。")
-
-
-class _UnavailableImageFetcher:
-    async def fetch(self, source_url: str) -> ImageFetchCapture:
-        del source_url
-        raise RuntimeError("图片传输组件尚未装配。")
 
 
 class ContractFastMCP:
@@ -151,51 +129,54 @@ def create_mcp_server(
     return ContractFastMCP(service.registry, tools)
 
 
-def create_default_service(config: AppConfig | None = None) -> AssistantService:
-    """建立 MCP 本地组件；构造过程不打开 Chrome 或访问平台。"""
-    runtime_config = load_config() if config is None else config
-    runtime_config.paths.ensure_directories()
-    connection = initialize_database(runtime_config.paths.database_path)
+async def run_runtime_stdio_async(runtime: AssistantRuntime) -> None:
+    """让 stdio 协议与唯一 worker 同生共死，并在退出前完成资源收尾。"""
+    server_task: asyncio.Task[None] | None = None
+    worker_failure_task: asyncio.Task[None] | None = None
     try:
-        safety = SafetyRepository(connection)
-        login_session = create_chrome_login_session(runtime_config, safety)
-        enrichment = ResearchEnricher(
-            connection,
-            _UnavailableSellerPlatform(),
-            _UnavailableImageFetcher(),
-            ImageStore(runtime_config.paths.images_dir),
-            login_available=lambda: login_session.status().value == "saved",
+        await runtime.start()
+        server_task = asyncio.create_task(
+            create_mcp_server(runtime.service).run_stdio_async(),
+            name="xianyu-mcp-stdio",
         )
-        return AssistantService(
-            connection,
-            login_session,
-            exports_dir=runtime_config.paths.exports_dir,
-            images_dir=runtime_config.paths.images_dir,
-            enrichment_submitter=enrichment,
+        worker_failure_task = asyncio.create_task(
+            runtime.wait_failed(),
+            name="xianyu-worker-failure-watch",
         )
-    except Exception:
-        connection.close()
-        raise
+        done, _ = await asyncio.wait(
+            {server_task, worker_failure_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if worker_failure_task in done:
+            await worker_failure_task
+        await server_task
+    finally:
+        tasks = tuple(task for task in (server_task, worker_failure_task) if task is not None)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await runtime.stop()
+
+
+async def _run_default_stdio_async(config: AppConfig) -> None:
+    runtime = create_runtime(config)
+    await run_runtime_stdio_async(runtime)
 
 
 def main() -> None:
     """以前台 stdio 运行服务，stdout 仅由 MCP SDK 写入协议帧。"""
-    service: AssistantService | None = None
     logger: logging.Logger | None = None
     try:
         config = load_config()
         logger = configure_logging(config.paths)
-        service = create_default_service(config)
-        create_mcp_server(service).run(transport="stdio")
+        anyio.run(_run_default_stdio_async, config)
     except Exception as error:
         if logger is None:
             print("闲鱼选品助手 MCP 启动失败，内部异常内容已隐藏。", file=sys.stderr)
         else:
             log_event(logger, logging.ERROR, "闲鱼选品助手 MCP 启动失败。", error_type=type(error).__name__)
         raise SystemExit(1) from None
-    finally:
-        if service is not None:
-            service.close()
 
 
 def _load_manifest(manifest_path: Path | None) -> dict[str, object]:

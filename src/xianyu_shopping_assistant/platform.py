@@ -1,0 +1,1043 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Final, Protocol, cast
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
+
+from xianyu_shopping_assistant.collector import ItemDetailCapture, SearchPageCapture
+from xianyu_shopping_assistant.enrichment import SellerProfileCapture
+from xianyu_shopping_assistant.safety import (
+    ChallengeMarker,
+    NavigationResponse,
+    ResponseEvidence,
+    classify_risk,
+    extract_known_business_codes,
+    login_route_from_url,
+)
+from xianyu_shopping_assistant.session import Page, Request, Response, detect_visible_challenge
+
+_WEB_HOST: Final = "www.goofish.com"
+_API_HOST: Final = "h5api.m.goofish.com"
+_SEARCH_PATH: Final = "/search"
+_DETAIL_PATH: Final = "/item"
+_SELLER_PATH: Final = "/personal"
+_SEARCH_API_PATH: Final = "/h5/mtop.taobao.idlemtopsearch.pc.search/1.0/"
+_DETAIL_API_PATH: Final = "/h5/mtop.taobao.idle.pc.detail/1.0/"
+_SELLER_API_PATH: Final = "/h5/mtop.idle.web.user.page.head/1.0/"
+_MAX_PLATFORM_JSON_BYTES: Final = 8 * 1024 * 1024
+_MAX_REQUEST_IDENTITY_BYTES: Final = 64 * 1024
+_NATURAL_RESPONSE_WAIT_SECONDS: Final = 10.0
+_CHALLENGE_POLL_SECONDS: Final = 0.05
+_IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_NEXT_PAGE_SELECTOR: Final = (
+    "button[class*='search-pagination-arrow-container']:has([class*='search-pagination-arrow-right']):not([disabled])"
+)
+
+_SEARCH_DOM_SCRIPT: Final = r"""
+({ expectedPage }) => {
+  const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const cards = Array.from(document.querySelectorAll('a[href*="/item?id="]')).slice(0, 200);
+  const items = cards.map((card) => {
+    const href = card.href || card.getAttribute('href') || '';
+    let itemId = '';
+    try { itemId = new URL(href, location.href).searchParams.get('id') || ''; } catch (_) {}
+    const priceRoot = card.querySelector('[class*="price-wrap"]');
+    const price = clean(
+      (priceRoot?.querySelector('[class*="number"]')?.textContent || '')
+      + (priceRoot?.querySelector('[class*="decimal"]')?.textContent || '')
+    );
+    const originalNode = card.querySelector(
+      '[class*="price-desc"] [title], [class*="price-desc"] [style*="line-through"]'
+    );
+    const image = card.querySelector('img[src]');
+    return {
+      item_id: itemId,
+      title: clean(card.querySelector('[class*="row1-wrap-title"], [class*="main-title"]')?.textContent),
+      price: price,
+      original_price: clean(originalNode?.getAttribute('title') || originalNode?.textContent),
+      region: clean(card.querySelector('[class*="row4-wrap-seller"] [class*="seller-text"]')?.textContent),
+      thumbnail_url: image?.src || null,
+      url: href,
+    };
+  }).filter((item) => item.item_id && item.title);
+  const active = document.querySelector(
+    '[aria-current="page"], [class*="pagination"] [class*="active"], '
+    + '[class*="pagination"] [class*="current"]'
+  );
+  const pageNumber = Number.parseInt(clean(active?.textContent), 10);
+  const next = document.querySelector(
+    'button[class*="search-pagination-arrow-container"]:has([class*="search-pagination-arrow-right"])'
+  );
+  const countNode = document.querySelector('[class*="search-result"] [class*="total"]');
+  const countMatch = clean(countNode?.textContent).match(/\d+/);
+  const empty = Boolean(document.querySelector(
+    '[class*="search-empty"], [class*="empty-container"], [data-testid="search-empty"]'
+  ));
+  return {
+    items,
+    current_page: Number.isInteger(pageNumber) && pageNumber > 0 ? pageNumber : expectedPage === 1 ? 1 : null,
+    next_page_available: Boolean(next && !next.disabled),
+    platform_item_count: countMatch ? Number.parseInt(countMatch[0], 10) : null,
+    empty: empty && items.length === 0,
+  };
+}
+"""
+
+_DETAIL_DOM_SCRIPT: Final = r"""
+() => {
+  const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const identifier = (value) => {
+    const text = clean(value);
+    return /^[A-Za-z0-9_-]{1,128}$/.test(text) ? text : '';
+  };
+  const collectStructuredIds = (keys) => {
+    const found = new Set();
+    const scripts = Array.from(document.querySelectorAll(
+      'script[type="application/ld+json"], script#__NEXT_DATA__, script[type="application/json"][data-page]'
+    )).slice(0, 16);
+    for (const script of scripts) {
+      let value;
+      try { value = JSON.parse(script.textContent || ''); } catch (_) { continue; }
+      const queue = [[value, 0]];
+      let visited = 0;
+      while (queue.length && visited < 256) {
+        const [node, depth] = queue.shift();
+        visited += 1;
+        if (depth > 8 || node === null || typeof node !== 'object') continue;
+        if (Array.isArray(node)) {
+          for (const child of node.slice(0, 64)) queue.push([child, depth + 1]);
+          continue;
+        }
+        for (const [key, child] of Object.entries(node)) {
+          if (keys.has(key)) {
+            const id = identifier(child);
+            if (id) found.add(id);
+          } else if (child !== null && typeof child === 'object') {
+            queue.push([child, depth + 1]);
+          }
+        }
+      }
+    }
+    return found;
+  };
+  const cents = (value) => {
+    const matched = clean(value).replace(/[¥￥,]/g, '').match(/\d+(?:\.\d{1,2})?/);
+    return matched ? Math.round(Number.parseFloat(matched[0]) * 100) : null;
+  };
+  const root = document.querySelector(
+    '[class*="item-detail"], [class*="detail-container"], main'
+  );
+  if (!root) return null;
+  const identityIds = collectStructuredIds(new Set(['itemId', 'item_id']));
+  for (const node of Array.from(root.querySelectorAll('[data-item-id], [data-itemid]')).slice(0, 64)) {
+    const id = identifier(node.getAttribute('data-item-id') || node.getAttribute('data-itemid'));
+    if (id) identityIds.add(id);
+  }
+  const rootId = identifier(root.getAttribute('data-item-id') || root.getAttribute('data-itemid'));
+  if (rootId) identityIds.add(rootId);
+  const canonical = document.querySelector('link[rel="canonical"][href]');
+  try {
+    const url = new URL(canonical?.href || '');
+    if (url.protocol === 'https:' && url.hostname === 'www.goofish.com' && url.pathname.replace(/\/$/, '') === '/item') {
+      const id = identifier(url.searchParams.get('id'));
+      if (id) identityIds.add(id);
+    }
+  } catch (_) {}
+  if (identityIds.size !== 1) return null;
+  const [pageItemId] = identityIds;
+  const title = clean(root.querySelector('h1, [class*="item-title"], [class*="main-title"]')?.textContent);
+  const description = clean(root.querySelector('[class*="desc"], [class*="description"]')?.textContent);
+  const priceText = clean(root.querySelector('[class*="price"]')?.textContent);
+  if (!title && !description && !priceText) return null;
+  const sellerLink = root.querySelector('a[href*="/personal?userId="]');
+  let sellerId = '';
+  try { sellerId = new URL(sellerLink?.href || '', document.baseURI).searchParams.get('userId') || ''; } catch (_) {}
+  const imageUrls = Array.from(root.querySelectorAll('img[src]'))
+    .map((node) => node.src || '')
+    .filter((url) => /^https:\/\/(gw|img|g-search1)\.alicdn\.com\//.test(url))
+    .slice(0, 20);
+  return {
+    item_id: pageItemId,
+    title: title || null,
+    description: description || null,
+    price_cents: cents(priceText),
+    original_price_cents: cents(root.querySelector('[class*="original-price"]')?.textContent),
+    condition_text: clean(root.querySelector('[class*="condition"]')?.textContent) || null,
+    published_at: clean(root.querySelector('time, [class*="publish-time"]')?.textContent) || null,
+    interaction_metrics: {},
+    image_urls: imageUrls,
+    seller: sellerId ? {
+      seller_id: sellerId,
+      display_name: clean(sellerLink?.textContent) || null,
+      public_metrics: {},
+    } : null,
+  };
+}
+"""
+
+_SELLER_DOM_SCRIPT: Final = r"""
+() => {
+  const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const identifier = (value) => {
+    const text = clean(value);
+    return /^[A-Za-z0-9_-]{1,128}$/.test(text) ? text : '';
+  };
+  const collectStructuredIds = () => {
+    const found = new Set();
+    const keys = new Set(['sellerId', 'seller_id', 'userId', 'user_id']);
+    const scripts = Array.from(document.querySelectorAll(
+      'script[type="application/ld+json"], script#__NEXT_DATA__, script[type="application/json"][data-page]'
+    )).slice(0, 16);
+    for (const script of scripts) {
+      let value;
+      try { value = JSON.parse(script.textContent || ''); } catch (_) { continue; }
+      const queue = [[value, 0]];
+      let visited = 0;
+      while (queue.length && visited < 256) {
+        const [node, depth] = queue.shift();
+        visited += 1;
+        if (depth > 8 || node === null || typeof node !== 'object') continue;
+        if (Array.isArray(node)) {
+          for (const child of node.slice(0, 64)) queue.push([child, depth + 1]);
+          continue;
+        }
+        for (const [key, child] of Object.entries(node)) {
+          if (keys.has(key)) {
+            const id = identifier(child);
+            if (id) found.add(id);
+          } else if (child !== null && typeof child === 'object') {
+            queue.push([child, depth + 1]);
+          }
+        }
+      }
+    }
+    return found;
+  };
+  const root = document.querySelector(
+    '[class*="personal-header"], [class*="user-header"], [class*="profile-header"], main'
+  );
+  if (!root) return null;
+  const identityIds = collectStructuredIds();
+  for (const node of Array.from(root.querySelectorAll(
+    '[data-seller-id], [data-sellerid], [data-user-id], [data-userid]'
+  )).slice(0, 64)) {
+    const id = identifier(
+      node.getAttribute('data-seller-id') || node.getAttribute('data-sellerid')
+      || node.getAttribute('data-user-id') || node.getAttribute('data-userid')
+    );
+    if (id) identityIds.add(id);
+  }
+  const rootId = identifier(
+    root.getAttribute('data-seller-id') || root.getAttribute('data-sellerid')
+    || root.getAttribute('data-user-id') || root.getAttribute('data-userid')
+  );
+  if (rootId) identityIds.add(rootId);
+  const canonical = document.querySelector('link[rel="canonical"][href]');
+  try {
+    const url = new URL(canonical?.href || '');
+    if (url.protocol === 'https:' && url.hostname === 'www.goofish.com' && url.pathname.replace(/\/$/, '') === '/personal') {
+      const id = identifier(url.searchParams.get('userId'));
+      if (id) identityIds.add(id);
+    }
+  } catch (_) {}
+  if (identityIds.size !== 1) return null;
+  const [pageSellerId] = identityIds;
+  const displayName = clean(root.querySelector(
+    '[class*="user-name"], [class*="nick"], h1'
+  )?.textContent);
+  if (!displayName) return null;
+  return { seller_id: pageSellerId, display_name: displayName, public_metrics: {} };
+}
+"""
+
+
+class PlatformError(RuntimeError):
+    """表示公开网页适配器无法形成安全、结构化结果。"""
+
+
+class PlatformInputError(PlatformError, ValueError):
+    """表示平台适配器输入不符合固定只读边界。"""
+
+
+class PlatformIdentityError(PlatformError):
+    """表示页面最终地址没有绑定到请求中的关键词或公开 ID。"""
+
+
+class PlatformContinuityError(PlatformError):
+    """表示搜索页面上下文无法证明与持久分页连续。"""
+
+
+class PageSession(Protocol):
+    """外层已经完成预算授权后，串行借用认证页面的窄端口。"""
+
+    async def run_authenticated[T](
+        self,
+        operation: Callable[[Page], Awaitable[T]],
+        *,
+        discard_when: Callable[[T], bool] | None = None,
+    ) -> T: ...
+
+
+class GoofishPagePlatform:
+    """仅导航公开网页并捕捉页面自然响应及受控 DOM 降级证据。"""
+
+    def __init__(self, page_session: PageSession) -> None:
+        self._page_session = page_session
+        self._operation_lock = asyncio.Lock()
+        self._search_keyword: str | None = None
+        self._search_page_number = 0
+        self._search_cursor: str | None = None
+        self._search_page_identity: int | None = None
+
+    async def fetch_search_page(
+        self,
+        *,
+        keyword: str,
+        page_number: int,
+        cursor: str | None,
+    ) -> NavigationResponse[SearchPageCapture]:
+        """首次打开关键词页，之后每次授权只点击一次下一页。"""
+        normalized_keyword = _validate_keyword(keyword)
+        if type(page_number) is not int or not 1 <= page_number <= 200:
+            raise PlatformInputError("搜索页码必须在 1 到 200 之间。")
+        if cursor is not None and not 1 <= len(cursor) <= 512:
+            raise PlatformInputError("搜索游标无效。")
+        if page_number > 1 and (
+            self._search_keyword != normalized_keyword
+            or self._search_page_number != page_number - 1
+            or self._search_cursor != cursor
+        ):
+            raise PlatformContinuityError("搜索页面上下文已丢失，禁止暗中重放或跳页。")
+
+        async with self._operation_lock:
+            target_url = f"https://{_WEB_HOST}{_SEARCH_PATH}?{urlencode({'q': normalized_keyword})}"
+            page_identity: int | None = None
+
+            async def operation(page: Page) -> NavigationResponse[SearchPageCapture]:
+                nonlocal page_identity
+                page_identity = id(page)
+                if page_number == 1:
+                    document, response, payload, dom, visible_challenge = await self._goto_capture(
+                        page,
+                        target_url=target_url,
+                        api_path=_SEARCH_API_PATH,
+                        dom_script=_SEARCH_DOM_SCRIPT,
+                        dom_argument={"expectedPage": page_number},
+                        response_identity=_is_search_payload,
+                        request_identity=lambda candidate: _search_request_matches(
+                            candidate,
+                            keyword=normalized_keyword,
+                            page_number=page_number,
+                            cursor=cursor,
+                        ),
+                    )
+                else:
+                    if self._search_page_identity != page_identity:
+                        raise PlatformContinuityError("专用页面已经重建，禁止在未知页面继续翻页。")
+                    document, response, payload, dom, visible_challenge = await self._next_search_capture(
+                        page,
+                        dom_argument={"expectedPage": page_number},
+                        request_identity=lambda candidate: _search_request_matches(
+                            candidate,
+                            keyword=normalized_keyword,
+                            page_number=page_number,
+                            cursor=cursor,
+                        ),
+                    )
+                evidence = await _build_evidence(
+                    page,
+                    document=document,
+                    response=response,
+                    payload=payload,
+                    visible_challenge=visible_challenge,
+                )
+                if classify_risk(evidence) is None:
+                    _validate_search_final_url(page.url, normalized_keyword)
+                return NavigationResponse(
+                    value=SearchPageCapture(network_payload=payload, dom_payload=dom),
+                    evidence=evidence,
+                )
+
+            result = await self._page_session.run_authenticated(
+                operation,
+                discard_when=_navigation_has_risk,
+            )
+            if classify_risk(result.evidence) is None:
+                self._search_keyword = normalized_keyword
+                self._search_page_number = page_number
+                self._search_cursor = _next_cursor(result.value.network_payload, result.value.dom_payload)
+                self._search_page_identity = page_identity
+            return result
+
+    async def fetch_item_detail(
+        self,
+        *,
+        item_id: str,
+    ) -> NavigationResponse[ItemDetailCapture]:
+        """打开一个已由搜索结果约束的公开商品详情页。"""
+        normalized_id = _validate_identifier(item_id, "商品 ID")
+        target_url = f"https://{_WEB_HOST}{_DETAIL_PATH}?{urlencode({'id': normalized_id})}"
+        async with self._operation_lock:
+
+            async def operation(page: Page) -> NavigationResponse[ItemDetailCapture]:
+                document, response, payload, dom, visible_challenge = await self._goto_capture(
+                    page,
+                    target_url=target_url,
+                    api_path=_DETAIL_API_PATH,
+                    dom_script=_DETAIL_DOM_SCRIPT,
+                    dom_argument={"itemId": normalized_id},
+                    response_identity=lambda payload: _payload_matches_identifier(
+                        payload,
+                        normalized_id,
+                        keys=frozenset({"itemId", "item_id"}),
+                    ),
+                    request_identity=lambda candidate: _id_request_matches(
+                        candidate,
+                        normalized_id,
+                        keys=frozenset({"itemId", "item_id"}),
+                    ),
+                )
+                evidence = await _build_evidence(
+                    page,
+                    document=document,
+                    response=response,
+                    payload=payload,
+                    visible_challenge=visible_challenge,
+                )
+                if classify_risk(evidence) is None:
+                    _validate_id_final_url(page.url, path=_DETAIL_PATH, key="id", expected=normalized_id)
+                return NavigationResponse(
+                    value=ItemDetailCapture(network_payload=payload, dom_payload=dom),
+                    evidence=evidence,
+                )
+
+            try:
+                return await self._page_session.run_authenticated(
+                    operation,
+                    discard_when=_navigation_has_risk,
+                )
+            finally:
+                self._clear_search_context()
+
+    async def fetch_seller_profile(
+        self,
+        seller_id: str,
+    ) -> NavigationResponse[SellerProfileCapture]:
+        """只打开卖家公开主页首屏，不滚动或遍历历史内容。"""
+        normalized_id = _validate_identifier(seller_id, "卖家 ID")
+        target_url = f"https://{_WEB_HOST}{_SELLER_PATH}?{urlencode({'userId': normalized_id})}"
+        async with self._operation_lock:
+
+            async def operation(page: Page) -> NavigationResponse[SellerProfileCapture]:
+                document, response, payload, dom, visible_challenge = await self._goto_capture(
+                    page,
+                    target_url=target_url,
+                    api_path=_SELLER_API_PATH,
+                    dom_script=_SELLER_DOM_SCRIPT,
+                    dom_argument={"sellerId": normalized_id},
+                    response_identity=lambda payload: _payload_matches_identifier(
+                        payload,
+                        normalized_id,
+                        keys=frozenset({"sellerId", "seller_id", "userId", "user_id"}),
+                        allow_missing=True,
+                    ),
+                    request_identity=lambda candidate: _id_request_matches(
+                        candidate,
+                        normalized_id,
+                        keys=frozenset({"sellerId", "seller_id", "userId", "user_id"}),
+                    ),
+                )
+                evidence = await _build_evidence(
+                    page,
+                    document=document,
+                    response=response,
+                    payload=payload,
+                    visible_challenge=visible_challenge,
+                )
+                if classify_risk(evidence) is None:
+                    _validate_id_final_url(page.url, path=_SELLER_PATH, key="userId", expected=normalized_id)
+                return NavigationResponse(
+                    value=SellerProfileCapture(
+                        final_url=page.url,
+                        network_payload=payload,
+                        dom_payload=dom,
+                    ),
+                    evidence=evidence,
+                )
+
+            try:
+                return await self._page_session.run_authenticated(
+                    operation,
+                    discard_when=_navigation_has_risk,
+                )
+            finally:
+                self._clear_search_context()
+
+    async def aclose(self) -> None:
+        """关闭生产页面会话；离线端口没有关闭能力时保持幂等。"""
+        close = getattr(self._page_session, "aclose", None)
+        if callable(close):
+            await cast(Callable[[], Awaitable[None]], close)()
+
+    def _clear_search_context(self) -> None:
+        self._search_keyword = None
+        self._search_page_number = 0
+        self._search_cursor = None
+        self._search_page_identity = None
+
+    async def _goto_capture(
+        self,
+        page: Page,
+        *,
+        target_url: str,
+        api_path: str,
+        dom_script: str,
+        dom_argument: Mapping[str, object],
+        response_identity: Callable[[object], bool],
+        request_identity: Callable[[Request], bool],
+    ) -> tuple[Response | None, Response | None, object | None, object | None, ChallengeMarker | None]:
+        responses: list[Response] = []
+        document_risks: list[Response] = []
+        response_seen = asyncio.Event()
+        page_risk_seen = asyncio.Event()
+        visible_challenges: list[ChallengeMarker] = []
+        operation_requests: set[int] = set()
+        action_started = False
+
+        def observe_request(request: Request) -> None:
+            if action_started and _is_target_api_request(request, api_path=api_path) and request_identity(request):
+                operation_requests.add(id(request))
+
+        def observe(response: Response) -> None:
+            if _is_target_document_risk(response, page=page):
+                document_risks.append(response)
+                page_risk_seen.set()
+            elif _is_target_api_response(response, page=page, api_path=api_path) and id(
+                response.request
+            ) in operation_requests:
+                responses.append(response)
+                response_seen.set()
+
+        page.on("request", observe_request)
+        page.on("response", observe)
+        challenge_task = asyncio.create_task(
+            _monitor_visible_challenge(page, page_risk_seen, visible_challenges)
+        )
+        try:
+            action_started = True
+            document = await page.goto(target_url, wait_until="domcontentloaded")
+            risk_document = _first_risk_document(document_risks, document)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            response, payload = await _wait_for_selected_response(
+                page,
+                response_seen=response_seen,
+                page_risk_seen=page_risk_seen,
+                responses=responses,
+                identity=response_identity,
+            )
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            visible_challenge = _first_visible_challenge(visible_challenges)
+            if visible_challenge is not None:
+                return document, None, None, None, visible_challenge
+            dom = await _read_dom_payload(page, dom_script, dom_argument)
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            visible_challenge = _first_visible_challenge(visible_challenges)
+            if visible_challenge is not None:
+                return document, None, None, None, visible_challenge
+            final_response, final_payload, final_matched = await _select_target_response(
+                responses,
+                response_identity,
+            )
+            if final_matched:
+                response, payload = final_response, final_payload
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            visible_challenge = _first_visible_challenge(visible_challenges)
+            if visible_challenge is not None:
+                return document, None, None, None, visible_challenge
+            return document, response, payload, dom, None
+        finally:
+            await _cancel_task(challenge_task)
+            page.remove_listener("request", observe_request)
+            page.remove_listener("response", observe)
+
+    async def _next_search_capture(
+        self,
+        page: Page,
+        *,
+        dom_argument: Mapping[str, object],
+        request_identity: Callable[[Request], bool],
+    ) -> tuple[Response | None, Response | None, object | None, object | None, ChallengeMarker | None]:
+        responses: list[Response] = []
+        document_risks: list[Response] = []
+        response_seen = asyncio.Event()
+        page_risk_seen = asyncio.Event()
+        visible_challenges: list[ChallengeMarker] = []
+        operation_requests: set[int] = set()
+        action_started = False
+
+        def observe_request(request: Request) -> None:
+            if (
+                action_started
+                and _is_target_api_request(request, api_path=_SEARCH_API_PATH)
+                and request_identity(request)
+            ):
+                operation_requests.add(id(request))
+
+        def observe(response: Response) -> None:
+            if _is_target_document_risk(response, page=page):
+                document_risks.append(response)
+                page_risk_seen.set()
+            elif _is_target_api_response(
+                response,
+                page=page,
+                api_path=_SEARCH_API_PATH,
+            ) and id(response.request) in operation_requests:
+                responses.append(response)
+                response_seen.set()
+
+        page.on("request", observe_request)
+        page.on("response", observe)
+        challenge_task = asyncio.create_task(
+            _monitor_visible_challenge(page, page_risk_seen, visible_challenges)
+        )
+        try:
+            next_buttons = page.locator(_NEXT_PAGE_SELECTOR)
+            if await next_buttons.count() != 1:
+                raise PlatformContinuityError("搜索页缺少唯一可用的下一页按钮。")
+            action_started = True
+            await next_buttons.first.click()
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            response, payload = await _wait_for_selected_response(
+                page,
+                response_seen=response_seen,
+                page_risk_seen=page_risk_seen,
+                responses=responses,
+                identity=_is_search_payload,
+            )
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            visible_challenge = _first_visible_challenge(visible_challenges)
+            if visible_challenge is not None:
+                return None, None, None, None, visible_challenge
+            dom = await _read_dom_payload(page, _SEARCH_DOM_SCRIPT, dom_argument)
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            visible_challenge = _first_visible_challenge(visible_challenges)
+            if visible_challenge is not None:
+                return None, None, None, None, visible_challenge
+            final_response, final_payload, final_matched = await _select_target_response(
+                responses,
+                _is_search_payload,
+            )
+            if final_matched:
+                response, payload = final_response, final_payload
+            risk_document = _first_risk_document(document_risks, None)
+            if risk_document is not None:
+                return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            visible_challenge = _first_visible_challenge(visible_challenges)
+            if visible_challenge is not None:
+                return None, None, None, None, visible_challenge
+            return None, response, payload, dom, None
+        finally:
+            await _cancel_task(challenge_task)
+            page.remove_listener("request", observe_request)
+            page.remove_listener("response", observe)
+
+
+async def _read_target_payload(response: Response | None) -> object | None:
+    if response is None or response.status in {403, 429}:
+        return None
+    try:
+        headers = response.headers
+    except Exception:
+        headers = {}
+    content_length = next(
+        (value for key, value in headers.items() if key.casefold() == "content-length"),
+        None,
+    )
+    if isinstance(content_length, str):
+        stripped_length = content_length.strip()
+        if stripped_length.isascii() and stripped_length.isdigit() and int(stripped_length) > _MAX_PLATFORM_JSON_BYTES:
+            return None
+    try:
+        body = await response.body()
+    except Exception:
+        return None
+    if not body or len(body) > _MAX_PLATFORM_JSON_BYTES:
+        return None
+    try:
+        payload = cast(object, json.loads(body.decode("utf-8")))
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError, OverflowError):
+        return None
+    return payload if len(encoded) <= _MAX_PLATFORM_JSON_BYTES else None
+
+
+async def _wait_for_selected_response(
+    page: Page,
+    *,
+    response_seen: asyncio.Event,
+    page_risk_seen: asyncio.Event,
+    responses: list[Response],
+    identity: Callable[[object], bool],
+) -> tuple[Response | None, object | None]:
+    can_wait = callable(getattr(page, "wait_for_timeout", None))
+    deadline = asyncio.get_running_loop().time() + _NATURAL_RESPONSE_WAIT_SECONDS
+    while True:
+        if page_risk_seen.is_set():
+            return None, None
+        observed_count = len(responses)
+        response, payload, matched = await _select_target_response(responses, identity)
+        if matched or not can_wait:
+            return response, payload
+        response_seen.clear()
+        if len(responses) != observed_count:
+            continue
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return response, payload
+        response_task = asyncio.create_task(response_seen.wait())
+        risk_task = asyncio.create_task(page_risk_seen.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {response_task, risk_task},
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in (response_task, risk_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(response_task, risk_task, return_exceptions=True)
+        if risk_task in done and page_risk_seen.is_set():
+            return None, None
+        if response_task not in done or not response_seen.is_set():
+            return response, payload
+
+
+async def _select_target_response(
+    responses: list[Response],
+    identity: Callable[[object], bool],
+) -> tuple[Response | None, object | None, bool]:
+    parsed: list[tuple[Response, object | None]] = []
+    for response in responses:
+        payload = await _read_target_payload(response)
+        parsed.append((response, payload))
+        if response.status in {403, 429}:
+            return response, None, True
+        root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
+        if root is not None and extract_known_business_codes(root.get("ret")):
+            return response, cast(object, payload), True
+    for response, payload in parsed:
+        if payload is not None and identity(payload):
+            return response, payload, True
+    return (responses[-1], None, False) if responses else (None, None, False)
+
+
+async def _monitor_visible_challenge(
+    page: Page,
+    page_risk_seen: asyncio.Event,
+    visible_challenges: list[ChallengeMarker],
+) -> None:
+    """轮询已知可见挑战控件，并用独立风险事件立即唤醒自然响应等待。"""
+    while not page_risk_seen.is_set():
+        marker = await detect_visible_challenge(page)
+        if marker is not None:
+            visible_challenges.append(marker)
+            page_risk_seen.set()
+            return
+        await asyncio.sleep(_CHALLENGE_POLL_SECONDS)
+
+
+async def _cancel_task(task: asyncio.Task[object]) -> None:
+    if not task.done():
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+def _first_visible_challenge(observed: list[ChallengeMarker]) -> ChallengeMarker | None:
+    return observed[0] if observed else None
+
+
+async def _read_dom_payload(
+    page: Page,
+    script: str,
+    argument: Mapping[str, object],
+) -> object | None:
+    try:
+        payload = cast(object, await page.evaluate(script, dict(argument)))
+        if payload is None:
+            return None
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except Exception:
+        return None
+    return payload if len(encoded) <= _MAX_PLATFORM_JSON_BYTES else None
+
+
+async def _build_evidence(
+    page: Page,
+    *,
+    document: Response | None,
+    response: Response | None,
+    payload: object | None,
+    visible_challenge: ChallengeMarker | None,
+) -> ResponseEvidence:
+    document_status = None if document is None else document.status
+    response_status = None if response is None else response.status
+    if document_status in {403, 429}:
+        target_status = document_status
+    elif response_status in {403, 429}:
+        target_status = response_status
+    else:
+        target_status = response_status if response_status is not None else document_status
+    root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
+    final_visible_challenge = visible_challenge
+    if final_visible_challenge is None:
+        final_visible_challenge = await detect_visible_challenge(page)
+    return ResponseEvidence(
+        http_status=target_status,
+        visible_challenge=final_visible_challenge,
+        login_route=login_route_from_url(page.url),
+        business_codes=extract_known_business_codes(None if root is None else root.get("ret")),
+    )
+
+
+def _is_target_api_response(response: Response, *, page: Page, api_path: str) -> bool:
+    request = response.request
+    return response.frame == page.main_frame and _is_target_api_request(request, api_path=api_path)
+
+
+def _is_target_api_request(request: Request, *, api_path: str) -> bool:
+    if request.resource_type not in {"xhr", "fetch"} or request.method != "POST":
+        return False
+    try:
+        parsed = urlsplit(request.url)
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and (parsed.hostname or "").lower() == _API_HOST
+        and port in {None, 443}
+        and parsed.path.lower() == api_path
+        and parsed.username is None
+        and parsed.password is None
+        and not parsed.fragment
+    )
+
+
+def _is_target_document_risk(response: Response, *, page: Page) -> bool:
+    return (
+        response.frame == page.main_frame
+        and response.request.resource_type == "document"
+        and response.status in {403, 429}
+    )
+
+
+def _first_risk_document(
+    observed: list[Response],
+    direct: Response | None,
+) -> Response | None:
+    for response in (*observed, direct):
+        if response is not None and response.status in {403, 429}:
+            return response
+    return None
+
+
+def _search_request_matches(
+    request: Request,
+    *,
+    keyword: str,
+    page_number: int,
+    cursor: str | None,
+) -> bool:
+    for payload in _request_identity_payloads(request):
+        keywords = _collect_named_scalars(
+            payload,
+            frozenset({"q", "keyword", "query", "searchKeyword", "search_keyword"}),
+        )
+        pages = _collect_named_scalars(
+            payload,
+            frozenset({"page", "pageNum", "pageNumber", "page_num", "page_number"}),
+        )
+        cursors = _collect_named_scalars(
+            payload,
+            frozenset({"cursor", "nextCursor", "next_cursor"}),
+        )
+        cursor_matches = not cursors or cursor is not None and cursors == {cursor}
+        if keywords == {keyword} and pages == {str(page_number)} and cursor_matches:
+            return True
+    return False
+
+
+def _id_request_matches(
+    request: Request,
+    expected: str,
+    *,
+    keys: frozenset[str],
+) -> bool:
+    return any(_collect_named_scalars(payload, keys) == {expected} for payload in _request_identity_payloads(request))
+
+
+def _request_identity_payloads(request: Request) -> tuple[object, ...]:
+    candidates: list[object] = []
+    try:
+        post_json = cast(object, request.post_data_json)
+    except Exception:
+        post_json = None
+    if isinstance(post_json, (dict, list)):
+        candidates.append(cast(object, post_json))
+
+    try:
+        post_data = request.post_data
+    except Exception:
+        post_data = None
+    if isinstance(post_data, str):
+        candidates.extend(_decode_request_text(post_data))
+
+    try:
+        query = parse_qs(urlsplit(request.url).query, keep_blank_values=True)
+    except ValueError:
+        query = {}
+    for key in ("data", "requestData", "request_data"):
+        for raw_value in query.get(key, ()):  # type: ignore[union-attr]
+            candidates.extend(_decode_request_text(raw_value))
+    return tuple(candidates[:8])
+
+
+def _decode_request_text(value: str) -> tuple[object, ...]:
+    if not value or len(value.encode("utf-8", errors="ignore")) > _MAX_REQUEST_IDENTITY_BYTES:
+        return ()
+    decoded: list[object] = []
+    try:
+        parsed = cast(object, json.loads(value))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        decoded.append(cast(object, parsed))
+    form = parse_qs(value, keep_blank_values=True)
+    for key in ("data", "requestData", "request_data"):
+        for nested in form.get(key, ()):
+            if nested == value:
+                continue
+            try:
+                nested_value = cast(object, json.loads(nested))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+            if isinstance(nested_value, (dict, list)):
+                decoded.append(cast(object, nested_value))
+    return tuple(decoded[:4])
+
+
+def _validate_search_final_url(url: str, keyword: str) -> None:
+    parsed, query = _validated_web_url(url, _SEARCH_PATH)
+    if parsed.fragment or query.get("q") != [keyword]:
+        raise PlatformIdentityError("搜索页最终地址未绑定到请求关键词。")
+
+
+def _validate_id_final_url(url: str, *, path: str, key: str, expected: str) -> None:
+    parsed, query = _validated_web_url(url, path)
+    if parsed.fragment or query.get(key) != [expected]:
+        raise PlatformIdentityError("页面最终地址未绑定到请求中的公开 ID。")
+
+
+def _validated_web_url(url: str, expected_path: str) -> tuple[SplitResult, dict[str, list[str]]]:
+    if not 1 <= len(url) <= 4096:
+        raise PlatformIdentityError("页面最终地址无效。")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise PlatformIdentityError("页面最终地址无法安全解析。") from None
+    if (
+        parsed.scheme.lower() != "https"
+        or (parsed.hostname or "").lower() != _WEB_HOST
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in {None, 443}
+        or parsed.path.rstrip("/") != expected_path
+    ):
+        raise PlatformIdentityError("页面最终地址未通过 HTTPS、主机和路径校验。")
+    return parsed, parse_qs(parsed.query, keep_blank_values=True)
+
+
+def _next_cursor(network_payload: object | None, dom_payload: object | None) -> str | None:
+    network = cast(Mapping[str, object], network_payload) if isinstance(network_payload, dict) else None
+    data = None if network is None else network.get("data")
+    if isinstance(data, dict):
+        cursor = cast(Mapping[str, object], data).get("nextCursor")
+        if isinstance(cursor, str) and 1 <= len(cursor) <= 512:
+            return cursor
+    dom = cast(Mapping[str, object], dom_payload) if isinstance(dom_payload, dict) else None
+    cursor = None if dom is None else dom.get("next_cursor")
+    return cursor if isinstance(cursor, str) and 1 <= len(cursor) <= 512 else None
+
+
+def _is_search_payload(payload: object) -> bool:
+    root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
+    data = None if root is None else root.get("data")
+    return isinstance(data, dict) and isinstance(cast(Mapping[str, object], data).get("resultList"), list)
+
+
+def _payload_matches_identifier(
+    payload: object,
+    expected: str,
+    *,
+    keys: frozenset[str],
+    allow_missing: bool = False,
+) -> bool:
+    found = _collect_named_scalars(payload, keys)
+    return (not found and allow_missing) or found == {expected}
+
+
+def _collect_named_scalars(payload: object, keys: frozenset[str]) -> set[str]:
+    found: set[str] = set()
+    queue: list[tuple[object, int]] = [(payload, 0)]
+    visited = 0
+    while queue and visited < 256:
+        value, depth = queue.pop(0)
+        visited += 1
+        if depth > 8:
+            continue
+        if isinstance(value, dict):
+            mapping = cast(Mapping[str, object], value)
+            for key, child in mapping.items():
+                if key in keys and isinstance(child, (str, int)) and not isinstance(child, bool):
+                    found.add(str(child))
+                elif isinstance(child, (dict, list)):
+                    queue.append((cast(object, child), depth + 1))
+        elif isinstance(value, list):
+            queue.extend((child, depth + 1) for child in cast(list[object], value[:64]))
+    return found
+
+
+def _navigation_has_risk[T](response: NavigationResponse[T]) -> bool:
+    return classify_risk(response.evidence) is not None
+
+
+def _validate_keyword(keyword: str) -> str:
+    if not keyword.strip() or len(keyword) > 120:
+        raise PlatformInputError("搜索关键词必须是 1 到 120 个字符的非空文本。")
+    if any(ord(character) < 32 or ord(character) == 127 for character in keyword):
+        raise PlatformInputError("搜索关键词不能包含控制字符。")
+    return keyword
+
+
+def _validate_identifier(value: str, label: str) -> str:
+    if _IDENTIFIER.fullmatch(value) is None:
+        raise PlatformInputError(f"{label}格式无效。")
+    return value

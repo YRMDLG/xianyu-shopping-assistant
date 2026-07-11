@@ -2114,7 +2114,7 @@ def test_naive_times_are_rejected_and_no_risk_clear_api_is_exposed(
     assert not hasattr(safety, "clear_login_pause_after_success")
 
 
-def test_session_owns_playwright_and_all_other_modules_use_guarded_navigation() -> None:
+def test_session_owns_playwright_and_only_platform_performs_authorized_page_navigation() -> None:
     source_root = Path(__file__).parents[2] / "src" / "xianyu_shopping_assistant"
     for path in source_root.rglob("*.py"):
         if path.name == "session.py":
@@ -2127,4 +2127,7 @@ def test_session_owns_playwright_and_all_other_modules_use_guarded_navigation() 
             elif isinstance(node, ast.ImportFrom):
                 assert node.module is None or not node.module.startswith("playwright")
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                assert node.func.attr not in {"goto", "reload", "go_back", "open_page"}
+                forbidden = {"reload", "go_back", "open_page"}
+                if path.name != "platform.py":
+                    forbidden.add("goto")
+                assert node.func.attr not in forbidden
