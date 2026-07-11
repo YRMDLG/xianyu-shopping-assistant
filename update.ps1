@@ -1,0 +1,609 @@
+﻿[CmdletBinding()]
+param(
+    [switch]$CheckOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUTF8 = "1"
+
+$PluginName = "xianyu-shopping-assistant"
+$ProjectRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
+$InstallScript = Join-Path $ProjectRoot "install.ps1"
+$PowerShellExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$RuntimeRoot = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant"
+$LifecycleLockPath = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle.lock"
+$PythonExe = Join-Path $RuntimeRoot "python\python.exe"
+$VenvRoot = Join-Path $RuntimeRoot "venv"
+$VenvPython = Join-Path $RuntimeRoot "venv\Scripts\python.exe"
+$DatabasePath = Join-Path $RuntimeRoot "data\research.sqlite3"
+$LockFile = Join-Path $ProjectRoot "requirements.lock"
+$PluginSource = Join-Path $ProjectRoot "plugin\xianyu-shopping-assistant"
+$PluginParent = Join-Path $env:USERPROFILE "plugins"
+$PluginTarget = Join-Path $PluginParent $PluginName
+$ManifestPath = Join-Path $PluginTarget ".codex-plugin\plugin.json"
+$MarketplacePath = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".agents") "plugins") "marketplace.json"
+$PluginCreatorRoot = Join-Path $env:USERPROFILE ".codex\skills\.system\plugin-creator"
+$CachebusterHelper = Join-Path $PluginCreatorRoot "scripts\update_plugin_cachebuster.py"
+$ValidatorHelper = Join-Path $PluginCreatorRoot "scripts\validate_plugin.py"
+$MarketplaceNameHelper = Join-Path $PluginCreatorRoot "scripts\read_marketplace_name.py"
+$MarketplaceHelperSource = Join-Path $ProjectRoot "src\xianyu_shopping_assistant\marketplace.py"
+
+function Get-NormalizedPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    return [System.IO.Path]::GetFullPath($Path).TrimEnd("\", "/")
+}
+
+function Assert-SafeFixedPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Candidate,
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    $candidatePath = Get-NormalizedPath -Path $Candidate
+    $rootPath = Get-NormalizedPath -Path $Root
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $isInside = $candidatePath.Equals($rootPath, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $candidatePath.StartsWith("$rootPath$separator", [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not $isInside) {
+        throw "$Label 越过固定目录，已拒绝更新。"
+    }
+
+    $current = $rootPath
+    $paths = @($current)
+    if (-not $candidatePath.Equals($rootPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $relative = $candidatePath.Substring($rootPath.Length).TrimStart("\", "/")
+        foreach ($segment in $relative.Split(@("\", "/"), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $current = Join-Path $current $segment
+            $paths += $current
+        }
+    }
+    foreach ($path in $paths) {
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "$Label 包含重解析点，已拒绝更新：$path"
+            }
+        }
+    }
+}
+
+function Get-CodexCommandPath {
+    $command = Get-Command codex -ErrorAction Stop | Select-Object -First 1
+    $path = if ($command.Source) { $command.Source } elseif ($command.Path) { $command.Path } else { $command.Name }
+    $version = & $path --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Codex CLI 版本检查失败：$version"
+    }
+    return $path
+}
+
+function Enter-ExclusiveLifecycleLock {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        $stream = $null
+        try {
+            Assert-SafeFixedPath -Candidate $Path -Root $env:LOCALAPPDATA -Label "生命周期锁"
+            $stream = [System.IO.File]::Open(
+                $Path,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+            try {
+                Assert-SafeFixedPath -Candidate $Path -Root $env:LOCALAPPDATA -Label "生命周期锁"
+            }
+            catch {
+                $stream.Dispose()
+                throw
+            }
+            return $stream
+        }
+        catch [System.IO.IOException] {
+            if ($null -ne $stream) {
+                $stream.Dispose()
+            }
+            if ($attempt -eq 20) {
+                throw "另一个 Codex 任务、安装、更新或卸载仍在使用闲鱼选品助手，请关闭后重试。"
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    throw "生命周期独占锁无法取得。"
+}
+
+function Read-JsonObject {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    try {
+        $value = Get-Content -Raw -Encoding UTF8 -LiteralPath $Path | ConvertFrom-Json
+    }
+    catch {
+        throw "$Label 不是有效 JSON：$($_.Exception.Message)"
+    }
+    if ($value -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "$Label 的根必须是 JSON object。"
+    }
+    return $value
+}
+
+function Assert-InstalledSource {
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
+        throw "尚未安装 $PluginName，请先运行 install.ps1。"
+    }
+    if (-not (Test-Path -LiteralPath $MarketplacePath -PathType Leaf)) {
+        throw "个人 marketplace 不存在，请先运行 install.ps1。"
+    }
+    $manifest = Read-JsonObject -Path $ManifestPath -Label "已安装插件清单"
+    if ([string]$manifest.name -ne $PluginName -or -not $manifest.version) {
+        throw "已安装插件清单名称或版本无效。"
+    }
+    $marketplaceOutput = & $PythonExe $MarketplaceHelperSource inspect 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "个人 marketplace 安全检查失败：$marketplaceOutput"
+    }
+    try {
+        $marketplace = ($marketplaceOutput | Out-String) | ConvertFrom-Json
+    }
+    catch {
+        throw "个人 marketplace helper 返回了无效结果。"
+    }
+    if (-not $marketplace.name -or -not [bool]$marketplace.has_target -or
+        [string]$marketplace.sha256 -notmatch "^[a-f0-9]{64}$") {
+        throw "个人 marketplace 中的同名插件来源不唯一或不安全。"
+    }
+    return [pscustomobject]@{
+        Manifest = $manifest
+        MarketplaceName = [string]$marketplace.name
+        MarketplaceHash = [string]$marketplace.sha256
+    }
+}
+
+function Get-CodexPluginList {
+    param([Parameter(Mandatory = $true)][string]$CodexCommandPath)
+
+    $output = & $CodexCommandPath "plugin" "list" "--json" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Codex 插件列表读取失败：$output"
+    }
+    try {
+        return ($output | Out-String) | ConvertFrom-Json
+    }
+    catch {
+        throw "Codex 插件列表不是有效 JSON。"
+    }
+}
+
+function Invoke-CheckedCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$FailureMessage
+    )
+
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$FailureMessage，退出码：$LASTEXITCODE"
+    }
+}
+
+function Assert-PythonVersion {
+    param([Parameter(Mandatory = $true)][string]$Executable)
+
+    $version = & $Executable -c "import platform; print(platform.python_version())"
+    if ($LASTEXITCODE -ne 0 -or [string]$version -ne "3.12.10") {
+        throw "更新只接受固定 Python 3.12.10，实际版本：$version"
+    }
+}
+
+function Assert-NoReparseTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $pending = New-Object System.Collections.Generic.Stack[string]
+    $pending.Push([System.IO.Path]::GetFullPath($Path))
+    while ($pending.Count -gt 0) {
+        $current = $pending.Pop()
+        $item = Get-Item -LiteralPath $current -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$Label 包含重解析点，已拒绝更新：$current"
+        }
+        if ($item.PSIsContainer) {
+            foreach ($child in Get-ChildItem -LiteralPath $current -Force) {
+                $pending.Push($child.FullName)
+            }
+        }
+    }
+}
+
+function Assert-NoFixedRuntimeProcess {
+    $runningPython = @(
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction Stop | Where-Object {
+            $_.ExecutablePath -and [System.IO.Path]::GetFullPath([string]$_.ExecutablePath).Equals(
+                [System.IO.Path]::GetFullPath($VenvPython),
+                [System.StringComparison]::OrdinalIgnoreCase
+            )
+        }
+    )
+    if ($runningPython.Count -gt 0) {
+        throw "固定 venv 仍有 Python 进程运行，请先关闭全部 Codex 任务。"
+    }
+}
+
+function Assert-LifecycleIdle {
+    Assert-NoFixedRuntimeProcess
+    if (Test-Path -LiteralPath $DatabasePath -PathType Leaf) {
+        & $VenvPython -m xianyu_shopping_assistant.doctor --database $DatabasePath --assert-lifecycle-idle
+        if ($LASTEXITCODE -ne 0) {
+            throw "检测到活动 worker 或未收敛平台操作，已拒绝更新。"
+        }
+    }
+}
+
+function Remove-SafeDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        return
+    }
+    Assert-SafeFixedPath -Candidate $Path -Root $Root -Label $Label
+    Assert-NoReparseTree -Path $Path -Label $Label
+    [System.IO.Directory]::Delete($Path, $true)
+}
+
+function Switch-FixedDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$LivePath,
+        [Parameter(Mandatory = $true)][string]$StagePath,
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [Parameter(Mandatory = $true)][ref]$BackupCreated,
+        [Parameter(Mandatory = $true)][ref]$NewActivated
+    )
+
+    [System.IO.Directory]::Move($LivePath, $BackupPath)
+    $BackupCreated.Value = $true
+    [System.IO.Directory]::Move($StagePath, $LivePath)
+    $NewActivated.Value = $true
+}
+
+function Restore-FixedDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$LivePath,
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [Parameter(Mandatory = $true)][string]$FailedPath,
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][bool]$NewActivated
+    )
+
+    $failedVersionMoved = $false
+    if ($NewActivated) {
+        if (-not (Test-Path -LiteralPath $LivePath -PathType Container)) {
+            throw "$Label 新版本目录在回滚前丢失；旧版本备份保留在 $BackupPath。"
+        }
+        [System.IO.Directory]::Move($LivePath, $FailedPath)
+        $failedVersionMoved = $true
+    }
+    elseif (Test-Path -LiteralPath $LivePath) {
+        throw "$Label 切换失败后固定目录被并发创建；旧版本备份保留在 $BackupPath。"
+    }
+    try {
+        [System.IO.Directory]::Move($BackupPath, $LivePath)
+    }
+    catch {
+        if ($failedVersionMoved -and -not (Test-Path -LiteralPath $LivePath)) {
+            [System.IO.Directory]::Move($FailedPath, $LivePath)
+        }
+        throw
+    }
+    if ($failedVersionMoved) {
+        try {
+            Remove-SafeDirectory -Path $FailedPath -Root $Root -Label "$Label 失败版本"
+        }
+        catch {
+            Write-Warning "$Label 旧版本已经恢复，但失败版本目录未能清理：$FailedPath"
+        }
+    }
+}
+
+if (-not $env:LOCALAPPDATA -or -not [System.IO.Path]::IsPathRooted($env:LOCALAPPDATA)) {
+    throw "LOCALAPPDATA 缺失或不是绝对路径。"
+}
+if (-not $env:USERPROFILE -or -not [System.IO.Path]::IsPathRooted($env:USERPROFILE)) {
+    throw "USERPROFILE 缺失或不是绝对路径。"
+}
+foreach ($requiredFile in (
+    $InstallScript,
+    $PowerShellExe,
+    $PythonExe,
+    $VenvPython,
+    $LockFile,
+    $CachebusterHelper,
+    $ValidatorHelper,
+    $MarketplaceNameHelper,
+    $MarketplaceHelperSource
+)) {
+    if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
+        throw "更新所需文件不存在：$requiredFile"
+    }
+}
+if (-not (Test-Path -LiteralPath $PluginSource -PathType Container)) {
+    throw "项目插件源码不存在：$PluginSource"
+}
+Assert-SafeFixedPath -Candidate $RuntimeRoot -Root $env:LOCALAPPDATA -Label "运行目录"
+Assert-SafeFixedPath -Candidate $LifecycleLockPath -Root $env:LOCALAPPDATA -Label "生命周期锁"
+Assert-SafeFixedPath -Candidate $PythonExe -Root $env:LOCALAPPDATA -Label "固定 Python"
+Assert-SafeFixedPath -Candidate $VenvRoot -Root $env:LOCALAPPDATA -Label "当前 venv"
+Assert-SafeFixedPath -Candidate $VenvPython -Root $env:LOCALAPPDATA -Label "venv 解释器"
+Assert-SafeFixedPath -Candidate $DatabasePath -Root $env:LOCALAPPDATA -Label "研究数据库"
+Assert-SafeFixedPath -Candidate $PluginTarget -Root $env:USERPROFILE -Label "插件源码目录"
+Assert-SafeFixedPath -Candidate $MarketplacePath -Root $env:USERPROFILE -Label "个人 marketplace"
+$CodexCommandPath = Get-CodexCommandPath
+Assert-PythonVersion -Executable $PythonExe
+Assert-PythonVersion -Executable $VenvPython
+
+if ($CheckOnly) {
+    $null = Assert-InstalledSource
+    & $PowerShellExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $InstallScript -CheckOnly
+    if ($LASTEXITCODE -ne 0) {
+        throw "install.ps1 只读前置检查失败。"
+    }
+    Write-Host "[完成] 更新只读检查通过；未修改运行时、插件源码、marketplace 或 Codex 缓存。"
+    exit 0
+}
+
+$installedState = $null
+$PluginReference = $null
+$previousVersion = $null
+$marketplaceHash = $null
+$token = [guid]::NewGuid().ToString("N")
+$venvStage = Join-Path $RuntimeRoot "venv.update-$token"
+$venvBackup = Join-Path $RuntimeRoot "venv.backup-$token"
+$venvFailed = Join-Path $RuntimeRoot "venv.failed-$token"
+$pluginStage = Join-Path $PluginParent ".$PluginName.update-$token"
+$pluginBackup = Join-Path $PluginParent ".$PluginName.backup-$token"
+$pluginFailed = Join-Path $PluginParent ".$PluginName.failed-$token"
+$buildOutput = Join-Path $RuntimeRoot "build\update-$token"
+foreach ($runtimePath in ($venvStage, $venvBackup, $venvFailed, $buildOutput)) {
+    Assert-SafeFixedPath -Candidate $runtimePath -Root $env:LOCALAPPDATA -Label "运行时更新暂存路径"
+}
+foreach ($pluginPath in ($pluginStage, $pluginBackup, $pluginFailed)) {
+    Assert-SafeFixedPath -Candidate $pluginPath -Root $env:USERPROFILE -Label "插件更新暂存路径"
+}
+
+$venvBackupCreated = $false
+$venvNewActivated = $false
+$pluginBackupCreated = $false
+$pluginNewActivated = $false
+$codexAddAttempted = $false
+$maintenanceLock = $null
+try {
+    $maintenanceLock = Enter-ExclusiveLifecycleLock -Path $LifecycleLockPath
+    $recoveryOutput = & $PythonExe $MarketplaceHelperSource recover-orphans 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "遗留 marketplace 事务恢复失败：$recoveryOutput"
+    }
+    $installedState = Assert-InstalledSource
+    Assert-LifecycleIdle
+    $installedList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
+    $PluginReference = "$PluginName@$($installedState.MarketplaceName)"
+    $installedMatches = @(
+        $installedList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
+    )
+    if ($installedMatches.Count -ne 1) {
+        throw "Codex 当前未唯一安装 $PluginReference，请先运行 install.ps1。"
+    }
+    $previousVersion = [string]$installedState.Manifest.version
+    if ([string]$installedMatches[0].version -ne $previousVersion -or
+        [string]$installedMatches[0].source.source -ne "local" -or
+        -not [System.IO.Path]::GetFullPath([string]$installedMatches[0].source.path).Equals(
+            [System.IO.Path]::GetFullPath($PluginTarget),
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw "Codex 缓存版本或源码路径与固定安装目录不一致，已拒绝更新。"
+    }
+    $marketplaceHash = [string]$installedState.MarketplaceHash
+    Invoke-CheckedCommand -FilePath $PythonExe -Arguments @("-m", "venv", $venvStage) -FailureMessage "创建更新 venv 失败"
+    $venvStagePython = Join-Path $venvStage "Scripts\python.exe"
+    Assert-PythonVersion -Executable $venvStagePython
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-m", "pip", "install", "--disable-pip-version-check", "--require-hashes", "-r", $LockFile
+    ) -FailureMessage "更新 venv 的哈希依赖安装失败"
+    New-Item -ItemType Directory -Path $buildOutput -Force | Out-Null
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-m", "build", "--wheel", "--no-isolation", "--outdir", $buildOutput, $ProjectRoot
+    ) -FailureMessage "更新 wheel 构建失败"
+    $wheels = @(Get-ChildItem -LiteralPath $buildOutput -Filter "*.whl" -File)
+    if ($wheels.Count -ne 1) {
+        throw "更新 wheel 构建产物数量异常：$($wheels.Count)"
+    }
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", $wheels[0].FullName
+    ) -FailureMessage "更新 wheel 安装失败"
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @("-m", "pip", "check") -FailureMessage "更新 venv 依赖检查失败"
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-c", "import xianyu_shopping_assistant.doctor"
+    ) -FailureMessage "更新包导入检查失败"
+
+    New-Item -ItemType Directory -Path $pluginStage | Out-Null
+    Get-ChildItem -LiteralPath $PluginSource -Force | Copy-Item -Destination $pluginStage -Recurse -Force
+    $stageManifestBefore = Read-JsonObject `
+        -Path (Join-Path $pluginStage ".codex-plugin\plugin.json") `
+        -Label "暂存插件清单"
+    $stageBaseVersion = ([string]$stageManifestBefore.version).Split("+", 2)[0]
+    if (-not $stageBaseVersion) {
+        throw "暂存插件缺少可更新的基础版本。"
+    }
+    & $venvStagePython $CachebusterHelper $pluginStage
+    if ($LASTEXITCODE -ne 0) {
+        throw "官方 cachebuster helper 执行失败。"
+    }
+    & $venvStagePython $ValidatorHelper $pluginStage
+    if ($LASTEXITCODE -ne 0) {
+        throw "cachebuster 后的插件校验失败。"
+    }
+    $updatedManifestPath = Join-Path $pluginStage ".codex-plugin\plugin.json"
+    $updatedManifest = Read-JsonObject -Path $updatedManifestPath -Label "更新后的插件清单"
+    $updatedVersion = [string]$updatedManifest.version
+    if ($updatedVersion -eq $previousVersion) {
+        Start-Sleep -Seconds 1
+        & $venvStagePython $CachebusterHelper $pluginStage
+        if ($LASTEXITCODE -ne 0) {
+            throw "官方 cachebuster helper 无法生成新的版本。"
+        }
+        $updatedManifest = Read-JsonObject -Path $updatedManifestPath -Label "二次更新后的插件清单"
+        $updatedVersion = [string]$updatedManifest.version
+    }
+    if ($updatedVersion -eq $previousVersion -or
+        $updatedVersion -notmatch "^$([regex]::Escape($stageBaseVersion))\+codex\.[a-z0-9-]+$") {
+        throw "官方 helper 未生成新的单一 Codex cachebuster 版本。"
+    }
+
+    $MarketplaceName = (& $venvStagePython $MarketplaceNameHelper 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $MarketplaceName -ne [string]$installedState.MarketplaceName) {
+        throw "官方 marketplace name helper 返回了不一致的名称。"
+    }
+    $PluginReference = "$PluginName@$MarketplaceName"
+    if ((Get-FileHash -LiteralPath $MarketplacePath -Algorithm SHA256).Hash -ne $marketplaceHash) {
+        throw "更新准备期间 marketplace 已被其他进程修改，未切换目录。"
+    }
+    Assert-LifecycleIdle
+    $lockedInstalledState = Assert-InstalledSource
+    if ([string]$lockedInstalledState.Manifest.version -ne $previousVersion -or
+        [string]$lockedInstalledState.MarketplaceName -ne [string]$installedState.MarketplaceName -or
+        [string]$lockedInstalledState.MarketplaceHash -ne $marketplaceHash) {
+        throw "取得生命周期锁前安装状态已经变化，请重新运行更新。"
+    }
+    $lockedList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
+    $lockedMatches = @(
+        $lockedList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
+    )
+    if ($lockedMatches.Count -ne 1 -or [string]$lockedMatches[0].version -ne $previousVersion -or
+        [string]$lockedMatches[0].source.source -ne "local" -or
+        -not [System.IO.Path]::GetFullPath([string]$lockedMatches[0].source.path).Equals(
+            [System.IO.Path]::GetFullPath($PluginTarget),
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw "取得生命周期锁前 Codex 安装状态已经变化，请重新运行更新。"
+    }
+
+    Switch-FixedDirectory -LivePath $VenvRoot -StagePath $venvStage -BackupPath $venvBackup `
+        -BackupCreated ([ref]$venvBackupCreated) -NewActivated ([ref]$venvNewActivated)
+    Switch-FixedDirectory -LivePath $PluginTarget -StagePath $pluginStage -BackupPath $pluginBackup `
+        -BackupCreated ([ref]$pluginBackupCreated) -NewActivated ([ref]$pluginNewActivated)
+    $codexAddAttempted = $true
+    $addOutput = & $CodexCommandPath "plugin" "add" $PluginReference 2>&1
+    $addExitCode = $LASTEXITCODE
+    $pluginList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
+    $matches = @(
+        $pluginList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
+    )
+    if ($matches.Count -ne 1 -or [string]$matches[0].version -ne $updatedVersion -or
+        [string]$matches[0].source.source -ne "local" -or
+        -not [System.IO.Path]::GetFullPath([string]$matches[0].source.path).Equals(
+            [System.IO.Path]::GetFullPath($PluginTarget),
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw "Codex 未报告唯一 cachebuster 版本已安装；add 退出码：$addExitCode；输出：$addOutput"
+    }
+    if ((Get-FileHash -LiteralPath $MarketplacePath -Algorithm SHA256).Hash -ne $marketplaceHash) {
+        throw "Codex 重装期间 marketplace 被并发修改，已拒绝完成更新。"
+    }
+}
+catch {
+    $updateError = $_.Exception.Message
+    $rollbackErrors = New-Object System.Collections.Generic.List[string]
+    if ($pluginBackupCreated) {
+        try {
+            Restore-FixedDirectory -LivePath $PluginTarget -BackupPath $pluginBackup -FailedPath $pluginFailed `
+                -Root $env:USERPROFILE -Label "插件" -NewActivated $pluginNewActivated
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
+        }
+    }
+    if ($venvBackupCreated) {
+        try {
+            Restore-FixedDirectory -LivePath $VenvRoot -BackupPath $venvBackup -FailedPath $venvFailed `
+                -Root $env:LOCALAPPDATA -Label "venv" -NewActivated $venvNewActivated
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
+        }
+    }
+    if ($codexAddAttempted -and $rollbackErrors.Count -eq 0) {
+        $restoreOutput = & $CodexCommandPath "plugin" "add" $PluginReference 2>&1
+        $restoreExitCode = $LASTEXITCODE
+        try {
+            $restoredList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
+            $restoredMatches = @(
+                $restoredList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
+            )
+            if ($restoredMatches.Count -ne 1 -or
+                [string]$restoredMatches[0].version -ne $previousVersion -or
+                [string]$restoredMatches[0].source.source -ne "local" -or
+                -not [System.IO.Path]::GetFullPath([string]$restoredMatches[0].source.path).Equals(
+                    [System.IO.Path]::GetFullPath($PluginTarget),
+                    [System.StringComparison]::OrdinalIgnoreCase
+                )) {
+                throw "Codex 未确认旧插件版本和固定源码路径已恢复；add 退出码：$restoreExitCode；输出：$restoreOutput"
+            }
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
+        }
+    }
+    foreach ($cleanup in @(
+        [pscustomobject]@{ Path = $pluginStage; Root = $env:USERPROFILE; Label = "插件暂存目录" },
+        [pscustomobject]@{ Path = $venvStage; Root = $env:LOCALAPPDATA; Label = "venv 暂存目录" },
+        [pscustomobject]@{ Path = $buildOutput; Root = $env:LOCALAPPDATA; Label = "构建暂存目录" }
+    )) {
+        try {
+            Remove-SafeDirectory -Path $cleanup.Path -Root $cleanup.Root -Label $cleanup.Label
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
+        }
+    }
+    if ($rollbackErrors.Count -gt 0) {
+        throw "更新失败且回滚不完整：$updateError；$($rollbackErrors -join '；')"
+    }
+    throw "更新失败，旧 venv、插件源码与 Codex 版本已恢复：$updateError"
+}
+finally {
+    if ($null -ne $maintenanceLock) {
+        $maintenanceLock.Dispose()
+    }
+}
+
+foreach ($cleanup in @(
+    [pscustomobject]@{ Path = $pluginBackup; Root = $env:USERPROFILE; Label = "旧插件备份" },
+    [pscustomobject]@{ Path = $venvBackup; Root = $env:LOCALAPPDATA; Label = "旧 venv 备份" },
+    [pscustomobject]@{ Path = $buildOutput; Root = $env:LOCALAPPDATA; Label = "构建暂存目录" }
+)) {
+    try {
+        Remove-SafeDirectory -Path $cleanup.Path -Root $cleanup.Root -Label $cleanup.Label
+    }
+    catch {
+        Write-Warning "$($cleanup.Label) 未能清理，已保留供人工检查：$($cleanup.Path)"
+    }
+}
+
+Write-Host "[完成] 闲鱼选品助手已更新。请新建 Codex 任务以加载新的 Skill 和 MCP。"

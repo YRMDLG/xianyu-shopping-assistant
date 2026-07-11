@@ -151,6 +151,33 @@ def resume_risk(database_path: Path, *, now: datetime | None = None) -> bool:
             connection.close()
 
 
+def assert_lifecycle_idle(database_path: Path, *, now: datetime | None = None) -> None:
+    """确认没有仍可执行平台外呼的 worker、槽位或未收敛尝试。"""
+    resolved_path = _resolve_existing_database(database_path)
+    current_time = _ensure_utc(now)
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(str(resolved_path), timeout=5, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        connection.execute("BEGIN IMMEDIATE")
+        _validate_database(connection)
+        _assert_no_active_runtime(_read_diagnosis(connection), current_time)
+        connection.execute("ROLLBACK")
+    except DoctorError:
+        if connection is not None and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    except sqlite3.Error as error:
+        if connection is not None and connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise DoctorError("生命周期空闲检查失败，请先停止全部 Codex 任务后重试。") from error
+    finally:
+        if connection is not None:
+            connection.close()
+
+
 def _resolve_existing_database(database_path: Path) -> Path:
     if not database_path.is_absolute():
         raise DoctorError("数据库路径必须是固定绝对路径。")
@@ -237,6 +264,12 @@ def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
 
 
 def _assert_recovery_is_safe(diagnosis: Diagnosis, now: datetime) -> None:
+    _assert_no_active_runtime(diagnosis, now)
+    if diagnosis.quarantine_until is not None and diagnosis.quarantine_until > now:
+        raise DoctorError("恢复隔离窗口尚未结束，禁止提前解除风险暂停。")
+
+
+def _assert_no_active_runtime(diagnosis: Diagnosis, now: datetime) -> None:
     if diagnosis.active_operation:
         raise DoctorError("仍有活动平台操作，必须先停止 Codex/MCP 和 worker。")
     if diagnosis.inflight_budget_count:
@@ -247,8 +280,6 @@ def _assert_recovery_is_safe(diagnosis: Diagnosis, now: datetime) -> None:
         raise DoctorError("仍有卖家证据处于采集状态，必须先由 worker 安全收敛。")
     if diagnosis.worker_lease_expires_at is not None and diagnosis.worker_lease_expires_at > now:
         raise DoctorError("worker 租约仍有效，必须停止 Codex/MCP 并等待租约到期。")
-    if diagnosis.quarantine_until is not None and diagnosis.quarantine_until > now:
-        raise DoctorError("恢复隔离窗口尚未结束，禁止提前解除风险暂停。")
 
 
 def _count(connection: sqlite3.Connection, statement: str) -> int:
@@ -295,7 +326,13 @@ def _optional_text(value: object) -> str | None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="诊断闲鱼选品助手的本地安全状态。")
     parser.add_argument("--database", required=True, type=Path, help="由 doctor.ps1 传入的固定数据库路径。")
-    parser.add_argument("--resume-risk", action="store_true", help="按 PowerShell 双确认解除全局风险闸门。")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--resume-risk", action="store_true", help="按 PowerShell 双确认解除全局风险闸门。")
+    actions.add_argument(
+        "--assert-lifecycle-idle",
+        action="store_true",
+        help="供更新和卸载脚本确认 worker 与平台操作均已停止。",
+    )
     return parser
 
 
@@ -304,6 +341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _build_parser().parse_args(argv)
     database_path = cast(Path, arguments.database)
     should_resume = cast(bool, arguments.resume_risk)
+    should_assert_idle = cast(bool, arguments.assert_lifecycle_idle)
     try:
         if should_resume:
             changed = resume_risk(database_path)
@@ -312,6 +350,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("[诊断] 旧风险暂停任务保持冻结；请重启 Codex，并在缓存窗口结束后发起新的研究。")
             else:
                 print("[诊断] 风险闸门当前未暂停，无需恢复。")
+        elif should_assert_idle:
+            assert_lifecycle_idle(database_path)
+            print("[诊断] 生命周期空闲检查通过，没有活动 worker 或未收敛平台操作。")
         else:
             for line in diagnose_database(database_path).lines():
                 print(line)

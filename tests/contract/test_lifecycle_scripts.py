@@ -1,0 +1,929 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from xianyu_shopping_assistant.config import APP_DIRECTORY_NAME
+from xianyu_shopping_assistant.lifecycle_lock import acquire_runtime_lifecycle_lock
+from xianyu_shopping_assistant.storage import initialize_database
+
+ROOT = Path(__file__).resolve().parents[2]
+UPDATE_PATH = ROOT / "update.ps1"
+UNINSTALL_PATH = ROOT / "uninstall.ps1"
+INSTALL_PATH = ROOT / "install.ps1"
+PLUGIN_SOURCE = ROOT / "plugin" / "xianyu-shopping-assistant"
+PLUGIN_NAME = "xianyu-shopping-assistant"
+MARKETPLACE_NAME = "private-catalog"
+PLUGIN_REFERENCE = f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"
+PLUGIN_CREATOR_SCRIPTS = (
+    Path.home() / ".codex" / "skills" / ".system" / "plugin-creator" / "scripts"
+)
+CACHEBUSTER_HELPER = PLUGIN_CREATOR_SCRIPTS / "update_plugin_cachebuster.py"
+MARKETPLACE_NAME_HELPER = PLUGIN_CREATOR_SCRIPTS / "read_marketplace_name.py"
+VALIDATE_HELPER = PLUGIN_CREATOR_SCRIPTS / "validate_plugin.py"
+POWERSHELL = shutil.which("powershell.exe")
+PRESERVED_RUNTIME_DIRECTORIES = ("data", "logs", "exports", "images")
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleSandbox:
+    root: Path
+    profile: Path
+    local_app_data: Path
+    runtime_root: Path
+    plugin_target: Path
+    other_plugin_target: Path
+    marketplace: Path
+    codex_log: Path
+    system_python_log: Path
+    environment: dict[str, str]
+    marketplace_before: dict[str, Any]
+
+
+def _script_text(path: Path) -> str:
+    assert path.is_file(), f"缺少脚本：{path.name}"
+    return path.read_text(encoding="utf-8-sig")
+
+
+def _json_mapping(path: Path) -> dict[str, Any]:
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    return cast(dict[str, Any], raw)
+
+
+def _powershell_parse(path: Path) -> subprocess.CompletedProcess[str]:
+    assert POWERSHELL is not None, "生命周期脚本仅支持 Windows PowerShell"
+    escaped_path = str(path).replace("'", "''")
+    command = (
+        "$tokens = $null; $errors = $null; "
+        f"[System.Management.Automation.Language.Parser]::ParseFile('{escaped_path}', "
+        "[ref]$tokens, [ref]$errors) | Out-Null; "
+        "if ($errors.Count -gt 0) { $errors | ForEach-Object { $_.Message }; exit 1 }"
+    )
+    return subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def _set_environment_value(environment: dict[str, str], name: str, value: str) -> None:
+    existing = next((key for key in environment if key.casefold() == name.casefold()), name)
+    environment[existing] = value
+
+
+def _prepare_sandbox(tmp_path: Path) -> LifecycleSandbox:
+    root = tmp_path / "sandbox"
+    profile = root / "profile"
+    local_app_data = root / "local-app-data"
+    app_data = profile / "AppData" / "Roaming"
+    temp = root / "temp"
+    fake_bin = root / "fake-bin"
+    for directory in (profile, local_app_data, app_data, temp, fake_bin):
+        directory.mkdir(parents=True)
+
+    plugin_target = profile / "plugins" / PLUGIN_NAME
+    other_plugin_target = profile / "plugins" / "existing-plugin"
+    shutil.copytree(PLUGIN_SOURCE, plugin_target)
+    other_plugin_target.mkdir(parents=True)
+    (other_plugin_target / "keep.txt").write_text("保留其他插件", encoding="utf-8")
+    installed_manifest = _json_mapping(plugin_target / ".codex-plugin" / "plugin.json")
+    installed_manifest["version"] = "0.1.0+codex.previous"
+    installed_manifest["unknownInstalledField"] = "keep-on-rollback"
+    (plugin_target / ".codex-plugin" / "plugin.json").write_text(
+        json.dumps(installed_manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    runtime_root = local_app_data / APP_DIRECTORY_NAME
+    preserved_contents = {
+        "data/storage-state.dpapi": b"encrypted-login-state",
+        "logs/assistant.log": b"local-log-sentinel",
+        "exports/results.jsonl": b"export-sentinel",
+        "images/item-1.webp": b"image-cache-sentinel",
+    }
+    for relative_name, contents in preserved_contents.items():
+        target = runtime_root / relative_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
+    for relative_name in (
+        "python/python.exe",
+        "downloads/python-installer.exe",
+        "build/old.whl",
+    ):
+        target = runtime_root / relative_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"removable-runtime-program")
+    venv_result = subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(runtime_root / "venv")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert venv_result.returncode == 0, venv_result.stdout + venv_result.stderr
+    database_path = runtime_root / "data" / "research.sqlite3"
+    database = initialize_database(database_path)
+    database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    database.close()
+    unrelated_local = local_app_data / "UnrelatedApplication" / "keep.txt"
+    unrelated_local.parent.mkdir(parents=True)
+    unrelated_local.write_text("不得删除", encoding="utf-8")
+
+    marketplace = profile / ".agents" / "plugins" / "marketplace.json"
+    marketplace.parent.mkdir(parents=True)
+    marketplace_before: dict[str, Any] = {
+        "name": MARKETPLACE_NAME,
+        "interface": {"displayName": "用户自定义市场", "unknownTheme": "keep-me"},
+        "unknownRoot": {"keep": [1, 2, 3]},
+        "plugins": [
+            {
+                "name": "first-plugin",
+                "source": {"source": "local", "path": "./plugins/first-plugin"},
+                "policy": {
+                    "installation": "NOT_AVAILABLE",
+                    "authentication": "ON_USE",
+                    "products": ["codex"],
+                },
+                "category": "Other",
+                "unknownEntry": {"keep": True},
+            },
+            {
+                "name": PLUGIN_NAME,
+                "source": {"source": "local", "path": f"./plugins/{PLUGIN_NAME}"},
+                "policy": {
+                    "installation": "INSTALLED_BY_DEFAULT",
+                    "authentication": "ON_USE",
+                    "products": ["codex"],
+                },
+                "category": "Custom",
+                "unknownTargetField": "removed-with-target",
+            },
+            {
+                "name": "last-plugin",
+                "source": {"source": "local", "path": "./plugins/last-plugin"},
+                "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+                "category": "Productivity",
+            },
+        ],
+    }
+    marketplace.write_text(
+        json.dumps(marketplace_before, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    codex_log = root / "codex-calls.log"
+    codex_state = root / "codex-installed-state.txt"
+    system_python_log = root / "system-python-calls.log"
+    codex_log.write_text("", encoding="utf-8")
+    codex_state.write_text("1", encoding="ascii")
+    system_python_log.write_text("", encoding="utf-8")
+    (local_app_data / f"{APP_DIRECTORY_NAME}.lifecycle.lock").write_bytes(b"")
+    (fake_bin / "codex.cmd").write_text(
+        "@echo off\r\n"
+        ">>\"%FAKE_CODEX_LOG%\" echo %*\r\n"
+        "if /I \"%~1\"==\"--version\" goto version\r\n"
+        "if /I \"%~1\"==\"version\" goto version\r\n"
+        "if /I \"%~1\"==\"plugin\" if /I \"%~2\"==\"list\" goto list\r\n"
+        "if /I \"%~1\"==\"plugin\" if /I \"%~2\"==\"remove\" goto remove\r\n"
+        "if /I \"%~1\"==\"plugin\" if /I \"%~2\"==\"add\" goto add\r\n"
+        "exit /b 90\r\n"
+        ":version\r\n"
+        "echo codex-cli 0.0-test\r\n"
+        "exit /b 0\r\n"
+        ":list\r\n"
+        "if /I \"%FAKE_CODEX_MUTATE_MARKETPLACE_ON_LIST%\"==\"1\" "
+        "copy /Y \"%FAKE_MARKETPLACE_MUTATION%\" \"%FAKE_MARKETPLACE_PATH%\" >nul\r\n"
+        "if defined FAKE_CODEX_LIST_JSON (echo %FAKE_CODEX_LIST_JSON%& exit /b 0)\r\n"
+        "set /p INSTALLED=<\"%FAKE_CODEX_STATE%\"\r\n"
+        f"if \"%INSTALLED%\"==\"1\" echo {{\"installed\":[{{\"pluginId\":\"{PLUGIN_REFERENCE}\","
+        "\"installed\":true,\"version\":\"%FAKE_PLUGIN_VERSION%\","
+        "\"source\":{\"source\":\"local\",\"path\":\"%FAKE_PLUGIN_SOURCE%\"}}]}\r\n"
+        "if not \"%INSTALLED%\"==\"1\" echo {\"installed\":[]}\r\n"
+        "exit /b 0\r\n"
+        ":remove\r\n"
+        "if /I \"%FAKE_CODEX_FAIL_REMOVE%\"==\"1\" exit /b 91\r\n"
+        "if /I \"%FAKE_CODEX_FAIL_REMOVE_AFTER_COMMIT%\"==\"1\" (\r\n"
+        ">\"%FAKE_CODEX_STATE%\" echo 0\r\n"
+        "exit /b 91\r\n"
+        ")\r\n"
+        ">\"%FAKE_CODEX_STATE%\" echo 0\r\n"
+        "echo {\"removed\":true}\r\n"
+        "exit /b 0\r\n"
+        ":add\r\n"
+        "if /I \"%FAKE_CODEX_FAIL_ADD%\"==\"1\" exit /b 92\r\n"
+        ">\"%FAKE_CODEX_STATE%\" echo 1\r\n"
+        "if /I \"%FAKE_CODEX_FAIL_ADD_AFTER_COMMIT%\"==\"1\" exit /b 92\r\n"
+        "echo {\"installed\":true}\r\n"
+        "exit /b 0\r\n",
+        encoding="ascii",
+    )
+    trap = (
+        "@echo off\r\n"
+        ">>\"%FAKE_SYSTEM_PYTHON_LOG%\" echo %~nx0 %*\r\n"
+        "exit /b 93\r\n"
+    )
+    for executable in ("python.cmd", "python3.cmd", "py.cmd", "pip.cmd"):
+        (fake_bin / executable).write_text(trap, encoding="ascii")
+
+    environment = dict(os.environ)
+    for name, value in {
+        "HOME": str(profile),
+        "USERPROFILE": str(profile),
+        "HOMEDRIVE": profile.drive or "F:",
+        "HOMEPATH": str(profile)[2:] if profile.drive else str(profile),
+        "LOCALAPPDATA": str(local_app_data),
+        "APPDATA": str(app_data),
+        "TEMP": str(temp),
+        "TMP": str(temp),
+        "FAKE_CODEX_LOG": str(codex_log),
+        "FAKE_CODEX_STATE": str(codex_state),
+        "FAKE_MARKETPLACE_PATH": str(marketplace),
+        "FAKE_MARKETPLACE_MUTATION": str(root / "unused-marketplace-mutation.json"),
+        "FAKE_SYSTEM_PYTHON_LOG": str(system_python_log),
+        "FAKE_CODEX_FAIL_REMOVE": "0",
+        "FAKE_CODEX_FAIL_REMOVE_AFTER_COMMIT": "0",
+        "FAKE_CODEX_FAIL_ADD": "0",
+        "FAKE_CODEX_FAIL_ADD_AFTER_COMMIT": "0",
+        "FAKE_CODEX_LIST_JSON": "",
+        "FAKE_CODEX_MUTATE_MARKETPLACE_ON_LIST": "0",
+        "FAKE_PLUGIN_VERSION": "0.1.0+codex.previous",
+        "FAKE_PLUGIN_SOURCE": plugin_target.as_posix(),
+        "PYTHONPATH": str(ROOT / "src"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }.items():
+        _set_environment_value(environment, name, value)
+    current_path = next((value for key, value in environment.items() if key.casefold() == "path"), "")
+    _set_environment_value(environment, "PATH", f"{fake_bin}{os.pathsep}{current_path}")
+
+    return LifecycleSandbox(
+        root=root,
+        profile=profile,
+        local_app_data=local_app_data,
+        runtime_root=runtime_root,
+        plugin_target=plugin_target,
+        other_plugin_target=other_plugin_target,
+        marketplace=marketplace,
+        codex_log=codex_log,
+        system_python_log=system_python_log,
+        environment=environment,
+        marketplace_before=marketplace_before,
+    )
+
+
+def _run_script(
+    path: Path,
+    arguments: list[str],
+    *,
+    environment: dict[str, str],
+    timeout: int = 45,
+) -> subprocess.CompletedProcess[str]:
+    assert POWERSHELL is not None, "生命周期脚本仅支持 Windows PowerShell"
+    assert path.is_file(), f"缺少脚本：{path.name}"
+    return subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(path),
+            *arguments,
+        ],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _tree_snapshot(root: Path, *, ignored: set[Path] | None = None) -> dict[str, str]:
+    ignored_resolved = {path.resolve(strict=False) for path in (ignored or set())}
+    snapshot: dict[str, str] = {}
+    for path in sorted(root.rglob("*"), key=lambda candidate: str(candidate).casefold()):
+        if path.resolve(strict=False) in ignored_resolved:
+            continue
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            snapshot[relative] = f"link:{os.readlink(path)}"
+        elif path.is_dir():
+            snapshot[relative] = "directory"
+        else:
+            snapshot[relative] = f"file:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+    return snapshot
+
+
+def _expected_marketplace_after_uninstall(original: dict[str, Any]) -> dict[str, Any]:
+    expected: object = json.loads(json.dumps(original, ensure_ascii=False))
+    assert isinstance(expected, dict)
+    typed = cast(dict[str, Any], expected)
+    plugins = typed["plugins"]
+    assert isinstance(plugins, list)
+    typed["plugins"] = [
+        plugin
+        for plugin in cast(list[dict[str, Any]], plugins)
+        if plugin["name"] != PLUGIN_NAME
+    ]
+    return typed
+
+
+def _assert_preserved_runtime_data(sandbox: LifecycleSandbox, before: dict[str, str]) -> None:
+    assert sandbox.runtime_root.is_dir()
+    for directory in PRESERVED_RUNTIME_DIRECTORIES:
+        prefix = f"{directory}/"
+        expected = {key: value for key, value in before.items() if key == directory or key.startswith(prefix)}
+        actual = _tree_snapshot(sandbox.runtime_root / directory)
+        if directory == "data":
+            actual.pop("uninstall-receipt.v1", None)
+        normalized_actual = {
+            f"{directory}/{key}" if key else directory: value
+            for key, value in actual.items()
+        }
+        assert normalized_actual == {key: value for key, value in expected.items() if key != directory}
+
+
+def _codex_calls(sandbox: LifecycleSandbox) -> str:
+    return sandbox.codex_log.read_text(encoding="utf-8", errors="replace").casefold()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_lifecycle_scripts_parse_and_use_only_fixed_user_paths() -> None:
+    update = _script_text(UPDATE_PATH)
+    uninstall = _script_text(UNINSTALL_PATH)
+
+    for path in (UPDATE_PATH, UNINSTALL_PATH):
+        parsed = _powershell_parse(path)
+        assert parsed.returncode == 0, parsed.stdout + parsed.stderr
+
+    for script in (update, uninstall):
+        assert re.search(
+            rf"(?i)Join-Path\s+\$env:LOCALAPPDATA\s+[\"']{APP_DIRECTORY_NAME}[\"']",
+            script,
+        )
+        assert "$env:USERPROFILE" in script
+        assert PLUGIN_NAME in script
+        assert ".agents" in script and "marketplace.json" in script
+        assert "GetFullPath" in script
+        assert "ReparsePoint" in script
+        parameter_prefix = script[: script.find("$ErrorActionPreference")]
+        for unsafe_parameter in ("RuntimePath", "PluginPath", "MarketplacePath", "InstallPath"):
+            assert not re.search(rf"\${unsafe_parameter}\b", parameter_prefix, flags=re.IGNORECASE)
+
+    assert re.search(r"(?i)\[switch\]\s*\$PurgeData\b", uninstall)
+    assert re.search(r"(?i)\[switch\]\s*\$Confirm\b", uninstall)
+
+
+def test_update_uses_official_helpers_and_direct_personal_marketplace_reinstall() -> None:
+    update = _script_text(UPDATE_PATH)
+
+    for helper_name in (
+        CACHEBUSTER_HELPER.name,
+        MARKETPLACE_NAME_HELPER.name,
+        VALIDATE_HELPER.name,
+    ):
+        assert helper_name in update
+    assert "plugin-creator" in update and ".codex" in update
+    assert "venv.update-" in update and "--require-hashes" in update
+    assert "pluginStage" in update and "marketplaceHash" in update
+    lifecycle_checks = re.findall(r"(?im)^\s*Assert-LifecycleIdle\s*$", update)
+    assert len(lifecycle_checks) >= 2
+    assert "--cachebuster" not in update, "常规更新必须使用官方 helper 的默认 UTC cachebuster"
+    assert not re.search(r"(?im)^\s*&?\s*(?:py|python|python3)(?:\.exe)?\s+", update)
+    assert re.search(r"(?i)\$(?:VenvPython|PythonExe|RuntimePython)\s*=", update)
+
+    assert re.search(r"(?is)&\s+\$[A-Za-z0-9]+\s+\$[A-Za-z0-9]*Cachebuster[A-Za-z0-9]*", update)
+    assert re.search(r"(?is)&\s+\$[A-Za-z0-9]+\s+\$[A-Za-z0-9]*Marketplace[A-Za-z0-9]*Helper", update)
+    assert re.search(r"(?is)&\s+\$[A-Za-z0-9]+\s+\$[A-Za-z0-9]*Validat[A-Za-z0-9]*", update)
+
+    add_calls = list(
+        re.finditer(
+            r"(?im)^.*&\s+\$Codex[A-Za-z0-9]*\s+[\"']plugin[\"']\s+[\"']add[\"']",
+            update,
+        )
+    )
+    assert add_calls, "更新必须直接执行 codex plugin add"
+    assert not re.search(r"(?i)[\"']plugin[\"']\s+[\"']remove[\"']", update)
+    assert not re.search(r"(?i)plugin\s+[\"']?marketplace[\"']?\s+[\"']?add", update)
+    assert re.search(r"(?i)\$PluginName@\$MarketplaceName|xianyu-shopping-assistant@\$MarketplaceName", update)
+
+    for forbidden_marketplace_write in (
+        "ConvertTo-Json",
+        "Set-Content",
+        "WriteAllText",
+        "Merge-PersonalMarketplace",
+    ):
+        assert forbidden_marketplace_write not in update
+
+
+def test_update_backs_up_manifest_and_restores_then_readds_on_cachebuster_or_add_failure() -> None:
+    update = _script_text(UPDATE_PATH)
+    lower = update.casefold()
+
+    assert "install.ps1" in update
+    assert "backup" in lower or "备份" in update
+    assert "try" in lower and "catch" in lower
+    assert re.search(r"(?i)Copy-Item|ReadAllBytes", update)
+    assert "[System.IO.Directory]::Move" in update
+    assert re.search(r"(?i)恢复|restore|rollback|回滚", update)
+
+    add_calls = list(
+        re.finditer(
+            r"(?im)^.*&\s+\$Codex[A-Za-z0-9]*\s+[\"']plugin[\"']\s+[\"']add[\"']",
+            update,
+        )
+    )
+    assert len(add_calls) >= 2, "失败路径必须在恢复旧 manifest 后重新 add 旧版本"
+    cachebuster_use = update.rfind("update_plugin_cachebuster.py")
+    marketplace_name_use = update.rfind("read_marketplace_name.py")
+    validate_use = update.rfind("validate_plugin.py")
+    assert min(cachebuster_use, marketplace_name_use, validate_use) >= 0
+    assert max(cachebuster_use, marketplace_name_use, validate_use) < add_calls[0].start()
+    assert re.search(r"新建.{0,30}(?:Codex\s*)?(?:任务|对话)|新(?:任务|对话)", update[add_calls[0].start() :])
+
+
+def test_update_records_partial_directory_switch_and_does_not_block_codex_restore_on_cleanup() -> None:
+    update = _script_text(UPDATE_PATH)
+
+    assert "BackupCreated" in update
+    assert "NewActivated" in update
+    assert re.search(r"(?i)\[ref\]\s*\$BackupCreated", update)
+    assert re.search(r"(?i)\[ref\]\s*\$NewActivated", update)
+    assert re.search(r"(?i)\$BackupCreated\.Value\s*=\s*\$true", update)
+    assert re.search(r"(?i)\$NewActivated\.Value\s*=\s*\$true", update)
+    assert "旧版本已经恢复，但失败版本目录未能清理" in update
+
+
+def test_official_cachebuster_helper_replaces_instead_of_stacking_suffixes(tmp_path: Path) -> None:
+    assert CACHEBUSTER_HELPER.is_file()
+    copied_plugin = tmp_path / PLUGIN_NAME
+    shutil.copytree(PLUGIN_SOURCE, copied_plugin)
+    manifest_path = copied_plugin / ".codex-plugin" / "plugin.json"
+    original = _json_mapping(manifest_path)
+    original_version = str(original["version"])
+
+    first = subprocess.run(
+        [sys.executable, str(CACHEBUSTER_HELPER), str(copied_plugin)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    second = subprocess.run(
+        [sys.executable, str(CACHEBUSTER_HELPER), str(copied_plugin)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert second.returncode == 0, second.stdout + second.stderr
+    updated_version = str(_json_mapping(manifest_path)["version"])
+    assert updated_version.startswith(f"{original_version.split('+', 1)[0]}+codex.")
+    assert updated_version.count("+") == 1
+    assert updated_version.count("codex.") == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+@pytest.mark.parametrize("arguments", [["-PurgeData"], ["-Confirm"]])
+def test_uninstall_rejects_incomplete_purge_confirmation_before_any_mutation(
+    tmp_path: Path,
+    arguments: list[str],
+) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    result = _run_script(UNINSTALL_PATH, arguments, environment=sandbox.environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert _codex_calls(sandbox).strip() == ""
+    assert any(term in result.stdout + result.stderr for term in ("Confirm", "PurgeData", "确认"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_default_uninstall_removes_plugin_but_preserves_user_data_and_other_marketplace_entries(
+    tmp_path: Path,
+) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    runtime_before = _tree_snapshot(sandbox.runtime_root)
+    expected_marketplace = _expected_marketplace_after_uninstall(sandbox.marketplace_before)
+
+    result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not sandbox.plugin_target.exists()
+    assert sandbox.other_plugin_target.joinpath("keep.txt").read_text(encoding="utf-8") == "保留其他插件"
+    _assert_preserved_runtime_data(sandbox, runtime_before)
+    assert _json_mapping(sandbox.marketplace) == expected_marketplace
+    assert (sandbox.local_app_data / "UnrelatedApplication" / "keep.txt").read_text(encoding="utf-8") == "不得删除"
+    calls = _codex_calls(sandbox)
+    assert f"plugin remove {PLUGIN_REFERENCE}" in calls
+    assert "marketplace add" not in calls
+    assert sandbox.system_python_log.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_default_uninstall_atomically_replaces_existing_receipt(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    receipt = sandbox.runtime_root / "data" / "uninstall-receipt.v1"
+    receipt.write_text("旧收据必须被原子替换", encoding="utf-8")
+
+    result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = receipt.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "XIANYU-UNINSTALL-RECEIPT-V1"
+    assert re.fullmatch(r"[a-f0-9]{64}", lines[1])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_confirmed_purge_removes_only_fixed_runtime_root_and_target_plugin(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    expected_marketplace = _expected_marketplace_after_uninstall(sandbox.marketplace_before)
+
+    result = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not sandbox.runtime_root.exists()
+    assert not sandbox.plugin_target.exists()
+    assert sandbox.other_plugin_target.exists()
+    assert (sandbox.local_app_data / "UnrelatedApplication" / "keep.txt").is_file()
+    assert _json_mapping(sandbox.marketplace) == expected_marketplace
+    assert f"plugin remove {PLUGIN_REFERENCE}" in _codex_calls(sandbox)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_default_uninstall_then_confirmed_purge_is_idempotent(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    first = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert sandbox.runtime_root.joinpath("data", "research.sqlite3").is_file()
+
+    second = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert not sandbox.runtime_root.exists()
+    assert not sandbox.plugin_target.exists()
+    assert sandbox.other_plugin_target.exists()
+
+    third = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert not sandbox.runtime_root.exists()
+    assert not sandbox.plugin_target.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+@pytest.mark.parametrize("marketplace_action", ["modify", "delete"])
+def test_purge_after_default_uninstall_ignores_unrelated_marketplace_changes(
+    tmp_path: Path,
+    marketplace_action: str,
+) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    first = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    if marketplace_action == "delete":
+        sandbox.marketplace.unlink()
+    else:
+        marketplace = _json_mapping(sandbox.marketplace)
+        plugins = cast(list[dict[str, Any]], marketplace["plugins"])
+        plugins.append(
+            {
+                "name": "installed-later",
+                "source": {"source": "local", "path": "./plugins/installed-later"},
+            }
+        )
+        sandbox.marketplace.write_text(json.dumps(marketplace, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    purged = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+
+    assert purged.returncode == 0, purged.stdout + purged.stderr
+    assert not sandbox.runtime_root.exists()
+    assert sandbox.other_plugin_target.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_confirmed_purge_recovers_owned_quarantine_left_by_previous_failure(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    first = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    token = "b" * 32
+    quarantine = sandbox.local_app_data / f".XianyuShoppingAssistant.purge-{token}"
+    sandbox.runtime_root.rename(quarantine)
+    owner = sandbox.local_app_data / f".XianyuShoppingAssistant.purge-{token}.owner"
+    owner.write_text(
+        f"XIANYU-PURGE-V1:{token}",
+        encoding="utf-8",
+    )
+
+    second = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert not quarantine.exists()
+    assert not owner.exists()
+    assert not sandbox.runtime_root.exists()
+    assert sandbox.other_plugin_target.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_confirmed_purge_recovers_owner_left_after_quarantine_was_deleted(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    first = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+    assert first.returncode == 0, first.stdout + first.stderr
+    token = "c" * 32
+    quarantine = sandbox.local_app_data / f".XianyuShoppingAssistant.purge-{token}"
+    sandbox.runtime_root.rename(quarantine)
+    shutil.rmtree(quarantine)
+    owner = sandbox.local_app_data / f".XianyuShoppingAssistant.purge-{token}.owner"
+    owner.write_text(f"XIANYU-PURGE-V1:{token}", encoding="utf-8")
+
+    second = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert not owner.exists()
+    assert not sandbox.runtime_root.exists()
+    assert sandbox.other_plugin_target.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_preserves_deep_and_large_unknown_marketplace_values(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    marketplace = _json_mapping(sandbox.marketplace)
+    marketplace["huge"] = 123456789012345678901234567890
+    deep: dict[str, Any] = {}
+    cursor = deep
+    for index in range(120):
+        child: dict[str, Any] = {"level": index}
+        cursor["next"] = child
+        cursor = child
+    marketplace["deep"] = deep
+    sandbox.marketplace.write_text(
+        json.dumps(marketplace, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    after = _json_mapping(sandbox.marketplace)
+    assert after["huge"] == marketplace["huge"]
+    assert after["deep"] == marketplace["deep"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_refuses_live_worker_before_codex_or_file_mutation(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    database_path = sandbox.runtime_root / "data" / "research.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        """
+        INSERT INTO worker_lease(lease_name, owner_id, acquired_at, heartbeat_at, expires_at, fencing_token)
+        VALUES ('platform', 'still-running', '2026-07-12T00:00:00Z',
+                '2026-07-12T00:00:00Z', '2999-01-01T00:00:00Z', 1)
+        """
+    )
+    connection.commit()
+    connection.close()
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert _codex_calls(sandbox).strip() == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_refuses_runtime_reader_lock_before_codex_or_file_mutation(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    lock_path = sandbox.local_app_data / f"{APP_DIRECTORY_NAME}.lifecycle.lock"
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    with acquire_runtime_lifecycle_lock(lock_path):
+        result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert _codex_calls(sandbox).strip() == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_codex_remove_failure_leaves_files_marketplace_and_data_unchanged(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    environment = dict(sandbox.environment)
+    _set_environment_value(environment, "FAKE_CODEX_FAIL_REMOVE", "1")
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert f"plugin remove {PLUGIN_REFERENCE}" in _codex_calls(sandbox)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_restores_codex_when_remove_commits_before_returning_failure(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    environment = dict(sandbox.environment)
+    _set_environment_value(environment, "FAKE_CODEX_FAIL_REMOVE_AFTER_COMMIT", "1")
+    codex_state = sandbox.root / "codex-installed-state.txt"
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log, codex_state})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log, codex_state}) == before
+    assert codex_state.read_text(encoding="ascii").strip() == "1"
+    calls = _codex_calls(sandbox)
+    assert f"plugin remove {PLUGIN_REFERENCE}" in calls
+    assert f"plugin add {PLUGIN_REFERENCE}" in calls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_accepts_codex_add_committed_before_nonzero_rollback_result(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    environment = dict(sandbox.environment)
+    _set_environment_value(environment, "FAKE_CODEX_FAIL_REMOVE_AFTER_COMMIT", "1")
+    _set_environment_value(environment, "FAKE_CODEX_FAIL_ADD_AFTER_COMMIT", "1")
+    codex_state = sandbox.root / "codex-installed-state.txt"
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log, codex_state})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log, codex_state}) == before
+    assert codex_state.read_text(encoding="ascii").strip() == "1"
+    assert "回滚不完整" not in result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_rejects_duplicate_codex_records_before_mutation(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    environment = dict(sandbox.environment)
+    records = {
+        "installed": [
+            {
+                "pluginId": PLUGIN_REFERENCE,
+                "installed": True,
+                "version": "0.1.0+codex.previous",
+                "source": {"source": "local", "path": sandbox.plugin_target.as_posix()},
+            },
+            {
+                "pluginId": PLUGIN_REFERENCE,
+                "installed": True,
+                "version": "0.1.0+codex.stale",
+                "source": {"source": "local", "path": sandbox.plugin_target.as_posix()},
+            },
+        ]
+    }
+    _set_environment_value(environment, "FAKE_CODEX_LIST_JSON", json.dumps(records, separators=(",", ":")))
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert "plugin remove" not in _codex_calls(sandbox)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_recovers_orphan_marketplace_transaction_before_inspection(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    token = "6" * 32
+    expected_hash = hashlib.sha256(sandbox.marketplace.read_bytes()).hexdigest()
+    helper = subprocess.run(
+        [
+            str(sandbox.runtime_root / "venv" / "Scripts" / "python.exe"),
+            "-m",
+            "xianyu_shopping_assistant.marketplace",
+            "remove",
+            "--transaction-id",
+            token,
+            "--expected-sha256",
+            expected_hash,
+        ],
+        cwd=ROOT,
+        env=sandbox.environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert helper.returncode == 0, helper.stdout + helper.stderr
+    journal = sandbox.marketplace.parent / f".xianyu-marketplace-{token}.rollback"
+    assert journal.is_file()
+
+    result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not journal.exists()
+    assert not sandbox.plugin_target.exists()
+    assert _json_mapping(sandbox.marketplace) == _expected_marketplace_after_uninstall(sandbox.marketplace_before)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_preserves_marketplace_change_racing_with_initial_codex_list(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    changed_marketplace: object = json.loads(json.dumps(sandbox.marketplace_before, ensure_ascii=False))
+    assert isinstance(changed_marketplace, dict)
+    changed_mapping = cast(dict[str, Any], changed_marketplace)
+    changed_plugins_raw = changed_mapping["plugins"]
+    assert isinstance(changed_plugins_raw, list)
+    changed_plugins = cast(list[Any], changed_plugins_raw)
+    changed_plugins.append(
+        {
+            "name": "concurrent-plugin",
+            "source": {"source": "local", "path": "./plugins/concurrent-plugin"},
+            "unknownConcurrentField": {"keep": True},
+        }
+    )
+    mutation_path = sandbox.root / "marketplace-concurrent.json"
+    mutation_path.write_text(
+        json.dumps(changed_marketplace, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    environment = dict(sandbox.environment)
+    _set_environment_value(environment, "FAKE_CODEX_MUTATE_MARKETPLACE_ON_LIST", "1")
+    _set_environment_value(environment, "FAKE_MARKETPLACE_MUTATION", str(mutation_path))
+
+    result = _run_script(UNINSTALL_PATH, [], environment=environment)
+
+    assert result.returncode != 0
+    assert _json_mapping(sandbox.marketplace) == changed_marketplace
+    assert sandbox.plugin_target.is_dir()
+    assert sandbox.root.joinpath("codex-installed-state.txt").read_text(encoding="ascii").strip() == "1"
+    calls = _codex_calls(sandbox)
+    assert f"plugin remove {PLUGIN_REFERENCE}" in calls
+    assert f"plugin add {PLUGIN_REFERENCE}" in calls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_uninstall_refuses_same_name_foreign_source_without_touching_codex_or_files(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    marketplace = _json_mapping(sandbox.marketplace)
+    plugins = cast(list[dict[str, Any]], marketplace["plugins"])
+    target_entry = next(plugin for plugin in plugins if plugin["name"] == PLUGIN_NAME)
+    target_entry["source"] = {"source": "local", "path": "../outside"}
+    sandbox.marketplace.write_text(
+        json.dumps(marketplace, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode != 0
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert _codex_calls(sandbox).strip() == ""

@@ -11,6 +11,7 @@ $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
 
 $RuntimeRoot = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant"
+$LifecycleLockPath = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle.lock"
 $VenvRoot = Join-Path $RuntimeRoot "venv"
 $VenvScripts = Join-Path $VenvRoot "Scripts"
 $PythonExe = Join-Path $VenvScripts "python.exe"
@@ -37,7 +38,7 @@ if (-not $normalizedRuntime.StartsWith("$normalizedRoot$separator", [System.Stri
     Write-Error "固定运行目录越过 LOCALAPPDATA，已拒绝诊断。"
     exit 2
 }
-foreach ($fixedPath in ($RuntimeRoot, $VenvRoot, $VenvScripts, $PythonExe, $DataDirectory, $DatabasePath)) {
+foreach ($fixedPath in ($RuntimeRoot, $LifecycleLockPath, $VenvRoot, $VenvScripts, $PythonExe, $DataDirectory, $DatabasePath)) {
     if (Test-Path -LiteralPath $fixedPath) {
         $item = Get-Item -LiteralPath $fixedPath -Force
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -56,9 +57,30 @@ if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
     exit 2
 }
 
+$lifecycleLock = $null
+try {
+    $lifecycleLock = [System.IO.File]::Open(
+        $LifecycleLockPath,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::Read,
+        [System.IO.FileShare]::Read
+    )
+}
+catch [System.IO.IOException] {
+    Write-Error "闲鱼选品助手正在安装、更新或卸载，已拒绝并发诊断。"
+    exit 2
+}
+
 $arguments = @("-m", "xianyu_shopping_assistant.doctor", "--database", $DatabasePath)
 if ($ResumeRisk -and $Confirm) {
     $arguments += "--resume-risk"
 }
-& $PythonExe @arguments
-exit $LASTEXITCODE
+$doctorExitCode = 2
+try {
+    & $PythonExe @arguments
+    $doctorExitCode = $LASTEXITCODE
+}
+finally {
+    $lifecycleLock.Dispose()
+}
+exit $doctorExitCode

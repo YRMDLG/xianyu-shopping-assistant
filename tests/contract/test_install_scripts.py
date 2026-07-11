@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALL_PATH = ROOT / "install.ps1"
 DOCTOR_PATH = ROOT / "doctor.ps1"
 DOCTOR_MODULE_PATH = ROOT / "src" / "xianyu_shopping_assistant" / "doctor.py"
+MARKETPLACE_MODULE_PATH = ROOT / "src" / "xianyu_shopping_assistant" / "marketplace.py"
 LOCK_PATH = ROOT / "requirements.lock"
 PLUGIN_ROOT = ROOT / "plugin" / "xianyu-shopping-assistant"
 PLUGIN_MANIFEST_PATH = PLUGIN_ROOT / ".codex-plugin" / "plugin.json"
@@ -271,6 +272,7 @@ def _prepare_doctor_runtime(sandbox: IsolatedProfile) -> Path:
         pythonpath = f"{pythonpath}{os.pathsep}{current_pythonpath}"
     _set_environment_value(sandbox.environment, "PYTHONPATH", pythonpath)
     _set_environment_value(sandbox.environment, "PYTHONDONTWRITEBYTECODE", "1")
+    (sandbox.local_app_data / f"{APP_DIRECTORY_NAME}.lifecycle.lock").write_bytes(b"")
 
     database_path = sandbox.runtime_root / "data" / "research.sqlite3"
     database_path.parent.mkdir(parents=True)
@@ -438,12 +440,11 @@ def test_install_requires_hash_locked_dependencies_and_no_deps_project_install()
 
 def test_marketplace_merge_contract_preserves_unknown_data_and_rejects_unsafe_paths() -> None:
     install = _script_text(INSTALL_PATH)
+    marketplace_helper = _script_text(MARKETPLACE_MODULE_PATH)
     plugin_manifest = _json_mapping(PLUGIN_MANIFEST_PATH)
 
     assert plugin_manifest["name"] == PLUGIN_NAME
     for token in (
-        "ConvertFrom-Json",
-        "ConvertTo-Json",
         "displayName",
         "plugins",
         "source",
@@ -452,30 +453,24 @@ def test_marketplace_merge_contract_preserves_unknown_data_and_rejects_unsafe_pa
         "authentication",
         "category",
         "AVAILABLE",
-        "ON_INSTALL",
+        "ON_USE",
         f"./plugins/{PLUGIN_NAME}",
     ):
-        assert token in install
+        assert token in marketplace_helper
 
-    assert re.search(r"(?i)\.name\s+-eq\s+\$PluginName|\$PluginName\s+-eq\s+[^\r\n]*\.name", install)
-    assert re.search(r"(?is)if\s*\([^)]*(?:interface|displayName)[^)]*\)", install)
-    assert re.search(r"(?i)Move-Item|Replace\(", install), "marketplace 应通过临时文件原子替换"
+    assert "ConvertTo-Json" not in install
+    assert "ReplaceFileW" in marketplace_helper
+    assert "rollback_marketplace_transaction" in marketplace_helper
+    assert "parse_float=Decimal" in marketplace_helper
     assert "GetFullPath" in install
     assert re.search(r"(?i)StartsWith|IsRelativeTo|GetRelativePath", install)
     assert "ReparsePoint" in install
     assert re.search(r"(?i)Copy-Item[^\r\n]*-Recurse", install)
 
-    assert "interface.displayName" in install or (
-        ".interface" in install and ".displayName" in install
-    )
-    assert re.search(r"(?i)PSObject\.Properties|\.properties\[", install), (
-        "合并必须在已解析对象上检查并保留未知根字段"
-    )
     assert "Assert-MarketplaceShape" in install
-    assert "保留用户现有 policy 和 category" in install
-    assert "Restore-Marketplace" in install
+    assert "Recover-MarketplaceTransaction" in install
     assert "Restore-PluginFiles" in install
-    assert "FileMode]::CreateNew" in install
+    assert 'open("xb")' in marketplace_helper
 
 
 @pytest.mark.skipif(os.name != "nt", reason="安装器仅支持 Windows")
@@ -634,6 +629,43 @@ def test_doctor_reads_real_database_without_file_changes_and_clears_only_risk_ga
     assert gate == (1, "login_required")
     assert event_count == (1,)
     assert job_count == (0,)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="诊断脚本仅支持 Windows")
+def test_doctor_refuses_exclusive_maintenance_lock_without_database_changes(tmp_path: Path) -> None:
+    assert POWERSHELL is not None
+    sandbox = _prepare_isolated_profile(tmp_path)
+    _prepare_doctor_runtime(sandbox)
+    lock_path = sandbox.local_app_data / f"{APP_DIRECTORY_NAME}.lifecycle.lock"
+    escaped = str(lock_path).replace("'", "''")
+    command = (
+        f"$s=[IO.File]::Open('{escaped}',[IO.FileMode]::OpenOrCreate,"
+        "[IO.FileAccess]::ReadWrite,[IO.FileShare]::None);"
+        "[Console]::Out.WriteLine('READY');[Console]::Out.Flush();"
+        "[Console]::In.ReadLine()|Out-Null;$s.Dispose()"
+    )
+    holder = subprocess.Popen(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "READY"
+        before = _tree_snapshot(sandbox.root, ignored={lock_path})
+        result = _run_script(DOCTOR_PATH, [], environment=sandbox.environment, timeout=30)
+        assert result.returncode != 0
+        assert _tree_snapshot(sandbox.root, ignored={lock_path}) == before
+    finally:
+        if holder.stdin is not None:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+        stdout, stderr = holder.communicate(timeout=15)
+        assert holder.returncode == 0, stdout + stderr
 
 
 def test_doctor_refuses_live_worker_and_pending_wal_without_clearing_risk(tmp_path: Path) -> None:

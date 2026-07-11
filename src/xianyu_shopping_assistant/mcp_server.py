@@ -26,6 +26,7 @@ from mcp.types import (
 from pydantic import JsonValue
 
 from xianyu_shopping_assistant.config import AppConfig, load_config
+from xianyu_shopping_assistant.lifecycle_lock import LifecycleLockBusyError, acquire_runtime_lifecycle_lock
 from xianyu_shopping_assistant.logging import configure_logging, log_event
 from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError
 from xianyu_shopping_assistant.registry import CONTRACT_TOOL_NAMES, RichToolResult, ToolRegistry
@@ -169,8 +170,12 @@ def main() -> None:
     logger: logging.Logger | None = None
     try:
         config = load_config()
-        logger = configure_logging(config.paths)
-        anyio.run(_run_default_stdio_async, config)
+        with acquire_runtime_lifecycle_lock(config.paths.lifecycle_lock_path):
+            logger = configure_logging(config.paths)
+            anyio.run(_run_default_stdio_async, config)
+    except LifecycleLockBusyError:
+        print("闲鱼选品助手正在更新或卸载，请稍后新建 Codex 任务。", file=sys.stderr)
+        raise SystemExit(1) from None
     except Exception as error:
         if logger is None:
             print("闲鱼选品助手 MCP 启动失败，内部异常内容已隐藏。", file=sys.stderr)

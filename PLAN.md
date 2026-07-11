@@ -377,19 +377,19 @@
 | 完成时间 | 2026-07-12 02:36:14 |
 | 备注 | 第 1 次正式 Quick-check 在 Windows PowerShell 5.1 解析阶段失败：无 BOM UTF-8 中文被按本地代码页读取；第 2 次为 5 passed/4 failed，其中两项是隔离夹具漏建 APPDATA、一项写死 pip-compile 头部行号、一项要求固定 source.path 字面量，均未进入安装写入；最终 Quick-check 12 passed。`-CheckOnly` 在隔离 profile 验证零文件/注册表/插件副作用；实际安装固定 Python 3.12.10、官方签名、哈希锁依赖、PEP 514 注册备份恢复、子路径 reparse 拒绝、venv 暂存切换、marketplace 严格结构/未知字段/用户 policy 保留/原子发布，以及 Codex add 失败回滚。doctor 使用可测试 Python 模块，默认 immutable 只读且遇非空 WAL 安全拒绝，双确认恢复检查 schema/完整性/外键/活动槽/预算/attempt/租约/quarantine，并只 CAS 更新 risk_state/platform_gate，保留 risk_event、登录暂停、预算和历史任务。全量 475 passed、Ruff、全部 src + Action 测试严格 Pyright、wheel、官方插件校验、差异/敏感/高熵扫描通过；两轮最终只读审计未发现剩余 P1/P2。不修改系统 PATH、py 或其他项目环境 |
 
-### Action 4.5: 实现更新与卸载脚本 [⭕]
+### Action 4.5: 实现更新与卸载脚本 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.4 |
 | 描述 | 实现带 cachebuster 的更新和默认保留数据的卸载，只有 -PurgeData 删除登录态与缓存 |
-| 涉及文件 | `update.ps1` `uninstall.ps1` `tests/contract/test_lifecycle_scripts.py` |
-| 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_lifecycle_scripts.py -q` |
-| 验证预期 | 更新不破坏 marketplace，普通卸载保留数据，PurgeData 仅删除固定运行目录 |
+| 涉及文件 | `install.ps1` `doctor.ps1` `update.ps1` `uninstall.ps1` `plugin/xianyu-shopping-assistant/scripts/start-mcp.ps1` `src/xianyu_shopping_assistant/config.py` `src/xianyu_shopping_assistant/doctor.py` `src/xianyu_shopping_assistant/lifecycle_lock.py` `src/xianyu_shopping_assistant/marketplace.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/unit/test_config_logging.py` `tests/unit/test_lifecycle_lock.py` `tests/unit/test_marketplace.py` `tests/contract/test_install_scripts.py` `tests/contract/test_lifecycle_scripts.py` |
+| 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_lifecycle_scripts.py tests\contract\test_install_scripts.py tests\unit\test_lifecycle_lock.py tests\unit\test_marketplace.py -q` |
+| 验证预期 | MCP/doctor 与维护脚本跨进程互斥；更新不破坏 marketplace；普通卸载保留数据；PurgeData 仅删除固定运行目录并可安全续清理 |
 | 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 不手工改写已安装插件缓存 |
+| 完成时间 | 2026-07-12 05:02:08 |
+| 备注 | 不手工改写已安装插件缓存。最终正式 Quick-check 62 passed；全量 525 passed，Ruff、Action 涉及文件严格 Pyright、wheel/sdist、官方插件校验、PowerShell 5.1 AST/BOM、差异/敏感/规避实现扫描均通过。MCP 包装器在解释器启动前持共享锁，安装/更新/卸载持独占锁；marketplace 使用 V2 完整性 journal、幂等 commit receipt、ReplaceFileW 部分失败收敛、并发版本/conflict 证据保留和按 Windows 句柄精确 sidecar 清理。更新与卸载可恢复 orphan；Codex 后验要求同 pluginId 唯一记录且以真实 list 状态判定；默认卸载保留数据，Purge 可跨 marketplace 变更及 owner-only 窗口幂等重试。两轮最终只读审计未发现剩余 P1/P2。恢复保证覆盖进程崩溃，不承诺突然断电时的目录元数据持久性。全项目 Pyright 的 29 个既有测试类型问题保持在 Action 4.7 Gate 清零 |
 
 ### Action 4.6: 完成离线 E2E 与安全回归 [⭕]
 

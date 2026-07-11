@@ -15,6 +15,7 @@ $ProjectRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $PluginSource = Join-Path $ProjectRoot "plugin\xianyu-shopping-assistant"
 $LockFile = Join-Path $ProjectRoot "requirements.lock"
 $RuntimeRoot = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant"
+$LifecycleLockPath = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle.lock"
 $PythonHome = Join-Path $RuntimeRoot "python"
 $PythonExe = Join-Path $PythonHome "python.exe"
 $VenvRoot = Join-Path $RuntimeRoot "venv"
@@ -96,6 +97,41 @@ function Get-CodexCommandPath {
     return $commandPath
 }
 
+function Enter-ExclusiveLifecycleLock {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        $stream = $null
+        try {
+            Assert-SafeFixedPath -Candidate $Path -Root $env:LOCALAPPDATA -Label "生命周期锁"
+            $stream = [System.IO.File]::Open(
+                $Path,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+            try {
+                Assert-SafeFixedPath -Candidate $Path -Root $env:LOCALAPPDATA -Label "生命周期锁"
+            }
+            catch {
+                $stream.Dispose()
+                throw
+            }
+            return $stream
+        }
+        catch [System.IO.IOException] {
+            if ($null -ne $stream) {
+                $stream.Dispose()
+            }
+            if ($attempt -eq 20) {
+                throw "另一个 Codex 任务、安装、更新或卸载仍在使用闲鱼选品助手，请关闭后重试。"
+            }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    throw "生命周期独占锁无法取得。"
+}
+
 function Get-ChromeExecutable {
     $candidates = @(
         (Join-Path $env:ProgramFiles "Google\Chrome\Application\chrome.exe"),
@@ -170,63 +206,6 @@ function Assert-PluginBundle {
     Write-Check "插件结构与清单有效：$PluginRoot"
 }
 
-function Set-ObjectProperty {
-    param(
-        [Parameter(Mandatory = $true)][psobject]$Object,
-        [Parameter(Mandatory = $true)][string]$Name,
-        [AllowNull()]$Value
-    )
-
-    if ($null -ne $Object.PSObject.Properties[$Name]) {
-        $Object.$Name = $Value
-    }
-    else {
-        $Object | Add-Member -MemberType NoteProperty -Name $Name -Value $Value
-    }
-}
-
-function Publish-AtomicFile {
-    param(
-        [Parameter(Mandatory = $true)][string]$TemporaryPath,
-        [Parameter(Mandatory = $true)][string]$DestinationPath
-    )
-
-    if (-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf)) {
-        [System.IO.File]::Move($TemporaryPath, $DestinationPath)
-        return
-    }
-
-    $directory = Split-Path -Parent $DestinationPath
-    $replaceBackupPath = Join-Path $directory (".marketplace-replace.{0}.bak" -f [guid]::NewGuid().ToString("N"))
-    Assert-SafeFixedPath -Candidate $replaceBackupPath -Root $env:USERPROFILE -Label "marketplace 原子替换备份"
-    $published = $false
-    $restored = $false
-    try {
-        [System.IO.File]::Replace($TemporaryPath, $DestinationPath, $replaceBackupPath, $true)
-        $published = $true
-    }
-    catch {
-        if (-not (Test-Path -LiteralPath $DestinationPath) -and
-            (Test-Path -LiteralPath $replaceBackupPath -PathType Leaf)) {
-            try {
-                [System.IO.File]::Move($replaceBackupPath, $DestinationPath)
-                $restored = $true
-            }
-            catch {
-                throw "marketplace 原子替换失败且旧文件无法回移；唯一备份保留在 $replaceBackupPath。"
-            }
-        }
-        throw
-    }
-    finally {
-        $destinationExists = Test-Path -LiteralPath $DestinationPath -PathType Leaf
-        if (($published -or $restored -or $destinationExists) -and
-            (Test-Path -LiteralPath $replaceBackupPath -PathType Leaf)) {
-            [System.IO.File]::Delete($replaceBackupPath)
-        }
-    }
-}
-
 function Assert-MarketplaceShape {
     param([Parameter(Mandatory = $true)][object]$Marketplace)
 
@@ -296,146 +275,49 @@ function Assert-CompatiblePluginEntry {
     }
 }
 
-function Write-AtomicUtf8Json {
-    param(
-        [Parameter(Mandatory = $true)][psobject]$Value,
-        [Parameter(Mandatory = $true)][string]$Path
-    )
-
-    $directory = Split-Path -Parent $Path
-    $temporaryPath = Join-Path $directory (".marketplace.{0}.tmp" -f [guid]::NewGuid().ToString("N"))
-    Assert-SafeFixedPath -Candidate $temporaryPath -Root $env:USERPROFILE -Label "marketplace 临时文件"
-    Assert-MarketplaceShape -Marketplace $Value
-    $json = $Value | ConvertTo-Json -Depth 100
-    $encoding = [System.Text.UTF8Encoding]::new($false)
-    try {
-        $bytes = $encoding.GetBytes("$json`n")
-        $stream = [System.IO.File]::Open(
-            $temporaryPath,
-            [System.IO.FileMode]::CreateNew,
-            [System.IO.FileAccess]::Write,
-            [System.IO.FileShare]::None
-        )
-        try {
-            $stream.Write($bytes, 0, $bytes.Length)
-            $stream.Flush($true)
-        }
-        finally {
-            $stream.Dispose()
-        }
-        $roundTrip = Get-Content -Raw -Encoding UTF8 -LiteralPath $temporaryPath | ConvertFrom-Json
-        Assert-MarketplaceShape -Marketplace $roundTrip
-        Publish-AtomicFile -TemporaryPath $temporaryPath -DestinationPath $Path
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporaryPath) {
-            [System.IO.File]::Delete($temporaryPath)
-        }
-    }
-}
-
-function Write-AtomicBytes {
-    param(
-        [Parameter(Mandatory = $true)][byte[]]$Bytes,
-        [Parameter(Mandatory = $true)][string]$Path
-    )
-
-    $directory = Split-Path -Parent $Path
-    $temporaryPath = Join-Path $directory (".marketplace-restore.{0}.tmp" -f [guid]::NewGuid().ToString("N"))
-    Assert-SafeFixedPath -Candidate $temporaryPath -Root $env:USERPROFILE -Label "marketplace 恢复临时文件"
-    try {
-        $stream = [System.IO.File]::Open(
-            $temporaryPath,
-            [System.IO.FileMode]::CreateNew,
-            [System.IO.FileAccess]::Write,
-            [System.IO.FileShare]::None
-        )
-        try {
-            $stream.Write($Bytes, 0, $Bytes.Length)
-            $stream.Flush($true)
-        }
-        finally {
-            $stream.Dispose()
-        }
-        Publish-AtomicFile -TemporaryPath $temporaryPath -DestinationPath $Path
-    }
-    finally {
-        if (Test-Path -LiteralPath $temporaryPath) {
-            [System.IO.File]::Delete($temporaryPath)
-        }
-    }
-}
-
-function Get-MarketplaceBackup {
-    if (Test-Path -LiteralPath $MarketplacePath -PathType Leaf) {
-        return [pscustomobject]@{
-            Existed = $true
-            Bytes = [System.IO.File]::ReadAllBytes($MarketplacePath)
-        }
-    }
-    return [pscustomobject]@{
-        Existed = $false
-        Bytes = [byte[]]@()
-    }
-}
-
-function Restore-Marketplace {
-    param([Parameter(Mandatory = $true)][psobject]$State)
-
-    if ([bool]$State.Existed) {
-        Write-AtomicBytes -Bytes ([byte[]]$State.Bytes) -Path $MarketplacePath
-    }
-    elseif (Test-Path -LiteralPath $MarketplacePath -PathType Leaf) {
-        [System.IO.File]::Delete($MarketplacePath)
-    }
-}
-
 function Merge-PersonalMarketplace {
-    if (Test-Path -LiteralPath $MarketplacePath -PathType Leaf) {
-        $marketplace = Read-PersonalMarketplace
-        Assert-CompatiblePluginEntry -Marketplace $marketplace
+    param([Parameter(Mandatory = $true)][string]$TransactionId)
+
+    $output = & $VenvPython -m xianyu_shopping_assistant.marketplace merge --transaction-id $TransactionId 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "个人 marketplace 安全合并失败：$output"
     }
-    else {
-        $marketplace = [pscustomobject][ordered]@{
-            name = "personal"
-            interface = [pscustomobject][ordered]@{ displayName = "Personal" }
-            plugins = @()
+    try {
+        $result = ($output | Out-String) | ConvertFrom-Json
+    }
+    catch {
+        throw "个人 marketplace helper 返回了无效结果。"
+    }
+    if (-not $result.name -or [string]$result.sha256 -notmatch "^[a-f0-9]{64}$") {
+        throw "个人 marketplace helper 结果缺少名称或哈希。"
+    }
+    return $result
+}
+
+function Complete-MarketplaceTransaction {
+    param(
+        [Parameter(Mandatory = $true)][string]$TransactionId,
+        [Parameter(Mandatory = $true)][string]$ExpectedHash
+    )
+
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $null = & $VenvPython -m xianyu_shopping_assistant.marketplace commit `
+            --transaction-id $TransactionId --expected-sha256 $ExpectedHash 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            return
         }
     }
+    throw "个人 marketplace 事务提交失败，重复确认也未找到已提交收据。"
+}
 
-    if ($null -eq $marketplace.PSObject.Properties["interface"] -or $null -eq $marketplace.interface) {
-        Set-ObjectProperty -Object $marketplace -Name "interface" -Value ([pscustomobject][ordered]@{ displayName = "Personal" })
-    }
-    elseif ($null -eq $marketplace.interface.PSObject.Properties["displayName"] -or -not $marketplace.interface.displayName) {
-        Set-ObjectProperty -Object $marketplace.interface -Name "displayName" -Value "Personal"
-    }
+function Recover-MarketplaceTransaction {
+    param([Parameter(Mandatory = $true)][string]$TransactionId)
 
-    $plugins = @($marketplace.plugins)
-    $matches = @($plugins | Where-Object { $null -ne $_ -and $_.name -eq $PluginName })
-
-    $expectedSourcePath = "./plugins/xianyu-shopping-assistant"
-    if ($matches.Count -eq 1) {
-        Write-Check "个人 marketplace 已包含来源一致的插件条目，保留用户现有 policy 和 category。"
+    $null = & $VenvPython -m xianyu_shopping_assistant.marketplace recover `
+        --transaction-id $TransactionId 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "个人 marketplace 未知事务无法安全收敛，未覆盖并发变更。"
     }
-    else {
-        $plugins += [pscustomobject][ordered]@{
-            name = $PluginName
-            source = [pscustomobject][ordered]@{
-                source = "local"
-                path = $expectedSourcePath
-            }
-            policy = [pscustomobject][ordered]@{
-                installation = "AVAILABLE"
-                authentication = "ON_INSTALL"
-            }
-            category = "Productivity"
-        }
-        Set-ObjectProperty -Object $marketplace -Name "plugins" -Value $plugins
-    }
-
-    $MarketplaceName = [string]$marketplace.name
-    Write-AtomicUtf8Json -Value $marketplace -Path $MarketplacePath
-    return $MarketplaceName
 }
 
 function Assert-PythonInstallerSignature {
@@ -531,12 +413,24 @@ function Restore-PythonRegistration {
 }
 
 function Install-PluginFiles {
+    param([Parameter(Mandatory = $true)][ref]$State)
+
     New-Item -ItemType Directory -Path $PluginParent -Force | Out-Null
     $stagePath = Join-Path $PluginParent (".$PluginName.install-{0}" -f [guid]::NewGuid().ToString("N"))
     $backupPath = Join-Path $PluginParent (".$PluginName.backup-{0}" -f [guid]::NewGuid().ToString("N"))
+    $failedPath = Join-Path $PluginParent (".$PluginName.failed-{0}" -f [guid]::NewGuid().ToString("N"))
     $hadExistingPlugin = Test-Path -LiteralPath $PluginTarget -PathType Container
     Assert-SafeFixedPath -Candidate $stagePath -Root $env:USERPROFILE -Label "插件暂存目录"
     Assert-SafeFixedPath -Candidate $backupPath -Root $env:USERPROFILE -Label "插件备份目录"
+    Assert-SafeFixedPath -Candidate $failedPath -Root $env:USERPROFILE -Label "插件失败版本目录"
+    $installState = [pscustomobject]@{
+        HadExistingPlugin = $hadExistingPlugin
+        BackupPath = $backupPath
+        FailedPath = $failedPath
+        BackupCreated = $false
+        NewActivated = $false
+    }
+    $State.Value = $installState
 
     New-Item -ItemType Directory -Path $stagePath | Out-Null
     try {
@@ -544,29 +438,21 @@ function Install-PluginFiles {
         Assert-PluginBundle -PluginRoot $stagePath
         if ($hadExistingPlugin) {
             Assert-SafeFixedPath -Candidate $PluginTarget -Root $env:USERPROFILE -Label "插件安装目录"
-            Move-Item -LiteralPath $PluginTarget -Destination $backupPath
+            [System.IO.Directory]::Move($PluginTarget, $backupPath)
+            $installState.BackupCreated = $true
         }
-        try {
-            Move-Item -LiteralPath $stagePath -Destination $PluginTarget
-            Assert-PluginBundle -PluginRoot $PluginTarget
-        }
-        catch {
-            if (Test-Path -LiteralPath $PluginTarget -PathType Container) {
-                [System.IO.Directory]::Delete($PluginTarget, $true)
-            }
-            if (Test-Path -LiteralPath $backupPath -PathType Container) {
-                Move-Item -LiteralPath $backupPath -Destination $PluginTarget
-            }
-            throw
-        }
-        return [pscustomobject]@{
-            HadExistingPlugin = $hadExistingPlugin
-            BackupPath = $backupPath
-        }
+        [System.IO.Directory]::Move($stagePath, $PluginTarget)
+        $installState.NewActivated = $true
+        Assert-PluginBundle -PluginRoot $PluginTarget
     }
     finally {
         if (Test-Path -LiteralPath $stagePath -PathType Container) {
-            [System.IO.Directory]::Delete($stagePath, $true)
+            try {
+                [System.IO.Directory]::Delete($stagePath, $true)
+            }
+            catch {
+                Write-Warning "插件暂存目录未能清理，已保留供人工检查：$stagePath"
+            }
         }
     }
 }
@@ -576,7 +462,12 @@ function Complete-PluginFileInstall {
 
     $backupPath = [string]$State.BackupPath
     if (Test-Path -LiteralPath $backupPath -PathType Container) {
-        [System.IO.Directory]::Delete($backupPath, $true)
+        try {
+            [System.IO.Directory]::Delete($backupPath, $true)
+        }
+        catch {
+            Write-Warning "插件已经安装，但旧源码备份未能清理：$backupPath"
+        }
     }
 }
 
@@ -584,15 +475,46 @@ function Restore-PluginFiles {
     param([Parameter(Mandatory = $true)][psobject]$State)
 
     $backupPath = [string]$State.BackupPath
-    if (Test-Path -LiteralPath $PluginTarget -PathType Container) {
-        [System.IO.Directory]::Delete($PluginTarget, $true)
-    }
-    if ([bool]$State.HadExistingPlugin) {
+    $failedPath = [string]$State.FailedPath
+    if ([bool]$State.HadExistingPlugin -and [bool]$State.BackupCreated) {
         if (-not (Test-Path -LiteralPath $backupPath -PathType Container)) {
-            throw "插件备份目录不存在，无法完成回滚。"
+            throw "插件备份目录不存在，已保留当前可用插件目录。"
         }
-        Move-Item -LiteralPath $backupPath -Destination $PluginTarget
-        Assert-PluginBundle -PluginRoot $PluginTarget
+        Assert-PluginBundle -PluginRoot $backupPath
+    }
+    $newVersionMoved = $false
+    if ([bool]$State.NewActivated) {
+        if (-not (Test-Path -LiteralPath $PluginTarget -PathType Container)) {
+            throw "新插件目录在回滚前丢失；旧源码备份保留在 $backupPath。"
+        }
+        if (Test-Path -LiteralPath $failedPath) {
+            throw "插件失败版本隔离目录已存在，未覆盖任何目录：$failedPath"
+        }
+        [System.IO.Directory]::Move($PluginTarget, $failedPath)
+        $newVersionMoved = $true
+    }
+    elseif ((Test-Path -LiteralPath $PluginTarget) -and [bool]$State.BackupCreated) {
+        throw "插件切换失败后固定目录被并发创建；旧源码备份保留在 $backupPath。"
+    }
+    try {
+        if ([bool]$State.HadExistingPlugin -and [bool]$State.BackupCreated) {
+            [System.IO.Directory]::Move($backupPath, $PluginTarget)
+            Assert-PluginBundle -PluginRoot $PluginTarget
+        }
+    }
+    catch {
+        if ($newVersionMoved -and -not (Test-Path -LiteralPath $PluginTarget)) {
+            [System.IO.Directory]::Move($failedPath, $PluginTarget)
+        }
+        throw
+    }
+    if ($newVersionMoved -and (Test-Path -LiteralPath $failedPath -PathType Container)) {
+        try {
+            [System.IO.Directory]::Delete($failedPath, $true)
+        }
+        catch {
+            Write-Warning "插件旧版本已经恢复，但失败版本目录未能清理：$failedPath"
+        }
     }
 }
 
@@ -619,6 +541,7 @@ if (-not $env:USERPROFILE -or -not [System.IO.Path]::IsPathRooted($env:USERPROFI
 }
 
 Assert-SafeFixedPath -Candidate $RuntimeRoot -Root $env:LOCALAPPDATA -Label "运行目录"
+Assert-SafeFixedPath -Candidate $LifecycleLockPath -Root $env:LOCALAPPDATA -Label "生命周期锁"
 Assert-SafeFixedPath -Candidate $PythonHome -Root $env:LOCALAPPDATA -Label "Python 安装目录"
 Assert-SafeFixedPath -Candidate $PythonExe -Root $env:LOCALAPPDATA -Label "Python 解释器"
 Assert-SafeFixedPath -Candidate $VenvRoot -Root $env:LOCALAPPDATA -Label "venv 目录"
@@ -651,6 +574,8 @@ if ($CheckOnly) {
     exit 0
 }
 
+$lifecycleLock = Enter-ExclusiveLifecycleLock -Path $LifecycleLockPath
+try {
 New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
 $DownloadDirectory = Join-Path $RuntimeRoot "downloads"
 Assert-SafeFixedPath -Candidate $DownloadDirectory -Root $env:LOCALAPPDATA -Label "下载目录"
@@ -737,33 +662,66 @@ Invoke-CheckedCommand -FilePath $VenvPython -Arguments @(
     "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--force-reinstall", $wheels[0].FullName
 ) -FailureMessage "项目 wheel 安装失败"
 
-$marketplaceBackup = Get-MarketplaceBackup
+$marketplaceTransactionId = [guid]::NewGuid().ToString("N")
+$marketplaceResult = $null
 $pluginFileState = $null
 $PluginReference = $null
 $pluginWasInstalled = $false
+$previousCodexVersion = $null
 $codexAddAttempted = $false
 try {
-    $pluginFileState = Install-PluginFiles
     New-Item -ItemType Directory -Path $MarketplaceDirectory -Force | Out-Null
-    $MarketplaceName = Merge-PersonalMarketplace
+    $marketplaceResult = Merge-PersonalMarketplace -TransactionId $marketplaceTransactionId
+    $MarketplaceName = [string]$marketplaceResult.name
     $PluginReference = "$PluginName@$MarketplaceName"
 
     $pluginListBefore = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
-    $pluginWasInstalled = @(
+    $beforeMatches = @(
         $pluginListBefore.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
-    ).Count -eq 1
-    Assert-PluginBundle -PluginRoot $PluginTarget
-    $codexAddAttempted = $true
-    & $CodexCommandPath "plugin" "add" $PluginReference
-    if ($LASTEXITCODE -ne 0) {
-        throw "Codex 插件安装失败，退出码：$LASTEXITCODE"
+    )
+    if ($beforeMatches.Count -gt 1) {
+        throw "Codex 返回重复的精确插件安装记录。"
     }
+    $pluginWasInstalled = $beforeMatches.Count -eq 1
+    if ($pluginWasInstalled) {
+        if (-not (Test-Path -LiteralPath $PluginTarget -PathType Container)) {
+            throw "Codex 已安装插件，但固定源码目录不存在。"
+        }
+        $previousManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath `
+            (Join-Path $PluginTarget ".codex-plugin\plugin.json") | ConvertFrom-Json
+        $previousCodexVersion = [string]$beforeMatches[0].version
+        if (-not $previousCodexVersion -or [string]$previousManifest.version -ne $previousCodexVersion -or
+            [string]$beforeMatches[0].source.source -ne "local" -or
+            -not [System.IO.Path]::GetFullPath([string]$beforeMatches[0].source.path).Equals(
+                [System.IO.Path]::GetFullPath($PluginTarget),
+                [System.StringComparison]::OrdinalIgnoreCase
+            )) {
+            throw "Codex 旧安装记录的版本或源码路径与固定安装不一致。"
+        }
+    }
+    Install-PluginFiles -State ([ref]$pluginFileState)
+    Assert-PluginBundle -PluginRoot $PluginTarget
+    $installedManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath `
+        (Join-Path $PluginTarget ".codex-plugin\plugin.json") | ConvertFrom-Json
+    $newVersion = [string]$installedManifest.version
+    $codexAddAttempted = $true
+    $addOutput = & $CodexCommandPath "plugin" "add" $PluginReference 2>&1
+    $addExitCode = $LASTEXITCODE
     $pluginList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
     $installedMatches = @(
         $pluginList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
     )
-    if ($installedMatches.Count -ne 1) {
-        throw "Codex 未报告插件已安装：$PluginReference"
+    if ($installedMatches.Count -ne 1 -or [string]$installedMatches[0].version -ne $newVersion -or
+        [string]$installedMatches[0].source.source -ne "local" -or
+        -not [System.IO.Path]::GetFullPath([string]$installedMatches[0].source.path).Equals(
+            [System.IO.Path]::GetFullPath($PluginTarget),
+            [System.StringComparison]::OrdinalIgnoreCase
+        )) {
+        throw "Codex 未确认插件版本与固定源码路径已安装；add 退出码：$addExitCode；输出：$addOutput"
+    }
+    if ($marketplaceResult.rollback_token) {
+        Complete-MarketplaceTransaction -TransactionId ([string]$marketplaceResult.rollback_token) `
+            -ExpectedHash ([string]$marketplaceResult.sha256)
     }
     Complete-PluginFileInstall -State $pluginFileState
 }
@@ -774,13 +732,21 @@ catch {
     if ($codexAddAttempted -and $PluginReference -and -not $pluginWasInstalled) {
         try {
             $currentList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
-            $partialInstall = @(
+            $partialMatches = @(
                 $currentList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
-            ).Count -eq 1
-            if ($partialInstall) {
+            )
+            if ($partialMatches.Count -gt 1) {
+                throw "Codex 返回重复的部分安装记录。"
+            }
+            if ($partialMatches.Count -eq 1) {
                 $removeOutput = & $CodexCommandPath "plugin" "remove" $PluginReference "--json" 2>&1
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Codex 部分安装清理失败：$removeOutput"
+                $removeExitCode = $LASTEXITCODE
+                $afterRemove = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
+                $remaining = @(
+                    $afterRemove.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
+                )
+                if ($remaining.Count -ne 0) {
+                    throw "Codex 部分安装清理失败；remove 退出码：$removeExitCode；输出：$removeOutput"
                 }
             }
         }
@@ -797,15 +763,31 @@ catch {
         }
     }
     try {
-        Restore-Marketplace -State $marketplaceBackup
+        Recover-MarketplaceTransaction -TransactionId $marketplaceTransactionId
     }
     catch {
         $rollbackErrors.Add($_.Exception.Message) | Out-Null
     }
     if ($codexAddAttempted -and $PluginReference -and $pluginWasInstalled -and $rollbackErrors.Count -eq 0) {
         $restoreOutput = & $CodexCommandPath "plugin" "add" $PluginReference 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            $rollbackErrors.Add("恢复原 Codex 插件失败：$restoreOutput") | Out-Null
+        $restoreExitCode = $LASTEXITCODE
+        try {
+            $restoredList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
+            $restoredMatches = @(
+                $restoredList.installed | Where-Object { $_.pluginId -eq $PluginReference -and $_.installed }
+            )
+            if ($restoredMatches.Count -ne 1 -or
+                [string]$restoredMatches[0].version -ne $previousCodexVersion -or
+                [string]$restoredMatches[0].source.source -ne "local" -or
+                -not [System.IO.Path]::GetFullPath([string]$restoredMatches[0].source.path).Equals(
+                    [System.IO.Path]::GetFullPath($PluginTarget),
+                    [System.StringComparison]::OrdinalIgnoreCase
+                )) {
+                throw "恢复原 Codex 插件失败；add 退出码：$restoreExitCode；输出：$restoreOutput"
+            }
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
         }
     }
 
@@ -816,3 +798,7 @@ catch {
 }
 
 Write-Host "[完成] 闲鱼选品助手已安装。请新建 Codex 任务后再开始首次登录与研究。"
+}
+finally {
+    $lifecycleLock.Dispose()
+}

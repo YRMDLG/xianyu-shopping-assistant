@@ -110,6 +110,7 @@ class RuntimePaths:
     database_path: Path
     encrypted_session_path: Path
     log_file: Path
+    lifecycle_lock_path: Path
 
     @classmethod
     def from_local_app_data(cls, local_app_data: str | Path) -> RuntimePaths:
@@ -131,6 +132,7 @@ class RuntimePaths:
             database_path=data_dir / "research.sqlite3",
             encrypted_session_path=data_dir / "storage-state.dpapi",
             log_file=logs_dir / "assistant.log",
+            lifecycle_lock_path=base.resolve(strict=False) / f"{APP_DIRECTORY_NAME}.lifecycle.lock",
         )
 
     def ensure_directories(self) -> None:
