@@ -81,6 +81,31 @@ def v3_connection(
         database.close()
 
 
+@pytest.fixture
+def v4_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[sqlite3.Connection]:
+    """创建一个真实执行到 v4 后停止的旧数据库。"""
+    database_path = tmp_path / "legacy-v4.sqlite3"
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    database = open_database(database_path)
+    migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
+    try:
+        with monkeypatch.context() as migration_context:
+            migration_context.setattr(storage, "_MIGRATIONS", migrations[:4])
+            migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 4)
+            apply_migrations(database)
+        assert get_schema_version(database) == 4
+        assert [
+            int(row[0])
+            for row in database.execute("SELECT version FROM schema_migration ORDER BY version")
+        ] == [1, 2, 3, 4]
+        yield database
+    finally:
+        database.close()
+
+
 _LEGACY_NOW = "2026-07-11T05:30:00+00:00"
 
 
@@ -257,7 +282,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 4
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 5
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
         for row in connection.execute(
@@ -269,11 +294,13 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         (2, "add_job_revision", 64),
         (3, "add_persistent_safety_gates", 64),
         (4, "add_worker_fencing_and_recovery_quarantine", 64),
+        (5, "add_analysis_revision_marker", 64),
     ]
     job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
     query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
     assert "revision" in job_columns
     assert "blocked_from_state" in job_columns
+    assert {"analysis_version", "analysis_revision"} <= job_columns
     assert "revision" in query_columns
     risk_row = connection.execute("SELECT singleton_id, paused FROM risk_state").fetchone()
     assert risk_row is not None
@@ -343,8 +370,110 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
+
+
+def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent(
+    v4_connection: sqlite3.Connection,
+) -> None:
+    job_id = "a" * 32
+    v4_connection.execute(
+        """
+        INSERT INTO research_job(
+            job_id, normalized_request_hash, original_keyword, state, coverage_state,
+            created_at, updated_at, started_at, finished_at, coverage_conclusion, revision
+        ) VALUES (?, ?, ?, 'completed', 'complete', ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            "b" * 64,
+            "小米7sPRO12+256",
+            _LEGACY_NOW,
+            _LEGACY_NOW,
+            _LEGACY_NOW,
+            _LEGACY_NOW,
+            "旧任务已完整结束。",
+            7,
+        ),
+    )
+    columns_before = {
+        str(row["name"]) for row in v4_connection.execute("PRAGMA table_info(research_job)")
+    }
+    assert {"analysis_version", "analysis_revision"}.isdisjoint(columns_before)
+
+    apply_migrations(v4_connection)
+
+    columns_after = {
+        str(row["name"]): row for row in v4_connection.execute("PRAGMA table_info(research_job)")
+    }
+    for column_name in ("analysis_version", "analysis_revision"):
+        column = columns_after[column_name]
+        assert str(column["type"]) == "INTEGER"
+        assert int(column["notnull"]) == 1
+        assert str(column["dflt_value"]) == "0"
+    job = v4_connection.execute(
+        """
+        SELECT state, coverage_state, created_at, updated_at, started_at, finished_at,
+               coverage_conclusion, revision, analysis_version, analysis_revision
+        FROM research_job WHERE job_id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    assert job is not None
+    assert tuple(job) == (
+        "completed",
+        "complete",
+        _LEGACY_NOW,
+        _LEGACY_NOW,
+        _LEGACY_NOW,
+        _LEGACY_NOW,
+        "旧任务已完整结束。",
+        7,
+        0,
+        0,
+    )
+    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 5
+    assert [
+        (int(row["version"]), str(row["name"]))
+        for row in v4_connection.execute(
+            "SELECT version, name FROM schema_migration ORDER BY version"
+        )
+    ][-1] == (5, "add_analysis_revision_marker")
+    assert tuple(v4_connection.execute("PRAGMA foreign_key_check")) == ()
+    assert v4_connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    for column_name in ("analysis_version", "analysis_revision"):
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            v4_connection.execute(
+                f"UPDATE research_job SET {column_name} = -1 WHERE job_id = ?",
+                (job_id,),
+            )
+
+    schema_before_repeat = tuple(
+        v4_connection.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    )
+    job_before_repeat = tuple(
+        v4_connection.execute(
+            "SELECT * FROM research_job WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+    )
+    apply_migrations(v4_connection)
+    assert tuple(
+        v4_connection.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+        )
+    ) == schema_before_repeat
+    assert tuple(
+        v4_connection.execute(
+            "SELECT * FROM research_job WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+    ) == job_before_repeat
+    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
 
 
 def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
@@ -450,13 +579,13 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
             "legacy-reserved": "cancelled_without_call",
             "legacy-called": "failed",
         }
-        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 4
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 5
         assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
     finally:
         database.close()
 
 
-def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
+def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
     v3_connection: sqlite3.Connection,
 ) -> None:
     budget_columns_before = {
@@ -465,6 +594,9 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
     gate_columns_before = {
         str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")
     }
+    job_columns_before = {
+        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(research_job)")
+    }
     assert {"worker_owner_id", "worker_fencing_token"}.isdisjoint(budget_columns_before)
     assert {
         "active_worker_owner_id",
@@ -472,6 +604,7 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
         "quarantine_until",
         "quarantine_reason",
     }.isdisjoint(gate_columns_before)
+    assert {"analysis_version", "analysis_revision"}.isdisjoint(job_columns_before)
 
     apply_migrations(v3_connection)
 
@@ -481,6 +614,9 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
     gate_columns_after = {
         str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")
     }
+    job_columns_after = {
+        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(research_job)")
+    }
     assert {"worker_owner_id", "worker_fencing_token"} <= budget_columns_after
     assert {
         "active_worker_owner_id",
@@ -488,7 +624,8 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
         "quarantine_until",
         "quarantine_reason",
     } <= gate_columns_after
-    assert get_schema_version(v3_connection) == 4
+    assert {"analysis_version", "analysis_revision"} <= job_columns_after
+    assert get_schema_version(v3_connection) == 5
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v3_connection.execute(
@@ -499,9 +636,10 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_columns(
         (2, "add_job_revision"),
         (3, "add_persistent_safety_gates"),
         (4, "add_worker_fencing_and_recovery_quarantine"),
+        (5, "add_analysis_revision_marker"),
     ]
     apply_migrations(v3_connection)
-    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
+    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
 
 
 @pytest.mark.parametrize("kind", ["search", "detail", "seller"])
@@ -1739,8 +1877,9 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
     )
 
     migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
+    next_version = len(migrations) + 1
     broken = Migration(
-        version=5,
+        version=next_version,
         name="broken_migration",
         statements=(
             "CREATE TABLE must_rollback(value TEXT) STRICT",
@@ -1748,7 +1887,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         ),
     )
     monkeypatch.setattr(storage, "_MIGRATIONS", (*migrations, broken))
-    monkeypatch.setattr(storage, "LATEST_SCHEMA_VERSION", 5)
+    monkeypatch.setattr(storage, "LATEST_SCHEMA_VERSION", next_version)
 
     with pytest.raises(StorageError, match="已回滚"):
         apply_migrations(connection)
@@ -1756,7 +1895,8 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
     assert connection.execute(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'must_rollback'"
     ).fetchone()[0] == 0
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 5
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -1776,12 +1916,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [4, 4]
+    assert versions == [5, 5]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 4
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

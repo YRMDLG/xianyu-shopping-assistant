@@ -104,6 +104,8 @@ class JobRecord:
     normalized_request_hash: str
     original_keyword: str
     revision: int
+    analysis_version: int
+    analysis_revision: int
     state: TaskState
     coverage_state: str
     cache_reused: bool
@@ -951,6 +953,8 @@ def _job_from_row(row: sqlite3.Row) -> JobRecord:
         normalized_request_hash=str(row["normalized_request_hash"]),
         original_keyword=str(row["original_keyword"]),
         revision=int(row["revision"]),
+        analysis_version=int(row["analysis_version"]),
+        analysis_revision=int(row["analysis_revision"]),
         state=TaskState(str(row["state"])),
         coverage_state=str(row["coverage_state"]),
         cache_reused=bool(row["cache_reused"]),

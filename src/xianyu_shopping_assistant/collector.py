@@ -678,19 +678,31 @@ class ResearchCollector:
                     (job.job_id,),
                 ).fetchone()[0]
             )
+            scoreable = int(
+                self._connection.execute(
+                    """
+                    SELECT count(*) FROM research_item
+                    WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+                      AND detail_status = 'succeeded'
+                    """,
+                    (job.job_id,),
+                ).fetchone()[0]
+            )
             coverage_state = "partial" if str(row["coverage_state"]) == "partial" or failed else "complete"
             conclusion = str(row["coverage_conclusion"] or "")
             if failed:
                 conclusion = f"{conclusion} 共有 {failed} 个候选详情未能形成完整结构化证据。".strip()
+            target_state = "awaiting_shortlist" if scoreable else "enriching"
             cursor = self._connection.execute(
                 """
                 UPDATE research_job
-                SET state = 'awaiting_shortlist', coverage_state = ?,
+                SET state = ?, coverage_state = ?,
                     coverage_conclusion = ?, updated_at = ?, revision = revision + 1
                 WHERE job_id = ? AND state = 'collecting_details' AND revision = ?
                   AND cancel_requested = 0
                 """,
                 (
+                    target_state,
                     coverage_state,
                     conclusion,
                     _format_time(now),

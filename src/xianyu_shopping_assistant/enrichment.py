@@ -21,8 +21,9 @@ from uuid import uuid4
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from xianyu_shopping_assistant.analysis import is_analysis_snapshot_current
 from xianyu_shopping_assistant.config import ALLOWED_IMAGE_HOSTS, DEFAULT_SAFETY_POLICY
-from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
 from xianyu_shopping_assistant.safety import (
     BudgetWaitingError,
@@ -515,7 +516,10 @@ class ResearchEnricher:
         timestamp = _format_time(_ensure_utc(now))
         with self._transaction():
             job = self._connection.execute(
-                "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
+                """
+                SELECT state, revision, cancel_requested, analysis_version, analysis_revision
+                FROM research_job WHERE job_id = ?
+                """,
                 (normalized_job_id,),
             ).fetchone()
             if job is None:
@@ -537,6 +541,12 @@ class ResearchEnricher:
             else:
                 if state is not TaskState.AWAITING_SHORTLIST or bool(job["cancel_requested"]):
                     raise EnrichmentStateError("当前任务不在等待短名单阶段。")
+                if (
+                    int(job["analysis_version"]) != CURRENT_ANALYSIS_VERSION
+                    or int(job["analysis_revision"]) != int(job["revision"])
+                    or not is_analysis_snapshot_current(self._connection, normalized_job_id)
+                ):
+                    raise EnrichmentStateError("全市场评分尚未完成，不能提前提交短名单。")
                 evidence = _load_shortlist_evidence(self._connection, normalized_job_id, sellers)
                 image_set = set(images)
                 for rank, item_id in enumerate(sellers, start=1):
@@ -999,9 +1009,12 @@ class ResearchPipeline:
         self,
         collector: ResearchStepRunner,
         enricher: ResearchStepRunner,
+        *,
+        finalizer: ResearchStepRunner,
     ) -> None:
         self._collector = collector
         self._enricher = enricher
+        self._finalizer = finalizer
 
     async def run_step(
         self,
@@ -1013,8 +1026,11 @@ class ResearchPipeline:
         """只向与任务状态匹配的单一阶段执行器转发一次。"""
         if job.state in {TaskState.COLLECTING_SEARCH, TaskState.COLLECTING_DETAILS}:
             await self._collector.run_step(job, worker_fence=worker_fence, now=now)
+        elif job.state is TaskState.AWAITING_SHORTLIST:
+            await self._finalizer.run_step(job, worker_fence=worker_fence, now=now)
         elif job.state is TaskState.ENRICHING:
             await self._enricher.run_step(job, worker_fence=worker_fence, now=now)
+            await self._finalizer.run_step(job, worker_fence=worker_fence, now=now)
 
 
 def _parse_profile_payload(

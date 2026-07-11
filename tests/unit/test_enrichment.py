@@ -17,7 +17,9 @@ import pytest
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.enrichment import (
+    EnrichmentStateError,
     HttpxImageFetcher,
     ImageFetchCapture,
     ImageStore,
@@ -106,8 +108,10 @@ class FakeImageFetcher:
 
 
 class RecordingStepRunner:
-    def __init__(self) -> None:
+    def __init__(self, *, event: str = "", events: list[str] | None = None) -> None:
         self.calls: list[TaskState] = []
+        self._event = event
+        self._events = events
 
     async def run_step(
         self,
@@ -118,6 +122,8 @@ class RecordingStepRunner:
     ) -> None:
         del worker_fence, now
         self.calls.append(job.state)
+        if self._events is not None:
+            self._events.append(self._event)
 
 
 class BlockingImageFetcher:
@@ -195,6 +201,16 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
             image_count=6,
             sequence=index,
         )
+    connection.execute(
+        """
+        UPDATE query_variant
+        SET state = 'completed', coverage_state = 'complete', page_count = 1,
+            raw_item_count = ?, unique_item_count = ?, relevant_item_count = ?,
+            stop_reason = 'natural_end', started_at = ?, finished_at = ?, revision = revision + 1
+        WHERE query_id = ?
+        """,
+        (len(item_ids), len(item_ids), len(item_ids), NOW.isoformat(), NOW.isoformat(), query_id),
+    )
 
     clock = MutableClock(NOW)
     fence = (
@@ -204,6 +220,12 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
             now=clock.value,
         )
         .fence
+    )
+    job = ResearchAnalyzer(connection).score_snapshot(
+        job.job_id,
+        worker_fence=fence,
+        now=clock.value,
+        _expected_revision=job.revision,
     )
     seller_platform = FakeSellerPlatform()
     image_fetcher = FakeImageFetcher()
@@ -266,6 +288,70 @@ def test_submit_shortlist_accepts_hard_limits_and_persists_order_atomically(
     assert all(int(row["seller_requested"]) == 1 for row in rows)
     assert all(str(row["seller_status"]) == "pending" for row in rows)
     assert [str(row["image_status"]) for row in rows] == ["pending"] * 10 + ["not_requested"] * 10
+
+
+def test_submit_shortlist_rejects_race_before_market_scoring(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    context.connection.execute(
+        """
+        UPDATE research_job SET analysis_version = 0, analysis_revision = 0
+        WHERE job_id = ?
+        """,
+        (context.job.job_id,),
+    )
+
+    with pytest.raises(EnrichmentStateError, match="评分尚未完成"):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            now=context.clock.value,
+        )
+
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_submit_shortlist_rejects_tampered_rank_even_with_current_marker(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    first_two = context.connection.execute(
+        """
+        SELECT item_id, rank_position FROM research_item
+        WHERE job_id = ? AND rank_position IN (1, 2)
+        ORDER BY rank_position
+        """,
+        (context.job.job_id,),
+    ).fetchall()
+    assert len(first_two) == 2
+    context.connection.execute(
+        """
+        UPDATE research_item
+        SET rank_position = CASE item_id WHEN ? THEN 2 WHEN ? THEN 1 ELSE rank_position END
+        WHERE job_id = ? AND item_id IN (?, ?)
+        """,
+        (
+            str(first_two[0]["item_id"]),
+            str(first_two[1]["item_id"]),
+            context.job.job_id,
+            str(first_two[0]["item_id"]),
+            str(first_two[1]["item_id"]),
+        ),
+    )
+
+    with pytest.raises(EnrichmentStateError, match="评分尚未完成"):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            now=context.clock.value,
+        )
 
 
 @pytest.mark.parametrize(
@@ -706,12 +792,12 @@ def test_parse_seller_profile_supports_fixed_usagi_user_head_shape() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("state", "collector_calls", "enricher_calls"),
+    ("state", "collector_calls", "enricher_calls", "finalizer_calls"),
     [
-        (TaskState.COLLECTING_SEARCH, [TaskState.COLLECTING_SEARCH], []),
-        (TaskState.COLLECTING_DETAILS, [TaskState.COLLECTING_DETAILS], []),
-        (TaskState.ENRICHING, [], [TaskState.ENRICHING]),
-        (TaskState.AWAITING_SHORTLIST, [], []),
+        (TaskState.COLLECTING_SEARCH, [TaskState.COLLECTING_SEARCH], [], []),
+        (TaskState.COLLECTING_DETAILS, [TaskState.COLLECTING_DETAILS], [], []),
+        (TaskState.ENRICHING, [], [TaskState.ENRICHING], [TaskState.ENRICHING]),
+        (TaskState.AWAITING_SHORTLIST, [], [], [TaskState.AWAITING_SHORTLIST]),
     ],
 )
 async def test_research_pipeline_dispatches_only_the_matching_stage(
@@ -719,10 +805,12 @@ async def test_research_pipeline_dispatches_only_the_matching_stage(
     state: TaskState,
     collector_calls: list[TaskState],
     enricher_calls: list[TaskState],
+    finalizer_calls: list[TaskState],
 ) -> None:
     collector = RecordingStepRunner()
     enricher = RecordingStepRunner()
-    pipeline = ResearchPipeline(collector, enricher)
+    finalizer = RecordingStepRunner()
+    pipeline = ResearchPipeline(collector, enricher, finalizer=finalizer)
 
     await pipeline.run_step(
         replace(enrichment_context.job, state=state),
@@ -732,6 +820,38 @@ async def test_research_pipeline_dispatches_only_the_matching_stage(
 
     assert collector.calls == collector_calls
     assert enricher.calls == enricher_calls
+    assert finalizer.calls == finalizer_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", tuple(TaskState))
+async def test_research_pipeline_finalizer_runs_in_required_stage_order(
+    enrichment_context: EnrichmentContext,
+    state: TaskState,
+) -> None:
+    events: list[str] = []
+    collector = RecordingStepRunner(event="collector", events=events)
+    enricher = RecordingStepRunner(event="enricher", events=events)
+    finalizer = RecordingStepRunner(event="finalizer", events=events)
+    pipeline = ResearchPipeline(collector, enricher, finalizer=finalizer)
+
+    await pipeline.run_step(
+        replace(enrichment_context.job, state=state),
+        worker_fence=enrichment_context.fence,
+        now=enrichment_context.clock.value,
+    )
+
+    expected_events = (
+        ["collector"]
+        if state in {TaskState.COLLECTING_SEARCH, TaskState.COLLECTING_DETAILS}
+        else ["finalizer"]
+        if state is TaskState.AWAITING_SHORTLIST
+        else ["enricher", "finalizer"]
+        if state is TaskState.ENRICHING
+        else []
+    )
+    assert events == expected_events
+    assert finalizer.calls == ([state] if state in {TaskState.AWAITING_SHORTLIST, TaskState.ENRICHING} else [])
 
 
 @pytest.mark.parametrize(

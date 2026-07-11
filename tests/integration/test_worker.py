@@ -11,7 +11,7 @@ from threading import Barrier
 
 import pytest
 
-from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository, ResearchRequest
 from xianyu_shopping_assistant.safety import (
     CompletionOutcome,
@@ -107,13 +107,23 @@ class RecordingStepRunner:
         WorkerLeaseRepository(self._connection).assert_fence(worker_fence, now=now)
         self.calls.append((job.job_id, worker_fence, now))
         if self._complete_step:
-            ResearchRepository(self._connection).compare_and_set_job_state(
-                job.job_id,
-                expected_state=job.state,
-                expected_revision=job.revision,
-                target_state=TaskState.AWAITING_SHORTLIST,
-                now=now,
-            )
+            if job.state is TaskState.AWAITING_SHORTLIST:
+                self._connection.execute(
+                    """
+                    UPDATE research_job
+                    SET analysis_version = ?, analysis_revision = revision
+                    WHERE job_id = ? AND state = 'awaiting_shortlist' AND revision = ?
+                    """,
+                    (CURRENT_ANALYSIS_VERSION, job.job_id, job.revision),
+                )
+            else:
+                ResearchRepository(self._connection).compare_and_set_job_state(
+                    job.job_id,
+                    expected_state=job.state,
+                    expected_revision=job.revision,
+                    target_state=TaskState.AWAITING_SHORTLIST,
+                    now=now,
+                )
 
 
 class MutableClock:
@@ -1760,9 +1770,14 @@ async def test_run_once_uses_durable_state_as_single_step_checkpoint(
     assert len(runner.calls) == 1
 
     after_restart = ResearchWorker(connection, resumer, runner)
-    idle = await after_restart.run_once(lease.fence, now=now + timedelta(seconds=2))
+    pre_scored = await after_restart.run_once(lease.fence, now=now + timedelta(seconds=2))
+    assert pre_scored.action is WorkerRunAction.RAN_STEP
+    assert pre_scored.state is TaskState.AWAITING_SHORTLIST
+    assert len(runner.calls) == 2
+
+    idle = await after_restart.run_once(lease.fence, now=now + timedelta(seconds=3))
     assert idle.action is WorkerRunAction.IDLE
-    assert len(runner.calls) == 1
+    assert len(runner.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -1953,6 +1968,15 @@ def _force_non_runnable_state(
             job_id,
         ),
     )
+    if state is TaskState.AWAITING_SHORTLIST:
+        connection.execute(
+            """
+            UPDATE research_job
+            SET analysis_version = ?, analysis_revision = revision
+            WHERE job_id = ?
+            """,
+            (CURRENT_ANALYSIS_VERSION, job_id),
+        )
 
 
 def _insert_search_checkpoint(

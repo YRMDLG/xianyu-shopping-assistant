@@ -10,7 +10,7 @@ from enum import StrEnum
 from typing import Final, Protocol
 from uuid import uuid4
 
-from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
 from xianyu_shopping_assistant.safety import WorkerLeaseLostError
 
@@ -22,6 +22,7 @@ _RUNNABLE_STATES: Final = (
     TaskState.QUEUED,
     TaskState.COLLECTING_SEARCH,
     TaskState.COLLECTING_DETAILS,
+    TaskState.AWAITING_SHORTLIST,
     TaskState.ENRICHING,
 )
 
@@ -1025,10 +1026,15 @@ class ResearchWorker:
             f"""
             SELECT job_id FROM research_job
             WHERE state IN ({placeholders}) AND cancel_requested = 0
+              AND (
+                    state != 'awaiting_shortlist'
+                    OR analysis_version != ?
+                    OR analysis_revision != revision
+                  )
             ORDER BY created_at, job_id
             LIMIT 1
             """,
-            tuple(state.value for state in _RUNNABLE_STATES),
+            (*tuple(state.value for state in _RUNNABLE_STATES), CURRENT_ANALYSIS_VERSION),
         ).fetchone()
         if row is None:
             return None

@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 from typing import Final
 
-LATEST_SCHEMA_VERSION: Final = 4
+LATEST_SCHEMA_VERSION: Final = 5
 
 
 class StorageError(RuntimeError):
@@ -1118,6 +1118,27 @@ _MIGRATIONS: Final = (
             BEGIN
                 SELECT RAISE(ABORT, '平台调用授权与活动槽 fencing 不一致');
             END
+            """,
+        ),
+    ),
+    Migration(
+        version=5,
+        name="add_analysis_revision_marker",
+        statements=(
+            """
+            ALTER TABLE research_job
+            ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0 CHECK (analysis_version >= 0)
+            """,
+            """
+            ALTER TABLE research_job
+            ADD COLUMN analysis_revision INTEGER NOT NULL DEFAULT 0 CHECK (
+                analysis_revision >= 0
+                AND analysis_revision <= revision
+                AND (
+                    (analysis_version = 0 AND analysis_revision = 0)
+                    OR (analysis_version > 0 AND analysis_revision > 0)
+                )
+            )
             """,
         ),
     ),

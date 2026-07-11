@@ -331,6 +331,53 @@ async def test_known_detail_failure_atomically_finishes_attempt_without_replay(
 
 
 @pytest.mark.asyncio
+async def test_all_detail_failures_enter_empty_evidence_analysis_without_shortlist(
+    collector_context: CollectorContext,
+) -> None:
+    context = collector_context
+    await _run_until_state(context, TaskState.COLLECTING_DETAILS)
+    context.port.failed_detail_ids.update({"item-a", "item-c", "item-e"})
+
+    await _run_until_state(context, TaskState.ENRICHING)
+
+    detail_ids = [call.item_id for call in context.port.calls if call.kind == "detail"]
+    assert sorted(detail_ids) == ["item-a", "item-c", "item-e"]
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM item_detail WHERE job_id = ?",
+            (context.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert [
+        tuple(row)
+        for row in context.connection.execute(
+            """
+            SELECT item_id, detail_status FROM research_item
+            WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+            ORDER BY item_id
+            """,
+            (context.job_id,),
+        )
+    ] == [
+        ("item-a", "failed"),
+        ("item-c", "failed"),
+        ("item-e", "failed"),
+    ]
+    job = context.repository.get_job(context.job_id)
+    assert job is not None
+    assert job.state is TaskState.ENRICHING
+    assert job.coverage_state == "partial"
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.asyncio
 async def test_known_search_failure_marks_query_partial_and_never_replays_page(
     collector_context: CollectorContext,
 ) -> None:

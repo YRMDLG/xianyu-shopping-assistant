@@ -287,19 +287,19 @@
 | 完成时间 | 2026-07-11 18:53:55 |
 | 备注 | 不遍历卖家全部历史商品或评价。正式 Quick-check 首次通过，最终 58 passed；全量 320 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描通过。实现 20/10/5 硬限制、原子幂等短名单、唯一卖家预算导航、Usagi 固定 `module/base/ylzTags/tabs` 首屏结构、全显式卖家 ID 绑定、worker 阶段分发、图片固定域名与目录、无代理/认证/重定向、HTTP identity/raw 流式双 5 MiB 限制、总超时、Pillow 格式/帧数/像素验证、1600 像素统一 JPEG 去元数据及内容寻址写入。静态图片 403/429 通过被动风险入口原子失败当前图片并持久 `paused_risk`；旧 fence、重复风险和失败检查点 fail-closed 均有回归。补充修复 worker 隔离边界测试遗漏固定时钟；两轮最终只读审查未发现剩余 P1/P2 |
 
-### Action 3.5: 实现市场统计、透明评分与报告 [⭕]
+### Action 3.5: 实现市场统计、透明评分与报告 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.4 |
 | 描述 | 基于完整相关数据计算中位数/分位数/异常低价/证据完整度/卖家信号/风险标签，生成覆盖报告 |
-| 涉及文件 | `src/xianyu_shopping_assistant/analysis.py` `tests/unit/test_analysis.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/analysis.py` `src/xianyu_shopping_assistant/models.py` `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/worker.py` `src/xianyu_shopping_assistant/collector.py` `src/xianyu_shopping_assistant/enrichment.py` `tests/unit/test_analysis.py` `tests/unit/test_enrichment.py` `tests/unit/test_storage_migrations.py` `tests/integration/test_collector.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_analysis.py -q` |
 | 验证预期 | 所有分数可追溯到真实字段，低价异常不会自动成为最佳，报告包含覆盖和失败计数 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 分数仅用于排序，最终判断由当前 Codex 完成；必须覆盖卖家平台调用后硬崩溃形成终态 `partial` 时的报告可达性，不能只从 `enriching` 状态 finalizer 生成报告 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 20:16:24 |
+| 备注 | 分数仅用于排序，最终判断由当前 Codex 完成。正式 Quick-check 最终 20 passed，全量 356 passed，Ruff、全部 src 严格 Pyright、diff 与敏感扫描通过；一次重试来自启用严格 worker fence 后旧测试仍匹配旧错误文案。实现详情完成后的 fenced 全市场预评分，marker 当前后 worker 才在 `awaiting_shortlist` idle，短名单入口同事务重算公式闭包，防止抢跑或篡改排名；最终报告在补证据终结后重建，终态 `partial` 可纯本地幂等补算。价格母集严格为 relevant + 详情成功 + 正价，Type-7/IQR/小样本/零价/uncertain 均有回归，异常或不可比较价格不会自动排首；卖家主页和净化图片不改变总分，图片成功率按单张统计。空市场与全详情失败无需短名单即可安全终结；报告只返回前 20 个摘要，完整候选继续走分页。v5 分析 marker 支持 v4 数据幂等升级；两轮最终只读审计未发现剩余 P1/P2 |
 
 ### Action 3.6: 实现固定目录 JSONL/安全 CSV 导出 [⭕]
 

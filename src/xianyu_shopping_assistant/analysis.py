@@ -1,0 +1,1282 @@
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Final, cast
+
+from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
+from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
+from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
+
+MINIMUM_PRICE_SAMPLE_SIZE: Final = 8
+LOW_PRICE_SCORE_CAP: Final = 55.0
+REPORT_TOP_CANDIDATE_LIMIT: Final = 20
+_TERMINAL_EVIDENCE_STATES: Final = frozenset({"not_requested", "succeeded", "failed", "skipped"})
+
+
+class AnalysisError(RuntimeError):
+    """表示本地市场分析无法形成一致结果。"""
+
+
+class AnalysisInputError(AnalysisError, ValueError):
+    """表示分析入口收到无效输入。"""
+
+
+class AnalysisStateError(AnalysisError):
+    """表示任务状态或持久证据尚不允许分析。"""
+
+
+class AnalysisPersistenceError(AnalysisError):
+    """表示评分、排名或分析标记未能原子落库。"""
+
+
+class EvidenceSource(StrEnum):
+    """报告中每条证据的固定来源。"""
+
+    LIST = "list"
+    DETAIL = "detail"
+    SELLER = "seller"
+    DERIVED = "derived"
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceValue:
+    """一个带来源且不参与指令执行的商品事实。"""
+
+    value: object
+    source: EvidenceSource
+
+
+@dataclass(frozen=True, slots=True)
+class ScoreComponent:
+    """评分组件的最终分值、原始分值和证据闭包。"""
+
+    name: str
+    value: float
+    evidence_keys: tuple[str, ...]
+    raw_value: float
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class PriceStatistics:
+    """当前相关候选池的价格分布，金额单位为元。"""
+
+    sample_size: int
+    minimum: float | None
+    q1: float | None
+    median: float | None
+    q3: float | None
+    maximum: float | None
+    low_outlier_threshold: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueryCoverage:
+    """单个实际搜索词的采集覆盖摘要。"""
+
+    position: int
+    keyword: str
+    pages: int
+    raw_items: int
+    unique_items: int
+    relevant_items: int
+    coverage: str
+    stop_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReportCounts:
+    """研究报告中互不隐藏失败的计数集合。"""
+
+    raw_items: int
+    unique_items: int
+    relevant_items: int
+    uncertain_items: int
+    excluded_items: int
+    details_attempted: int
+    details_succeeded: int
+    scored_items: int
+    sellers_attempted: int
+    sellers_succeeded: int
+    images_attempted: int
+    images_succeeded: int
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateAnalysis:
+    """一个详情成功候选的透明评分与展示证据。"""
+
+    item_id: str
+    title: str
+    price_cents: int
+    original_price_cents: int | None
+    description: str
+    condition_text: str | None
+    published_at: str | None
+    region: str | None
+    seller_id: str | None
+    seller_signal: str | None
+    description_completeness: float
+    price_percentile: float | None
+    score: float
+    rank_position: int
+    score_components: tuple[ScoreComponent, ...]
+    evidence: dict[str, EvidenceValue]
+    risk_labels: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchReport:
+    """可从 SQLite 单一快照确定性重建的完整市场报告。"""
+
+    job_id: str
+    state: TaskState
+    analysis_version: int
+    collected_from: datetime
+    collected_to: datetime
+    cache_reused: bool
+    coverage_conclusion: str
+    counts: ReportCounts
+    queries: tuple[QueryCoverage, ...]
+    price_statistics: PriceStatistics
+    detail_success_rate: float | None
+    seller_success_rate: float | None
+    image_success_rate: float | None
+    top_candidates: tuple[CandidateAnalysis, ...]
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _PriceDistribution:
+    prices_cents: tuple[int, ...]
+    q1_cents: float | None
+    q3_cents: float | None
+    low_outlier_threshold_cents: float | None
+
+
+def calculate_price_statistics(prices_cents: Sequence[int]) -> PriceStatistics:
+    """用确定性的 Type-7 线性分位数计算当前候选池价格。"""
+    prices = _validated_prices(prices_cents)
+    if not prices:
+        return PriceStatistics(
+            sample_size=0,
+            minimum=None,
+            q1=None,
+            median=None,
+            q3=None,
+            maximum=None,
+            low_outlier_threshold=None,
+        )
+    q1_cents = _type7_quantile(prices, 0.25)
+    median_cents = _type7_quantile(prices, 0.5)
+    q3_cents = _type7_quantile(prices, 0.75)
+    threshold_cents = _low_outlier_threshold(prices, q1_cents, q3_cents)
+    return PriceStatistics(
+        sample_size=len(prices),
+        minimum=prices[0] / 100,
+        q1=q1_cents / 100,
+        median=median_cents / 100,
+        q3=q3_cents / 100,
+        maximum=prices[-1] / 100,
+        low_outlier_threshold=None if threshold_cents is None else threshold_cents / 100,
+    )
+
+
+def is_analysis_snapshot_current(connection: sqlite3.Connection, job_id: str) -> bool:
+    """验证任务 marker、评分、证据闭包和透明排序公式仍完全一致。"""
+    normalized_job_id = _validate_identifier(job_id, "任务 ID")
+    row = connection.execute(
+        "SELECT * FROM research_job WHERE job_id = ?",
+        (normalized_job_id,),
+    ).fetchone()
+    return bool(row is not None and _analysis_snapshot_is_valid(connection, row))
+
+
+class ResearchAnalyzer:
+    """在本地快照上计算透明评分，并原子持久化稳定排名。"""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+            raise AnalysisStateError("数据库连接必须启用外键约束。")
+        self._connection = connection
+        self._jobs = ResearchRepository(connection)
+        self._leases = WorkerLeaseRepository(connection)
+
+    def ensure_scored(
+        self,
+        job_id: str,
+        *,
+        worker_fence: WorkerFence | None = None,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        """确保等待短名单或终态任务已有当前版本评分。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        job = self._jobs.get_job(normalized_job_id)
+        if job is None:
+            raise AnalysisInputError("研究任务不存在。")
+        if job.state is TaskState.AWAITING_SHORTLIST:
+            row = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if row is not None and _analysis_snapshot_is_valid(self._connection, row):
+                return job
+            if worker_fence is None:
+                raise AnalysisStateError("等待短名单阶段只能由持有 worker fence 的本地分析步骤写入评分。")
+            return self.score_snapshot(
+                normalized_job_id,
+                worker_fence=worker_fence,
+                now=now,
+                _expected_revision=job.revision,
+            )
+        if job.state in {TaskState.COMPLETED, TaskState.PARTIAL}:
+            if self.get_report(normalized_job_id) is None:
+                self.finalize(normalized_job_id, now=now)
+            refreshed = self._jobs.get_job(normalized_job_id)
+            if refreshed is None:
+                raise AnalysisPersistenceError("报告补算后无法读取研究任务。")
+            return refreshed
+        raise AnalysisStateError("当前任务状态不能生成或读取市场评分。")
+
+    def score_snapshot(
+        self,
+        job_id: str,
+        *,
+        worker_fence: WorkerFence,
+        now: datetime | None = None,
+        _expected_revision: int | None = None,
+    ) -> JobRecord:
+        """在短名单选择前 fenced 计算全市场排名；空候选直接形成终态报告。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        current_time = _ensure_utc(now)
+        with self._write_transaction(worker_fence, now=current_time):
+            row = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if row is None:
+                raise AnalysisInputError("研究任务不存在。")
+            revision = int(row["revision"])
+            if _expected_revision is not None and revision != _expected_revision:
+                raise AnalysisStateError("任务版本已变化，本次分析不会使用陈旧快照。")
+            if TaskState(str(row["state"])) is not TaskState.AWAITING_SHORTLIST:
+                raise AnalysisStateError("只有等待短名单的任务可以生成选择前评分。")
+            if bool(row["cancel_requested"]):
+                raise AnalysisStateError("任务已请求取消，禁止继续生成排名。")
+            if _analysis_snapshot_is_valid(self._connection, row):
+                current = self._jobs.get_job(normalized_job_id)
+                if current is None:
+                    raise AnalysisPersistenceError("已评分任务无法读取。")
+                return current
+
+            candidates = _calculate_ranked_candidates(self._connection, normalized_job_id)
+            _persist_ranking(self._connection, normalized_job_id, candidates)
+            counts = _load_counts(self._connection, normalized_job_id)
+            queries = _load_queries(self._connection, normalized_job_id)
+            coverage_partial = _coverage_is_partial(row, counts, queries)
+            target_state = TaskState.AWAITING_SHORTLIST
+            coverage_state = str(row["coverage_state"])
+            finished_at = row["finished_at"]
+            if not candidates:
+                target_state = TaskState.PARTIAL if coverage_partial else TaskState.COMPLETED
+                coverage_state = "partial" if coverage_partial else "complete"
+                finished_at = _format_time(current_time)
+            conclusion = _coverage_conclusion(row, counts, queries)
+            cursor = self._connection.execute(
+                """
+                UPDATE research_job
+                SET state = ?, coverage_state = ?, updated_at = ?, finished_at = ?,
+                    coverage_conclusion = ?, analysis_version = ?,
+                    analysis_revision = revision + 1, revision = revision + 1
+                WHERE job_id = ? AND revision = ? AND state = 'awaiting_shortlist'
+                  AND cancel_requested = 0
+                """,
+                (
+                    target_state.value,
+                    coverage_state,
+                    _format_time(current_time),
+                    finished_at,
+                    conclusion,
+                    CURRENT_ANALYSIS_VERSION,
+                    normalized_job_id,
+                    revision,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise AnalysisPersistenceError("选择前分析提交时任务状态已变化，全部评分已回滚。")
+            updated = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if updated is None or not _analysis_snapshot_is_valid(self._connection, updated):
+                raise AnalysisPersistenceError("选择前分析标记与持久排名不一致。")
+
+        result = self._jobs.get_job(normalized_job_id)
+        if result is None:
+            raise AnalysisPersistenceError("选择前分析完成后无法读取研究任务。")
+        return result
+
+    def finalize(
+        self,
+        job_id: str,
+        *,
+        worker_fence: WorkerFence | None = None,
+        now: datetime | None = None,
+        _expected_revision: int | None = None,
+    ) -> ResearchReport:
+        """评分并终结活动任务，或为已有终态任务补建本地报告。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        current_time = _ensure_utc(now)
+        existing = self.get_report(normalized_job_id)
+        if existing is not None:
+            return existing
+
+        with self._write_transaction(worker_fence, now=current_time):
+            row = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if row is None:
+                raise AnalysisInputError("研究任务不存在。")
+            revision = int(row["revision"])
+            if _expected_revision is not None and revision != _expected_revision:
+                raise AnalysisStateError("任务版本已变化，本次分析不会使用陈旧快照。")
+            state = TaskState(str(row["state"]))
+            if state not in {TaskState.ENRICHING, TaskState.COMPLETED, TaskState.PARTIAL}:
+                raise AnalysisStateError("当前任务状态不能生成市场报告。")
+            if bool(row["cancel_requested"]):
+                raise AnalysisStateError("任务已请求取消，禁止继续生成排名。")
+            if state is TaskState.ENRICHING:
+                if worker_fence is None:
+                    raise AnalysisStateError("补证据阶段只能由持有 worker fence 的分析步骤终结。")
+                if not _enrichment_evidence_complete(self._connection, normalized_job_id):
+                    raise AnalysisStateError("短名单卖家或图片证据尚未全部终结。")
+            if _analysis_snapshot_is_valid(self._connection, row):
+                return self._build_report(row)
+
+            candidates = _calculate_ranked_candidates(self._connection, normalized_job_id)
+            _persist_ranking(self._connection, normalized_job_id, candidates)
+            counts = _load_counts(self._connection, normalized_job_id)
+            queries = _load_queries(self._connection, normalized_job_id)
+            coverage_partial = _coverage_is_partial(row, counts, queries)
+            target_state = state
+            coverage_state = str(row["coverage_state"])
+            finished_at = row["finished_at"]
+            conclusion = _coverage_conclusion(row, counts, queries)
+            if state is TaskState.ENRICHING:
+                target_state = TaskState.PARTIAL if coverage_partial else TaskState.COMPLETED
+                coverage_state = "partial" if coverage_partial else "complete"
+                finished_at = _format_time(current_time)
+
+            cursor = self._connection.execute(
+                """
+                UPDATE research_job
+                SET state = ?, coverage_state = ?, updated_at = ?, finished_at = ?,
+                    coverage_conclusion = ?, analysis_version = ?,
+                    analysis_revision = revision + 1, revision = revision + 1
+                WHERE job_id = ? AND revision = ? AND state = ? AND cancel_requested = 0
+                """,
+                (
+                    target_state.value,
+                    coverage_state,
+                    _format_time(current_time),
+                    finished_at,
+                    conclusion,
+                    CURRENT_ANALYSIS_VERSION,
+                    normalized_job_id,
+                    revision,
+                    state.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise AnalysisPersistenceError("分析提交时任务状态已变化，全部评分已回滚。")
+            updated = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if updated is None or not _analysis_snapshot_is_valid(self._connection, updated):
+                raise AnalysisPersistenceError("分析版本标记与持久排名不一致。")
+            return self._build_report(updated)
+
+    def get_report(self, job_id: str) -> ResearchReport | None:
+        """在一个只读 SQLite 快照内确定性重建已评分报告。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        with self._read_transaction():
+            row = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if (
+                row is None
+                or str(row["state"]) not in {TaskState.COMPLETED.value, TaskState.PARTIAL.value}
+                or not _analysis_snapshot_is_valid(self._connection, row)
+            ):
+                return None
+            return self._build_report(row)
+
+    async def run_step(
+        self,
+        job: JobRecord,
+        *,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> None:
+        """按任务阶段执行选择前评分，或在补证据终结后生成最终报告。"""
+        current_time = _ensure_utc(now)
+        fresh = self._jobs.get_job(job.job_id)
+        if fresh is None or fresh.cancel_requested or fresh.revision != job.revision:
+            return
+        if fresh.state is TaskState.AWAITING_SHORTLIST:
+            self.score_snapshot(
+                fresh.job_id,
+                worker_fence=worker_fence,
+                now=current_time,
+                _expected_revision=fresh.revision,
+            )
+        elif fresh.state is TaskState.ENRICHING and _enrichment_evidence_complete(
+            self._connection,
+            fresh.job_id,
+        ):
+            self.finalize(
+                fresh.job_id,
+                worker_fence=worker_fence,
+                now=current_time,
+                _expected_revision=fresh.revision,
+            )
+
+    def _build_report(self, job_row: sqlite3.Row) -> ResearchReport:
+        job_id = str(job_row["job_id"])
+        counts = _load_counts(self._connection, job_id)
+        queries = _load_queries(self._connection, job_id)
+        price_statistics = calculate_price_statistics(_price_sample(self._connection, job_id))
+        candidates = _calculate_ranked_candidates(self._connection, job_id, use_persisted_rank=True)
+        collected_from, collected_to = _collection_window(self._connection, job_row)
+        warnings = _report_warnings(counts, queries, candidates, price_statistics)
+        return ResearchReport(
+            job_id=job_id,
+            state=TaskState(str(job_row["state"])),
+            analysis_version=int(job_row["analysis_version"]),
+            collected_from=collected_from,
+            collected_to=collected_to,
+            cache_reused=bool(job_row["cache_reused"]),
+            coverage_conclusion=str(job_row["coverage_conclusion"] or "覆盖结论尚未记录。"),
+            counts=counts,
+            queries=queries,
+            price_statistics=price_statistics,
+            detail_success_rate=_success_rate(counts.details_succeeded, counts.details_attempted),
+            seller_success_rate=_success_rate(counts.sellers_succeeded, counts.sellers_attempted),
+            image_success_rate=_success_rate(counts.images_succeeded, counts.images_attempted),
+            top_candidates=candidates[:REPORT_TOP_CANDIDATE_LIMIT],
+            warnings=warnings,
+        )
+
+    @contextmanager
+    def _write_transaction(
+        self,
+        worker_fence: WorkerFence | None,
+        *,
+        now: datetime,
+    ) -> Generator[None, None, None]:
+        if self._connection.in_transaction:
+            raise AnalysisStateError("分析仓库不能嵌套未完成事务。")
+        if worker_fence is not None:
+            with self._leases.fenced_transaction(worker_fence, now=now):
+                yield
+            return
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            yield
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+
+    @contextmanager
+    def _read_transaction(self) -> Generator[None, None, None]:
+        if self._connection.in_transaction:
+            raise AnalysisStateError("报告读取不能嵌套未完成事务。")
+        try:
+            self._connection.execute("BEGIN")
+            yield
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
+
+
+def _calculate_ranked_candidates(
+    connection: sqlite3.Connection,
+    job_id: str,
+    *,
+    use_persisted_rank: bool = False,
+) -> tuple[CandidateAnalysis, ...]:
+    rows = _candidate_rows(connection, job_id)
+    expected = int(
+        connection.execute(
+            """
+            SELECT count(*) FROM research_item
+            WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'succeeded'
+            """,
+            (job_id,),
+        ).fetchone()[0]
+    )
+    if len(rows) != expected:
+        raise AnalysisPersistenceError("详情成功标记与详情证据或成功尝试不一致。")
+    prices = tuple(
+        int(row["detail_price_cents"])
+        for row in rows
+        if str(row["relevance"]) == "relevant" and int(row["detail_price_cents"]) > 0
+    )
+    distribution = _price_distribution(prices)
+    candidates = tuple(_analyze_candidate(row, distribution) for row in rows)
+    if use_persisted_rank:
+        expected = sorted(candidates, key=_candidate_sort_key)
+        rows_by_item = {str(row["item_id"]): row for row in rows}
+        persisted: list[CandidateAnalysis] = []
+        for expected_rank, candidate in enumerate(expected, start=1):
+            row = rows_by_item[candidate.item_id]
+            if row["score"] is None or row["rank_position"] is None:
+                raise AnalysisPersistenceError("已标记完成的报告包含未持久化评分。")
+            score = float(row["score"])
+            if not math.isclose(score, candidate.score, rel_tol=0.0, abs_tol=1e-4):
+                raise AnalysisPersistenceError("持久评分与当前公平证据不一致。")
+            if int(row["rank_position"]) != expected_rank:
+                raise AnalysisPersistenceError("持久排名与当前透明排序公式不一致。")
+            persisted.append(replace(candidate, score=score, rank_position=expected_rank))
+        return tuple(persisted)
+
+    ordered = sorted(candidates, key=_candidate_sort_key)
+    return tuple(replace(candidate, rank_position=rank) for rank, candidate in enumerate(ordered, start=1))
+
+
+def _analyze_candidate(row: sqlite3.Row, distribution: _PriceDistribution) -> CandidateAnalysis:
+    item_id = str(row["item_id"])
+    title = str(row["detail_title"])
+    price_cents = int(row["detail_price_cents"])
+    description = str(row["description"])
+    condition = None if row["condition_text"] is None else str(row["condition_text"])
+    published_at = None if row["published_at"] is None else str(row["published_at"])
+    seller_id = None if row["seller_id"] is None else str(row["seller_id"])
+    region = None if row["region"] is None else str(row["region"])
+    interaction_metrics = _json_object(row["interaction_metrics_json"])
+    detail_snapshot = _json_object(row["detail_snapshot_json"])
+    detail_seller = _mapping(detail_snapshot.get("seller"))
+    detail_seller_name = _optional_text(None if detail_seller is None else detail_seller.get("display_name"))
+    detail_seller_metrics = _mapping(None if detail_seller is None else detail_seller.get("public_metrics")) or {}
+    profile_name = _optional_text(row["seller_profile_name"])
+    profile_metrics = _json_object(row["seller_profile_metrics_json"])
+    description_completeness = round(_description_completeness(description), 4)
+    percentile = None if price_cents <= 0 else round(_price_percentile(distribution.prices_cents, price_cents), 6)
+    is_low_outlier = bool(
+        price_cents > 0
+        and distribution.low_outlier_threshold_cents is not None
+        and price_cents < distribution.low_outlier_threshold_cents
+    )
+    image_count = int(row["detail_image_count"])
+    relevance = str(row["relevance"])
+
+    evidence: dict[str, EvidenceValue] = {
+        "relevance": EvidenceValue(relevance, EvidenceSource.DERIVED),
+        "list_title": EvidenceValue(str(row["list_title"] or ""), EvidenceSource.LIST),
+        "list_price_cents": EvidenceValue(int(row["list_price_cents"] or 0), EvidenceSource.LIST),
+        "region": EvidenceValue(region, EvidenceSource.LIST),
+        "title": EvidenceValue(title, EvidenceSource.DETAIL),
+        "price_cents": EvidenceValue(price_cents, EvidenceSource.DETAIL),
+        "description": EvidenceValue(description, EvidenceSource.DETAIL),
+        "condition_text": EvidenceValue(condition, EvidenceSource.DETAIL),
+        "published_at": EvidenceValue(published_at, EvidenceSource.DETAIL),
+        "interaction_metrics": EvidenceValue(_canonical_json(interaction_metrics), EvidenceSource.DETAIL),
+        "detail_seller_id": EvidenceValue(seller_id, EvidenceSource.DETAIL),
+        "detail_seller_public_metrics": EvidenceValue(
+            _canonical_json(detail_seller_metrics),
+            EvidenceSource.DETAIL,
+        ),
+        "description_completeness": EvidenceValue(description_completeness, EvidenceSource.DERIVED),
+        "condition_text_present": EvidenceValue(condition is not None, EvidenceSource.DERIVED),
+        "interaction_metric_count": EvidenceValue(len(interaction_metrics), EvidenceSource.DERIVED),
+        "published_at_present": EvidenceValue(published_at is not None, EvidenceSource.DERIVED),
+        "detail_image_count": EvidenceValue(image_count, EvidenceSource.DERIVED),
+        "original_price_present": EvidenceValue(row["original_price_cents"] is not None, EvidenceSource.DERIVED),
+        "detail_seller_id_present": EvidenceValue(seller_id is not None, EvidenceSource.DERIVED),
+        "detail_seller_display_name_present": EvidenceValue(
+            detail_seller_name is not None,
+            EvidenceSource.DERIVED,
+        ),
+        "detail_seller_public_metric_count": EvidenceValue(len(detail_seller_metrics), EvidenceSource.DERIVED),
+        "price_percentile": EvidenceValue(percentile, EvidenceSource.DERIVED),
+        "price_sample_size": EvidenceValue(len(distribution.prices_cents), EvidenceSource.DERIVED),
+        "price_low_outlier_threshold_cents": EvidenceValue(
+            distribution.low_outlier_threshold_cents,
+            EvidenceSource.DERIVED,
+        ),
+    }
+    if profile_name is not None:
+        evidence["seller_profile_display_name"] = EvidenceValue(profile_name, EvidenceSource.SELLER)
+    if profile_metrics:
+        evidence["seller_profile_metrics"] = EvidenceValue(
+            _canonical_json(profile_metrics),
+            EvidenceSource.SELLER,
+        )
+
+    match_points = 30.0 if relevance == "relevant" else 18.0
+    evidence_points = round(
+        description_completeness * 15
+        + (5 if condition is not None else 0)
+        + (5 if interaction_metrics else 0)
+        + (4 if published_at is not None else 0)
+        + (3 if image_count else 0)
+        + (3 if row["original_price_cents"] is not None else 0),
+        4,
+    )
+    if price_cents <= 0:
+        price_points = 0.0
+        price_reason = "价格为零或不可比较，不给予低价优势。"
+    elif len(distribution.prices_cents) < MINIMUM_PRICE_SAMPLE_SIZE:
+        price_points = 12.0
+        price_reason = "可比较正价样本不足 8 个，统一使用 12 分中性价格分。"
+    elif is_low_outlier:
+        price_points = 0.0
+        price_reason = "价格低于当前相关候选池 Tukey 下界，价格分记为零并要求人工核验。"
+    else:
+        if percentile is None:
+            raise AnalysisStateError("可比较价格缺少百分位。")
+        price_points = round(4 + 21 * (1 - percentile), 4)
+        price_reason = "依据当前相关候选池价格百分位计算，正常偏低区间获得更高分。"
+    seller_points = round(
+        (4 if seller_id is not None else 0)
+        + (2 if detail_seller_name is not None else 0)
+        + min(len(detail_seller_metrics), 4),
+        4,
+    )
+
+    raw_values = (match_points, evidence_points, price_points, seller_points)
+    final_values = raw_values
+    cap_applied = (is_low_outlier or price_cents <= 0) and sum(raw_values) > LOW_PRICE_SCORE_CAP
+    if cap_applied:
+        evidence["score_cap"] = EvidenceValue(LOW_PRICE_SCORE_CAP, EvidenceSource.DERIVED)
+        scale = LOW_PRICE_SCORE_CAP / sum(raw_values)
+        scaled = [round(value * scale, 4) for value in raw_values]
+        scaled[-1] = round(LOW_PRICE_SCORE_CAP - sum(scaled[:-1]), 4)
+        final_values = cast(tuple[float, float, float, float], tuple(scaled))
+
+    component_keys = (
+        ("relevance",),
+        (
+            "description_completeness",
+            "condition_text_present",
+            "interaction_metric_count",
+            "published_at_present",
+            "detail_image_count",
+            "original_price_present",
+        ),
+        (
+            "price_cents",
+            "price_percentile",
+            "price_sample_size",
+            "price_low_outlier_threshold_cents",
+        ),
+        (
+            "detail_seller_id_present",
+            "detail_seller_display_name_present",
+            "detail_seller_public_metric_count",
+        ),
+    )
+    names = ("match", "evidence", "price_position", "seller_evidence")
+    reasons = (
+        "依据列表阶段的相关或不确定分类。",
+        "依据所有详情成功候选同等可得的描述、成色、互动、时间和图片 URL 元数据。",
+        price_reason,
+        "只使用详情页随商品返回的最小卖家公开字段。",
+    )
+    components = tuple(
+        ScoreComponent(
+            name=name,
+            value=final,
+            evidence_keys=keys + (("score_cap",) if cap_applied else ()),
+            raw_value=raw,
+            reason=(
+                f"{reason} 价格不可比较或异常低价触发 {LOW_PRICE_SCORE_CAP:.0f} 分上限。" if cap_applied else reason
+            ),
+        )
+        for name, final, raw, keys, reason in zip(
+            names,
+            final_values,
+            raw_values,
+            component_keys,
+            reasons,
+            strict=True,
+        )
+    )
+    score = round(sum(component.value for component in components), 4)
+    risks: list[str] = []
+    if price_cents <= 0:
+        risks.append("price_not_comparable")
+    if len(distribution.prices_cents) < MINIMUM_PRICE_SAMPLE_SIZE:
+        risks.append("price_sample_insufficient")
+    if is_low_outlier:
+        risks.append("price_low_outlier")
+    if description_completeness < 0.35:
+        risks.append("description_sparse")
+    if condition is None:
+        risks.append("condition_missing")
+    if detail_snapshot.get("is_partial") is True:
+        risks.append("detail_partial")
+    if str(row["seller_status"] or "") == "failed":
+        risks.append("seller_enrichment_failed")
+    if str(row["image_status"] or "") == "failed":
+        risks.append("image_enrichment_failed")
+    elif int(row["failed_image_count"]) > 0:
+        risks.append("image_enrichment_partial")
+
+    return CandidateAnalysis(
+        item_id=item_id,
+        title=title,
+        price_cents=price_cents,
+        original_price_cents=(None if row["original_price_cents"] is None else int(row["original_price_cents"])),
+        description=description,
+        condition_text=condition,
+        published_at=published_at,
+        region=region,
+        seller_id=seller_id,
+        seller_signal=_seller_signal(
+            seller_id=seller_id,
+            detail_name=detail_seller_name,
+            detail_metrics=detail_seller_metrics,
+            profile_name=profile_name,
+            profile_metrics=profile_metrics,
+            seller_status=None if row["seller_status"] is None else str(row["seller_status"]),
+        ),
+        description_completeness=description_completeness,
+        price_percentile=percentile,
+        score=score,
+        rank_position=0,
+        score_components=components,
+        evidence=evidence,
+        risk_labels=tuple(risks),
+    )
+
+
+def _candidate_sort_key(candidate: CandidateAnalysis) -> tuple[bool, float, int, str]:
+    price_requires_review = bool({"price_low_outlier", "price_not_comparable"}.intersection(candidate.risk_labels))
+    return (price_requires_review, -candidate.score, candidate.price_cents, candidate.item_id)
+
+
+def _candidate_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite3.Row, ...]:
+    return tuple(
+        connection.execute(
+            """
+            SELECT
+                item.item_id, item.relevance, item.score, item.rank_position,
+                detail.title AS detail_title, detail.price_cents AS detail_price_cents,
+                detail.original_price_cents, detail.description, detail.condition_text,
+                detail.published_at, detail.interaction_metrics_json,
+                detail.detail_snapshot_json, detail.seller_id,
+                snapshot.title AS list_title, snapshot.price_cents AS list_price_cents,
+                snapshot.region,
+                enrichment.seller_status, enrichment.image_status,
+                seller_snapshot.display_name AS seller_profile_name,
+                seller_snapshot.public_metrics_json AS seller_profile_metrics_json,
+                (SELECT count(*) FROM item_image image
+                 WHERE image.job_id = item.job_id AND image.item_id = item.item_id) AS detail_image_count,
+                (SELECT count(*) FROM item_image image
+                 WHERE image.job_id = item.job_id AND image.item_id = item.item_id
+                   AND image.status IN ('rejected', 'failed')) AS failed_image_count
+            FROM research_item item
+            JOIN item_detail detail
+              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
+            JOIN detail_attempt attempt
+              ON attempt.attempt_id = detail.attempt_id AND attempt.status = 'succeeded'
+            LEFT JOIN item_snapshot snapshot
+              ON snapshot.snapshot_id = (
+                  SELECT max(latest.snapshot_id) FROM item_snapshot latest
+                  WHERE latest.job_id = item.job_id AND latest.item_id = item.item_id
+              )
+            LEFT JOIN candidate_enrichment enrichment
+              ON enrichment.job_id = item.job_id AND enrichment.item_id = item.item_id
+            LEFT JOIN seller_snapshot
+              ON seller_snapshot.job_id = item.job_id AND seller_snapshot.seller_id = detail.seller_id
+            WHERE item.job_id = ? AND item.relevance IN ('relevant', 'uncertain')
+              AND item.detail_status = 'succeeded'
+            ORDER BY item.item_id
+            """,
+            (job_id,),
+        )
+    )
+
+
+def _persist_ranking(
+    connection: sqlite3.Connection,
+    job_id: str,
+    candidates: tuple[CandidateAnalysis, ...],
+) -> None:
+    connection.execute(
+        "UPDATE research_item SET score = NULL, rank_position = NULL WHERE job_id = ?",
+        (job_id,),
+    )
+    for candidate in candidates:
+        cursor = connection.execute(
+            """
+            UPDATE research_item SET score = ?, rank_position = ?
+            WHERE job_id = ? AND item_id = ? AND relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'succeeded'
+            """,
+            (candidate.score, candidate.rank_position, job_id, candidate.item_id),
+        )
+        if cursor.rowcount != 1:
+            raise AnalysisPersistenceError("候选评分集合在提交期间发生变化。")
+
+
+def _analysis_marker_is_valid(connection: sqlite3.Connection, job_row: sqlite3.Row) -> bool:
+    state = TaskState(str(job_row["state"]))
+    if (
+        state not in {TaskState.AWAITING_SHORTLIST, TaskState.COMPLETED, TaskState.PARTIAL}
+        or state in {TaskState.COMPLETED, TaskState.PARTIAL}
+        and job_row["finished_at"] is None
+        or int(job_row["analysis_version"]) != CURRENT_ANALYSIS_VERSION
+        or int(job_row["analysis_revision"]) != int(job_row["revision"])
+    ):
+        return False
+    job_id = str(job_row["job_id"])
+    shape = connection.execute(
+        """
+        SELECT
+            sum(CASE WHEN relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded'
+                     THEN 1 ELSE 0 END) AS eligible,
+            sum(CASE WHEN relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded'
+                          AND score IS NOT NULL AND rank_position IS NOT NULL
+                     THEN 1 ELSE 0 END) AS scored,
+            count(DISTINCT CASE WHEN relevance IN ('relevant', 'uncertain')
+                                      AND detail_status = 'succeeded' THEN rank_position END) AS ranks,
+            max(CASE WHEN relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded'
+                     THEN rank_position END) AS max_rank,
+            sum(CASE WHEN NOT (relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded')
+                          AND (score IS NOT NULL OR rank_position IS NOT NULL)
+                     THEN 1 ELSE 0 END) AS invalid_scores
+        FROM research_item WHERE job_id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    if shape is None:
+        return False
+    eligible = int(shape["eligible"] or 0)
+    return bool(
+        int(shape["scored"] or 0) == eligible
+        and int(shape["ranks"] or 0) == eligible
+        and int(shape["max_rank"] or 0) == eligible
+        and int(shape["invalid_scores"] or 0) == 0
+    )
+
+
+def _analysis_snapshot_is_valid(connection: sqlite3.Connection, job_row: sqlite3.Row) -> bool:
+    if not _analysis_marker_is_valid(connection, job_row):
+        return False
+    try:
+        _calculate_ranked_candidates(connection, str(job_row["job_id"]), use_persisted_rank=True)
+    except AnalysisPersistenceError:
+        return False
+    return True
+
+
+def _enrichment_evidence_complete(connection: sqlite3.Connection, job_id: str) -> bool:
+    rows = tuple(
+        connection.execute(
+            "SELECT seller_status, image_status FROM candidate_enrichment WHERE job_id = ?",
+            (job_id,),
+        )
+    )
+    if rows:
+        return all(
+            str(row["seller_status"]) in _TERMINAL_EVIDENCE_STATES
+            and str(row["image_status"]) in _TERMINAL_EVIDENCE_STATES
+            for row in rows
+        )
+    scoreable = int(
+        connection.execute(
+            """
+            SELECT count(*) FROM research_item
+            WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'succeeded'
+            """,
+            (job_id,),
+        ).fetchone()[0]
+    )
+    return scoreable == 0
+
+
+def _load_counts(connection: sqlite3.Connection, job_id: str) -> ReportCounts:
+    raw_items = int(
+        connection.execute(
+            "SELECT COALESCE(sum(raw_item_count), 0) FROM query_variant WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()[0]
+    )
+    item_counts = connection.execute(
+        """
+        SELECT count(*) AS total,
+               sum(relevance = 'relevant') AS relevant,
+               sum(relevance = 'uncertain') AS uncertain,
+               sum(relevance = 'excluded') AS excluded
+        FROM research_item WHERE job_id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    detail_counts = connection.execute(
+        """
+        SELECT count(DISTINCT item_id) AS attempted,
+               count(DISTINCT CASE WHEN status = 'succeeded' THEN item_id END) AS succeeded
+        FROM detail_attempt WHERE job_id = ?
+        """,
+        (job_id,),
+    ).fetchone()
+    seller_counts = connection.execute(
+        """
+        SELECT count(DISTINCT attempt.seller_id) AS attempted,
+               count(DISTINCT CASE WHEN snapshot.seller_snapshot_id IS NOT NULL
+                                   THEN attempt.seller_id END) AS succeeded
+        FROM seller_attempt attempt
+        JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
+        LEFT JOIN seller_snapshot snapshot
+          ON snapshot.job_id = attempt.job_id AND snapshot.seller_id = attempt.seller_id
+        WHERE attempt.job_id = ? AND event.platform_called_at IS NOT NULL
+        """,
+        (job_id,),
+    ).fetchone()
+    image_counts = connection.execute(
+        """
+        SELECT sum(image.status IN ('cached', 'rejected', 'failed')) AS attempted,
+               sum(image.status = 'cached') AS succeeded
+        FROM candidate_enrichment enrichment
+        JOIN item_image image
+          ON image.job_id = enrichment.job_id AND image.item_id = enrichment.item_id
+        WHERE enrichment.job_id = ? AND enrichment.image_requested = 1
+          AND image.position <= ?
+        """,
+        (job_id, DEFAULT_SAFETY_POLICY.max_images_per_candidate),
+    ).fetchone()
+    if item_counts is None or detail_counts is None or seller_counts is None or image_counts is None:
+        raise AnalysisPersistenceError("报告计数查询未返回稳定结果。")
+    return ReportCounts(
+        raw_items=raw_items,
+        unique_items=int(item_counts["total"] or 0),
+        relevant_items=int(item_counts["relevant"] or 0),
+        uncertain_items=int(item_counts["uncertain"] or 0),
+        excluded_items=int(item_counts["excluded"] or 0),
+        details_attempted=int(detail_counts["attempted"] or 0),
+        details_succeeded=int(detail_counts["succeeded"] or 0),
+        scored_items=int(
+            connection.execute(
+                """
+                SELECT count(*) FROM research_item
+                WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+                  AND detail_status = 'succeeded'
+                """,
+                (job_id,),
+            ).fetchone()[0]
+        ),
+        sellers_attempted=int(seller_counts["attempted"] or 0),
+        sellers_succeeded=int(seller_counts["succeeded"] or 0),
+        images_attempted=int(image_counts["attempted"] or 0),
+        images_succeeded=int(image_counts["succeeded"] or 0),
+    )
+
+
+def _load_queries(connection: sqlite3.Connection, job_id: str) -> tuple[QueryCoverage, ...]:
+    return tuple(
+        QueryCoverage(
+            position=int(row["position"]),
+            keyword=str(row["keyword"]),
+            pages=int(row["page_count"]),
+            raw_items=int(row["raw_item_count"]),
+            unique_items=int(row["unique_item_count"]),
+            relevant_items=int(row["relevant_item_count"]),
+            coverage=str(row["coverage_state"]),
+            stop_reason=None if row["stop_reason"] is None else str(row["stop_reason"]),
+        )
+        for row in connection.execute(
+            "SELECT * FROM query_variant WHERE job_id = ? ORDER BY position",
+            (job_id,),
+        )
+    )
+
+
+def _price_sample(connection: sqlite3.Connection, job_id: str) -> tuple[int, ...]:
+    return tuple(
+        int(row[0])
+        for row in connection.execute(
+            """
+            SELECT detail.price_cents
+            FROM research_item item
+            JOIN item_detail detail
+              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
+            WHERE item.job_id = ? AND item.relevance = 'relevant'
+              AND item.detail_status = 'succeeded' AND detail.price_cents > 0
+            ORDER BY detail.price_cents, item.item_id
+            """,
+            (job_id,),
+        )
+    )
+
+
+def _price_distribution(prices_cents: Sequence[int]) -> _PriceDistribution:
+    prices = _validated_prices(prices_cents)
+    if not prices:
+        return _PriceDistribution((), None, None, None)
+    q1 = _type7_quantile(prices, 0.25)
+    q3 = _type7_quantile(prices, 0.75)
+    return _PriceDistribution(prices, q1, q3, _low_outlier_threshold(prices, q1, q3))
+
+
+def _validated_prices(prices_cents: Sequence[int]) -> tuple[int, ...]:
+    if isinstance(prices_cents, (str, bytes, bytearray)):
+        raise AnalysisInputError("价格样本必须是整数序列。")
+    values = tuple(prices_cents)
+    if any(type(value) is not int or value <= 0 for value in values):
+        raise AnalysisInputError("价格样本必须全部为正整数分值。")
+    return tuple(sorted(values))
+
+
+def _type7_quantile(sorted_values: tuple[int, ...], probability: float) -> float:
+    if not sorted_values or not 0 <= probability <= 1:
+        raise AnalysisInputError("分位数输入无效。")
+    position = (len(sorted_values) - 1) * probability
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return float(sorted_values[lower])
+    fraction = position - lower
+    return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * fraction
+
+
+def _low_outlier_threshold(
+    prices: tuple[int, ...],
+    q1_cents: float,
+    q3_cents: float,
+) -> float | None:
+    iqr = q3_cents - q1_cents
+    if len(prices) < MINIMUM_PRICE_SAMPLE_SIZE or iqr <= 0:
+        return None
+    return q1_cents - 1.5 * iqr
+
+
+def _price_percentile(sorted_prices: tuple[int, ...], price_cents: int) -> float:
+    if len(sorted_prices) <= 1:
+        return 0.5
+    less = sum(value < price_cents for value in sorted_prices)
+    equal = sum(value == price_cents for value in sorted_prices)
+    if equal:
+        return (less + (equal - 1) / 2) / (len(sorted_prices) - 1)
+    if price_cents <= sorted_prices[0]:
+        return 0.0
+    if price_cents >= sorted_prices[-1]:
+        return 1.0
+    upper_index = less
+    lower_index = upper_index - 1
+    lower_price = sorted_prices[lower_index]
+    upper_price = sorted_prices[upper_index]
+    fraction = (price_cents - lower_price) / (upper_price - lower_price)
+    return (lower_index + fraction) / (len(sorted_prices) - 1)
+
+
+def _description_completeness(description: str) -> float:
+    normalized = "".join(description.casefold().split())
+    length_score = min(len(normalized) / 80, 1.0) * 0.5
+    categories = (
+        ("外观", "成色", "划痕", "痕迹", "屏幕"),
+        ("功能", "正常", "触控", "电池", "充电"),
+        ("拆", "修", "维修", "进水"),
+        ("自用", "一手", "购买", "凭证", "包装", "配件", "原盒"),
+    )
+    signal_score = sum(any(term in normalized for term in category) for category in categories) * 0.125
+    return min(length_score + signal_score, 1.0)
+
+
+def _seller_signal(
+    *,
+    seller_id: str | None,
+    detail_name: str | None,
+    detail_metrics: Mapping[str, object],
+    profile_name: str | None,
+    profile_metrics: Mapping[str, object],
+    seller_status: str | None,
+) -> str | None:
+    if profile_name is not None or profile_metrics:
+        observations: list[str] = []
+        if profile_name is not None:
+            observations.append(f"卖家主页公开昵称：{profile_name}")
+        if profile_metrics:
+            observations.append(f"卖家主页公开指标 {len(profile_metrics)} 项")
+        return "；".join(observations) + "；这些观察不能推出个人身份或可信度。"
+    if seller_status == "failed":
+        return "卖家主页补证据失败；失败不等于卖家存在负面事实。"
+    if detail_name is not None or detail_metrics:
+        observations = []
+        if detail_name is not None:
+            observations.append(f"详情公开昵称：{detail_name}")
+        if detail_metrics:
+            observations.append(f"详情公开卖家字段 {len(detail_metrics)} 项")
+        return "；".join(observations) + "；这些观察不能推出个人身份或可信度。"
+    if seller_id is not None:
+        return "详情提供卖家标识，但没有足够公开指标判断卖家性质或可信度。"
+    return None
+
+
+def _coverage_is_partial(
+    job_row: sqlite3.Row,
+    counts: ReportCounts,
+    queries: tuple[QueryCoverage, ...],
+) -> bool:
+    return bool(
+        str(job_row["coverage_state"]) == "partial"
+        or counts.details_succeeded < counts.details_attempted
+        or any(query.coverage != "complete" for query in queries)
+    )
+
+
+def _coverage_conclusion(
+    job_row: sqlite3.Row,
+    counts: ReportCounts,
+    queries: tuple[QueryCoverage, ...],
+) -> str:
+    existing = str(job_row["coverage_conclusion"] or "").strip()
+    if existing:
+        return existing
+    if any(query.coverage != "complete" for query in queries):
+        return "至少一个关键词未自然结束，本报告仅代表已采集到的部分覆盖。"
+    failures = counts.details_attempted - counts.details_succeeded
+    if failures:
+        return f"列表覆盖完整，但共有 {failures} 个候选详情未能形成结构化证据。"
+    return "所有关键词均自然结束，列表与详情覆盖完整。"
+
+
+def _report_warnings(
+    counts: ReportCounts,
+    queries: tuple[QueryCoverage, ...],
+    candidates: tuple[CandidateAnalysis, ...],
+    price_statistics: PriceStatistics,
+) -> tuple[str, ...]:
+    warnings: list[str] = []
+    partial_queries = sum(query.coverage != "complete" for query in queries)
+    if partial_queries:
+        warnings.append(f"有 {partial_queries} 个关键词未形成完整覆盖，不能将报告解释为平台全部商品。")
+    detail_failures = counts.details_attempted - counts.details_succeeded
+    if detail_failures:
+        warnings.append(f"有 {detail_failures} 个候选详情失败，失败项未进入价格样本和排名。")
+    seller_failures = counts.sellers_attempted - counts.sellers_succeeded
+    if seller_failures:
+        warnings.append(f"卖家补证据有 {seller_failures} 个公开主页未成功读取，未据此扣减商品分数。")
+    image_failures = counts.images_attempted - counts.images_succeeded
+    if image_failures:
+        warnings.append(f"图片补证据有 {image_failures} 张未成功净化，未据此扣减商品分数。")
+    noncomparable_prices = sum("price_not_comparable" in candidate.risk_labels for candidate in candidates)
+    if noncomparable_prices:
+        warnings.append(f"有 {noncomparable_prices} 个候选价格为零或不可比较，价格分记为零并要求人工核实。")
+    if price_statistics.sample_size < MINIMUM_PRICE_SAMPLE_SIZE:
+        warnings.append(
+            f"可比较正价样本仅 {price_statistics.sample_size} 个，正价候选统一使用中性价格分且不判断异常低价。"
+        )
+    outliers = sum("price_low_outlier" in candidate.risk_labels for candidate in candidates)
+    if outliers:
+        warnings.append(f"有 {outliers} 个候选低于当前相关候选池 Tukey 下界，需要人工核验而非自动判定捡漏。")
+    if counts.scored_items > REPORT_TOP_CANDIDATE_LIMIT:
+        warnings.append(
+            f"报告仅包含前 {REPORT_TOP_CANDIDATE_LIMIT} 个评分摘要；全部 {counts.scored_items} 个候选需通过分页接口读取。"
+        )
+    return tuple(warnings)
+
+
+def _collection_window(
+    connection: sqlite3.Connection,
+    job_row: sqlite3.Row,
+) -> tuple[datetime, datetime]:
+    started = _parse_optional_time(job_row["started_at"]) or _parse_time(str(job_row["created_at"]))
+    rows = connection.execute(
+        """
+        SELECT fetched_at AS observed_at FROM search_page page
+        JOIN query_variant query ON query.query_id = page.query_id WHERE query.job_id = ?
+        UNION ALL SELECT finished_at FROM query_variant WHERE job_id = ? AND finished_at IS NOT NULL
+        UNION ALL SELECT collected_at FROM item_detail WHERE job_id = ?
+        UNION ALL SELECT finished_at FROM detail_attempt WHERE job_id = ? AND finished_at IS NOT NULL
+        UNION ALL SELECT updated_at FROM candidate_enrichment WHERE job_id = ?
+        UNION ALL SELECT collected_at FROM seller_snapshot WHERE job_id = ?
+        UNION ALL SELECT finished_at FROM seller_attempt WHERE job_id = ? AND finished_at IS NOT NULL
+        UNION ALL SELECT collected_at FROM item_image WHERE job_id = ?
+        """,
+        (str(job_row["job_id"]),) * 8,
+    )
+    observed = tuple(_parse_time(str(row["observed_at"])) for row in rows if row["observed_at"] is not None)
+    return started, max(observed, default=started)
+
+
+def _success_rate(succeeded: int, attempted: int) -> float | None:
+    return None if attempted == 0 else succeeded / attempted
+
+
+def _json_object(value: object) -> dict[str, object]:
+    if value is None:
+        return {}
+    try:
+        parsed = cast(object, json.loads(str(value)))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    mapping = _mapping(parsed)
+    return {} if mapping is None else dict(mapping)
+
+
+def _mapping(value: object | None) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    mapping = cast(Mapping[object, object], value)
+    if not all(isinstance(key, str) for key in mapping):
+        return None
+    return cast(Mapping[str, object], mapping)
+
+
+def _optional_text(value: object | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _canonical_json(value: Mapping[str, object]) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _validate_identifier(value: object, label: str) -> str:
+    if not isinstance(value, str):
+        raise AnalysisInputError(f"{label}必须是字符串。")
+    stripped = value.strip()
+    if not stripped or len(stripped) > 128 or any(ord(character) < 32 for character in stripped):
+        raise AnalysisInputError(f"{label}无效。")
+    return stripped
+
+
+def _ensure_utc(value: datetime | None) -> datetime:
+    current = datetime.now(UTC) if value is None else value
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise AnalysisInputError("时间必须包含时区。")
+    return current.astimezone(UTC)
+
+
+def _format_time(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
+def _parse_time(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+    except ValueError:
+        raise AnalysisPersistenceError("数据库包含无效时间。") from None
+
+
+def _parse_optional_time(value: object | None) -> datetime | None:
+    return None if value is None else _parse_time(str(value))
