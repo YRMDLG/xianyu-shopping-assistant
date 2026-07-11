@@ -1139,6 +1139,104 @@ class SafetyRepository:
                 "风险暂停已持久化，但领域失败检查点未能同步，当前进程已停止平台外呼。"
             )
 
+    def trip_passive_http_risk(
+        self,
+        job_id: str,
+        signal: RiskSignal,
+        *,
+        expected_job_revision: int,
+        worker_fence: WorkerFenceIdentity,
+        failure_checkpoint: Callable[[sqlite3.Connection], None] | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """持久暂停不占导航预算的静态资源 403/429，并收敛当前本地检查点。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(job_id, "任务 ID")
+        _validate_risk_signal(signal)
+        if signal.kind not in {RiskKind.HTTP_403, RiskKind.HTTP_429}:
+            raise SafetyInputError("静态资源只能提交 403 或 429 风险信号。")
+        self._process_risk_paused = True
+        timestamp = _format_time(current_time)
+        checkpoint_failed = False
+        with self._trip_failure_guard(), self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            risk = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
+            job = self._connection.execute(
+                "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if risk is None or job is None:
+                raise SafetyStorageError("静态资源风险缺少持久安全状态。")
+
+            risk_cursor = self._connection.execute(
+                """
+                UPDATE risk_state
+                SET paused = 1, reason_code = ?, detected_at = ?, cleared_at = NULL,
+                    clear_confirmation = NULL, updated_at = ?
+                WHERE singleton_id = 1 AND paused = 0
+                """,
+                (signal.kind.value, timestamp, timestamp),
+            )
+            if risk_cursor.rowcount == 1:
+                self._connection.execute(
+                    """
+                    INSERT INTO risk_event(job_id, event_kind, detected_at, safe_details_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        signal.kind.value,
+                        timestamp,
+                        _safe_signal_json("image", signal),
+                    ),
+                )
+
+            checkpoint_allowed = bool(
+                not bool(job["cancel_requested"])
+                and int(job["revision"]) == expected_job_revision
+                and TaskState(str(job["state"])) is TaskState.ENRICHING
+            )
+            if checkpoint_allowed and failure_checkpoint is not None:
+                self._connection.execute("SAVEPOINT passive_risk_failure_checkpoint")
+                try:
+                    failure_checkpoint(self._connection)
+                    self._assert_worker_lease(worker_fence, current_time)
+                except WorkerLeaseLostError:
+                    self._connection.execute("ROLLBACK TO SAVEPOINT passive_risk_failure_checkpoint")
+                    self._connection.execute("RELEASE SAVEPOINT passive_risk_failure_checkpoint")
+                    raise
+                except Exception:
+                    self._connection.execute("ROLLBACK TO SAVEPOINT passive_risk_failure_checkpoint")
+                    self._connection.execute("RELEASE SAVEPOINT passive_risk_failure_checkpoint")
+                    checkpoint_failed = True
+                else:
+                    self._connection.execute("RELEASE SAVEPOINT passive_risk_failure_checkpoint")
+
+            placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
+            pausable_values = tuple(state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str))
+            self._connection.execute(
+                f"""
+                UPDATE research_job
+                SET blocked_from_state = CASE
+                        WHEN state = 'waiting_budget' THEN blocked_from_state ELSE state
+                    END,
+                    state = 'paused_risk',
+                    pause_reason = '静态图片返回平台风险状态，已停止全部平台外呼。',
+                    resume_at = CASE WHEN state = 'waiting_budget' THEN resume_at ELSE NULL END,
+                    coverage_state = CASE
+                        WHEN coverage_state = 'not_started' THEN coverage_state ELSE 'partial'
+                    END,
+                    coverage_conclusion = '图片 CDN 风险导致当前覆盖不完整。',
+                    updated_at = ?, started_at = COALESCE(started_at, ?),
+                    revision = revision + 1
+                WHERE state IN ({placeholders})
+                """,
+                (timestamp, timestamp, *pausable_values),
+            )
+        if checkpoint_failed:
+            self._process_latch.trip()
+            raise SafetyStorageError("静态资源风险暂停已持久化，但图片失败检查点未能同步，当前进程已停止外呼。")
+
     def begin_login_call(
         self,
         operation_id: str,

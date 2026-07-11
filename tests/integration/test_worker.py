@@ -975,6 +975,7 @@ def test_quarantine_blocks_research_and_login_until_exact_boundary(
     safety.cancel_without_call(
         "allowed-at-quarantine-boundary",
         worker_fence=second.fence,
+        now=quarantine_until,
     )
     safety.begin_login_call("login-at-quarantine-boundary", now=quarantine_until)
     safety.abort_login_call("login-at-quarantine-boundary")

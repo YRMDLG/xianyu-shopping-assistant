@@ -226,9 +226,9 @@
 | 完成时间 | 2026-07-11 13:22:52 |
 | 备注 | 不注册 Windows 服务、不自启动；正式 Quick-check 28 passed，Action 2.5 回归 117 passed，全量 161 passed，Ruff 与定向严格 Pyright 通过。SQLite 租约 45 秒、10 秒心跳与单调 fencing token 覆盖 reserve/authorize/checkpoint/风险/失败/取消；同 owner 也不能复用未过期租约。接管在同一事务收敛 reserved、未知 platform_called 与中断登录，后两者持久隔离 240 秒；已提交详情/卖家 checkpoint 不降级、不重放。长步骤独立心跳、空闲 supervisor、取消清理、扫码 240 秒边界、预算精确恢复、旧 worker 六类 mutation 和推进时钟均有双连接回归；最终只读安全审计未发现 P1/P2。真实 Windows 硬崩溃与断电仍由后续离线 E2E/安装验收覆盖 |
 
-## Phase 3: 分层采集、分析与导出 [⭕]
+## Phase 3: 分层采集、分析与导出 [🚧]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 实现先全列表、后全相关详情、再短名单证据的保守采集链路
 
 ### Action 3.1: 实现搜索响应解析与安全翻页 [✅]
@@ -273,19 +273,19 @@
 | 完成时间 | 2026-07-11 17:38:53 |
 | 备注 | 所有平台 I/O 全局串行，每步最多一次导航；实施审计补入严格请求条件恢复、预算事件与详情尝试事务钩子、默认登录 fail-closed、真实 worker 预算到期续跑及注入时钟。首次正式 Quick-check 因 `Protocol` 导入模块错误在测试收集阶段失败，保留重试 1/3；最终 Quick-check 22 passed，安全/仓库/worker/collector 联动 124 passed，全量 259 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描均通过。列表全部结束后才分类和采详情，原始关键词顺序、跨词去重、逐页/逐项断点、已知失败与未知结果分离、风险 hook 失败仍持久暂停、取消在 reserve 前后及平台返回各阶段的原子收敛均有回归；两轮最终只读复审未发现 P1/P2 |
 
-### Action 3.4: 实现短名单卖家与图片补证据 [⭕]
+### Action 3.4: 实现短名单卖家与图片补证据 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.3 |
 | 描述 | 前 20 项按唯一卖家补首屏公开画像，前 10 项每项最多 5 图；校验来源、MIME、大小并清元数据 |
-| 涉及文件 | `src/xianyu_shopping_assistant/enrichment.py` `tests/unit/test_enrichment.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/enrichment.py` `src/xianyu_shopping_assistant/safety.py` `tests/unit/test_enrichment.py` `tests/unit/test_safety.py` `tests/integration/test_worker.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_enrichment.py -q` |
 | 验证预期 | 数量和域名硬限制生效，同卖家只访问一次，恶意图片与重定向被拒绝 |
 | 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 不遍历卖家全部历史商品或评价 |
+| 完成时间 | 2026-07-11 18:53:55 |
+| 备注 | 不遍历卖家全部历史商品或评价。正式 Quick-check 首次通过，最终 58 passed；全量 320 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描通过。实现 20/10/5 硬限制、原子幂等短名单、唯一卖家预算导航、Usagi 固定 `module/base/ylzTags/tabs` 首屏结构、全显式卖家 ID 绑定、worker 阶段分发、图片固定域名与目录、无代理/认证/重定向、HTTP identity/raw 流式双 5 MiB 限制、总超时、Pillow 格式/帧数/像素验证、1600 像素统一 JPEG 去元数据及内容寻址写入。静态图片 403/429 通过被动风险入口原子失败当前图片并持久 `paused_risk`；旧 fence、重复风险和失败检查点 fail-closed 均有回归。补充修复 worker 隔离边界测试遗漏固定时钟；两轮最终只读审查未发现剩余 P1/P2 |
 
 ### Action 3.5: 实现市场统计、透明评分与报告 [⭕]
 
@@ -299,7 +299,7 @@
 | 验证预期 | 所有分数可追溯到真实字段，低价异常不会自动成为最佳，报告包含覆盖和失败计数 |
 | 重试次数 | 0/3 |
 | 完成时间 | - |
-| 备注 | 分数仅用于排序，最终判断由当前 Codex 完成 |
+| 备注 | 分数仅用于排序，最终判断由当前 Codex 完成；必须覆盖卖家平台调用后硬崩溃形成终态 `partial` 时的报告可达性，不能只从 `enriching` 状态 finalizer 生成报告 |
 
 ### Action 3.6: 实现固定目录 JSONL/安全 CSV 导出 [⭕]
 

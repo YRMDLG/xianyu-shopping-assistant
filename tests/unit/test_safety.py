@@ -43,6 +43,7 @@ from xianyu_shopping_assistant.safety import (
     SafetyInputError,
     SafetyRepository,
     SafetyStorageError,
+    WorkerLeaseLostError,
     classify_risk,
     extract_known_business_codes,
     login_route_from_url,
@@ -124,6 +125,98 @@ def _create_domain_hook_audit_table(connection: sqlite3.Connection) -> None:
         ) STRICT
         """
     )
+
+
+def test_passive_http_risk_rejects_stale_worker_without_database_mutation(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 0, tzinfo=UTC)
+    stale = WorkerLeaseRepository(connection).acquire_or_takeover("worker-stale", now=now).fence
+    job = _create_active_job(connection, "静态风险旧 fence", now=now, state=TaskState.ENRICHING)
+    WorkerLeaseRepository(connection).acquire_or_takeover(
+        "worker-current",
+        now=now + timedelta(seconds=46),
+    )
+    revision_before = ResearchRepository(connection).get_job(job.job_id)
+    assert revision_before is not None
+
+    with pytest.raises(WorkerLeaseLostError):
+        SafetyRepository(connection).trip_passive_http_risk(
+            job.job_id,
+            RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+            expected_job_revision=job.revision,
+            worker_fence=stale,
+            now=now + timedelta(seconds=46),
+        )
+
+    unchanged = ResearchRepository(connection).get_job(job.job_id)
+    assert unchanged is not None and unchanged.revision == revision_before.revision
+    assert unchanged.state is TaskState.ENRICHING
+    assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 0
+
+
+def test_passive_http_risk_is_idempotent_after_pause(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 0, tzinfo=UTC)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-passive", now=now).fence
+    job = _create_active_job(connection, "静态风险幂等", now=now, state=TaskState.ENRICHING)
+    safety = SafetyRepository(connection)
+    signal = RiskSignal(kind=RiskKind.HTTP_403, http_status=403)
+
+    safety.trip_passive_http_risk(
+        job.job_id,
+        signal,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
+    first = ResearchRepository(connection).get_job(job.job_id)
+    assert first is not None and first.state is TaskState.PAUSED_RISK
+    safety.trip_passive_http_risk(
+        job.job_id,
+        signal,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now + timedelta(seconds=1),
+    )
+
+    repeated = ResearchRepository(connection).get_job(job.job_id)
+    assert repeated is not None and repeated.revision == first.revision
+    assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 1
+
+
+def test_passive_http_risk_keeps_pause_when_failure_checkpoint_raises(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 0, tzinfo=UTC)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-passive-fail", now=now).fence
+    job = _create_active_job(connection, "静态风险检查点失败", now=now, state=TaskState.ENRICHING)
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+
+    def fail_checkpoint(_connection: sqlite3.Connection) -> None:
+        raise RuntimeError("模拟图片检查点失败")
+
+    with pytest.raises(SafetyStorageError):
+        safety.trip_passive_http_risk(
+            job.job_id,
+            RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+            expected_job_revision=job.revision,
+            worker_fence=fence,
+            failure_checkpoint=fail_checkpoint,
+            now=now,
+        )
+
+    paused = ResearchRepository(connection).get_job(job.job_id)
+    assert paused is not None and paused.state is TaskState.PAUSED_RISK
+    assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 1
+    assert process_latch.failed is True
 
 
 @pytest.mark.parametrize(
