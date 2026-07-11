@@ -1,0 +1,960 @@
+{
+  "schema_version": 1,
+  "scenarios": {
+    "market": {
+      "request": {
+        "original_keyword": "小米7sPRO12+256",
+        "alias_keyword": "小米 7S Pro 12+256",
+        "exclude_terms": [
+          "配件",
+          "求购",
+          "维修",
+          "租赁"
+        ]
+      },
+      "keywords": [
+        {
+          "position": 1,
+          "keyword": "小米7sPRO12+256"
+        },
+        {
+          "position": 2,
+          "keyword": "小米 7S Pro 12+256"
+        }
+      ],
+      "restart_after_platform_calls": 2,
+      "search_pages": [
+        {
+          "keyword": "小米7sPRO12+256",
+          "page_number": 1,
+          "cursor": null,
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "m7-alpha",
+                  "title": "小米7sPRO12+256 自用平板，原盒包装齐全",
+                  "price": "1688",
+                  "oriPrice": "2299",
+                  "region": "杭州",
+                  "thumbnail_url": "https://gw.alicdn.com/fixture/m7-alpha-list.jpg"
+                },
+                {
+                  "itemId": "m7-accessory",
+                  "title": "适用于小米7sPRO12+256 的保护壳和钢化膜",
+                  "price": "68",
+                  "oriPrice": "99",
+                  "region": "广州",
+                  "thumbnail_url": "https://gw.alicdn.com/fixture/m7-accessory-list.jpg"
+                },
+                {
+                  "itemId": "m7-ambiguous",
+                  "title": "小米平板 12+256 自用，具体型号见详情",
+                  "price": "1420",
+                  "oriPrice": "2299",
+                  "region": "苏州",
+                  "thumbnail_url": "https://gw.alicdn.com/fixture/m7-ambiguous-list.jpg"
+                }
+              ],
+              "nextCursor": "market-original-page-2",
+              "hasMore": true,
+              "totalCount": 8
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "keyword": "小米7sPRO12+256",
+          "page_number": 2,
+          "cursor": "market-original-page-2",
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "m7-beta",
+                  "title": "小米7sPRO12+256 一手自用，无拆无修",
+                  "price": "1499",
+                  "oriPrice": "2299",
+                  "region": "南京",
+                  "thumbnail_url": "https://img.alicdn.com/fixture/m7-beta-list.jpg"
+                },
+                {
+                  "itemId": "m7-wanted",
+                  "title": "求购 小米7sPRO12+256，预算合适可秒收",
+                  "price": "1200",
+                  "region": "北京",
+                  "thumbnail_url": "https://img.alicdn.com/fixture/m7-wanted-list.jpg"
+                },
+                {
+                  "itemId": "m7-shared",
+                  "title": "小米 7S Pro 12+256 平板本体，送原装键盘",
+                  "price": "1580",
+                  "oriPrice": "2299",
+                  "region": "上海",
+                  "thumbnail_url": "https://img.alicdn.com/fixture/m7-shared-list.jpg"
+                }
+              ],
+              "nextCursor": "market-original-page-3",
+              "hasMore": true,
+              "totalCount": 8
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "keyword": "小米7sPRO12+256",
+          "page_number": 3,
+          "cursor": "market-original-page-3",
+          "network_payload": null,
+          "dom_payload": {
+            "items": [
+              {
+                "item_id": "m7-gamma",
+                "title": "小米7sPRO12+256 自用出售，屏幕完好",
+                "price_cents": 136900,
+                "original_price_cents": 229900,
+                "region": "成都",
+                "thumbnail_url": "https://g-search1.alicdn.com/fixture/m7-gamma-list.jpg"
+              },
+              {
+                "item_id": "m7-rental",
+                "title": "小米7sPRO12+256 出租，支持按天租赁",
+                "price_cents": 3000,
+                "original_price_cents": null,
+                "region": "深圳",
+                "thumbnail_url": "https://g-search1.alicdn.com/fixture/m7-rental-list.jpg"
+              }
+            ],
+            "next_cursor": null,
+            "has_more": false,
+            "platform_item_count": 8,
+            "page_number": 3
+          },
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "keyword": "小米 7S Pro 12+256",
+          "page_number": 1,
+          "cursor": null,
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "m7-shared",
+                  "title": "小米 7S Pro 12+256 平板本体，送原装键盘",
+                  "price": "1580",
+                  "oriPrice": "2299",
+                  "region": "上海",
+                  "thumbnail_url": "https://img.alicdn.com/fixture/m7-shared-list.jpg"
+                },
+                {
+                  "itemId": "m7-delta",
+                  "title": "小米 7S Pro 12+256 个人自用，包装齐全",
+                  "price": "1399",
+                  "oriPrice": "2299",
+                  "region": "武汉",
+                  "thumbnail_url": "https://gw.alicdn.com/fixture/m7-delta-list.jpg"
+                },
+                {
+                  "itemId": "m7-repair",
+                  "title": "小米7sPRO12+256 专业维修服务",
+                  "price": "199",
+                  "region": "东莞",
+                  "thumbnail_url": "https://gw.alicdn.com/fixture/m7-repair-list.jpg"
+                }
+              ],
+              "nextCursor": "market-alias-page-2",
+              "hasMore": true,
+              "totalCount": 5
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "keyword": "小米 7S Pro 12+256",
+          "page_number": 2,
+          "cursor": "market-alias-page-2",
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "m7-alpha",
+                  "title": "小米7sPRO12+256 自用平板，原盒包装齐全",
+                  "price": "1688",
+                  "oriPrice": "2299",
+                  "region": "杭州",
+                  "thumbnail_url": "https://gw.alicdn.com/fixture/m7-alpha-list.jpg"
+                },
+                {
+                  "itemId": "m7-epsilon",
+                  "title": "小米 7S Pro 12+256 九五新，购机凭证在",
+                  "price": "1799",
+                  "oriPrice": "2299",
+                  "region": "天津",
+                  "thumbnail_url": "https://g-search1.alicdn.com/fixture/m7-epsilon-list.jpg"
+                }
+              ],
+              "hasMore": false,
+              "totalCount": 5
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        }
+      ],
+      "details": [
+        {
+          "item_id": "m7-alpha",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "m7-alpha",
+                "title": "小米 7S Pro 12+256 自用平板",
+                "desc": "本人一手自用，屏幕无明显划痕，触控、扬声器、充电和电池功能正常，从未拆修或进水，带原盒、充电器和购机凭证。",
+                "soldPrice": "1688",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-10T08:30:00+08:00",
+                "wantCnt": "18",
+                "collectCnt": 9,
+                "browseCnt": 321,
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "95 新"
+                  }
+                ],
+                "imageInfos": [
+                  {
+                    "url": "https://gw.alicdn.com/fixture/m7-alpha-1.jpg"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "seller-alpha",
+                "nick": "公开卖家甲",
+                "publishCity": "杭州",
+                "replyRatio24h": "96%",
+                "userRegDay": 1800
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "item_id": "m7-ambiguous",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "m7-ambiguous",
+                "title": "小米 7S Pro 12+256 自用平板",
+                "desc": "详情确认型号为 7S Pro 12+256，日常轻度使用，屏幕触控和充电正常，边框有一处轻微磕碰，无拆修，只有机器和充电器。",
+                "soldPrice": "1420",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-09T18:20:00+08:00",
+                "wantCnt": 25,
+                "collectCnt": 11,
+                "browseCnt": 488,
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "9 成新"
+                  }
+                ],
+                "imageInfos": [
+                  {
+                    "url": "https://img.alicdn.com/fixture/m7-ambiguous-1.jpg"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "seller-ambiguous",
+                "nick": "公开卖家乙",
+                "publishCity": "苏州",
+                "replyRatio24h": "90%",
+                "userRegDay": 900
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "item_id": "m7-beta",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "m7-beta",
+                "title": "小米 7S Pro 12+256 一手自用",
+                "desc": "个人一手购买，屏幕和机身保护良好，触控、网络、声音、电池及充电均正常，无拆无修无进水，带充电器和包装。",
+                "soldPrice": "1499",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-11T07:10:00+08:00",
+                "wantCnt": 31,
+                "collectCnt": 14,
+                "browseCnt": 520,
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "95 新"
+                  }
+                ],
+                "imageInfos": [
+                  {
+                    "url": "https://g-search1.alicdn.com/fixture/m7-beta-1.jpg"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "seller-beta",
+                "nick": "公开卖家丙",
+                "publishCity": "南京",
+                "replyRatio24h": "98%",
+                "userRegDay": 2300
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "item_id": "m7-shared",
+          "network_payload": null,
+          "dom_payload": {
+            "item_id": "m7-shared",
+            "title": "小米 7S Pro 12+256 平板本体",
+            "price_cents": 158000,
+            "original_price_cents": 229900,
+            "description": "个人自用平板，外观有正常使用痕迹，屏幕显示和触控正常，电池、充电与扬声器正常，无拆修，附原装键盘和包装。",
+            "condition_text": "9 成新",
+            "published_at": "2026-07-08T12:00:00+08:00",
+            "interaction_metrics": {
+              "view_count": 260,
+              "want_count": 16,
+              "collect_count": 7
+            },
+            "image_urls": [
+              "https://gw.alicdn.com/fixture/m7-shared-1.jpg"
+            ],
+            "seller": {
+              "seller_id": "seller-shared",
+              "display_name": "公开卖家丁",
+              "public_metrics": {
+                "credit_level": "良好",
+                "verified": false,
+                "sold_count": 12
+              }
+            }
+          },
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "item_id": "m7-gamma",
+          "error": "runtime"
+        },
+        {
+          "item_id": "m7-delta",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "m7-delta",
+                "title": "小米 7S Pro 12+256 个人自用",
+                "desc": "自用机器，屏幕有两道浅划痕但不影响显示和触控，电池与充电功能正常，没有拆修或进水，包装和购买记录齐全。",
+                "soldPrice": "1399",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-10T15:40:00+08:00",
+                "wantCnt": 42,
+                "collectCnt": 19,
+                "browseCnt": 680,
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "9 成新"
+                  }
+                ],
+                "imageInfos": [
+                  {
+                    "url": "https://img.alicdn.com/fixture/m7-delta-1.jpg"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "seller-delta",
+                "nick": "公开卖家戊",
+                "publishCity": "武汉",
+                "replyRatio24h": "93%",
+                "userRegDay": 1250
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "item_id": "m7-epsilon",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "m7-epsilon",
+                "title": "小米 7S Pro 12+256 九五新",
+                "desc": "购机后使用次数较少，屏幕、边框和后盖保存良好，触控、网络、电池及充电功能正常，无拆无修，原盒配件和购机凭证都在。",
+                "soldPrice": "1799",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-11T09:05:00+08:00",
+                "wantCnt": 12,
+                "collectCnt": 6,
+                "browseCnt": 190,
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "95 新"
+                  }
+                ],
+                "imageInfos": [
+                  {
+                    "url": "https://g-search1.alicdn.com/fixture/m7-epsilon-1.jpg"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "seller-epsilon",
+                "nick": "公开卖家己",
+                "publishCity": "天津",
+                "replyRatio24h": "95%",
+                "userRegDay": 1500
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        }
+      ],
+      "seller_profiles": [
+        {
+          "seller_id": "seller-alpha",
+          "final_url": "https://www.goofish.com/personal?userId=seller-alpha",
+          "network_payload": {
+            "data": {
+              "userDO": {
+                "userId": "seller-alpha",
+                "nick": "公开卖家甲",
+                "creditLevel": "极好",
+                "itemCount": 8,
+                "ratingCount": 26,
+                "followerCount": 4,
+                "verified": true
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "seller_id": "seller-ambiguous",
+          "final_url": "https://www.goofish.com/personal?userId=seller-ambiguous",
+          "network_payload": {
+            "data": {
+              "userDO": {
+                "userId": "seller-ambiguous",
+                "nick": "公开卖家乙",
+                "creditLevel": "良好",
+                "itemCount": 16,
+                "ratingCount": 33,
+                "followerCount": 7,
+                "verified": false
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "seller_id": "seller-beta",
+          "final_url": "https://www.goofish.com/personal?userId=seller-beta",
+          "network_payload": {
+            "data": {
+              "userDO": {
+                "userId": "seller-beta",
+                "nick": "公开卖家丙",
+                "creditLevel": "极好",
+                "itemCount": 5,
+                "ratingCount": 41,
+                "followerCount": 11,
+                "verified": true
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "seller_id": "seller-shared",
+          "final_url": "https://www.goofish.com/personal?userId=seller-shared",
+          "network_payload": {
+            "data": {
+              "userDO": {
+                "userId": "seller-shared",
+                "nick": "公开卖家丁",
+                "creditLevel": "良好",
+                "itemCount": 12,
+                "ratingCount": 18,
+                "followerCount": 3,
+                "verified": false
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "seller_id": "seller-delta",
+          "final_url": "https://www.goofish.com/personal?userId=seller-delta",
+          "network_payload": {
+            "data": {
+              "userDO": {
+                "userId": "seller-delta",
+                "nick": "公开卖家戊",
+                "creditLevel": "极好",
+                "itemCount": 7,
+                "ratingCount": 29,
+                "followerCount": 5,
+                "verified": true
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "seller_id": "seller-epsilon",
+          "final_url": "https://www.goofish.com/personal?userId=seller-epsilon",
+          "network_payload": {
+            "data": {
+              "userDO": {
+                "userId": "seller-epsilon",
+                "nick": "公开卖家己",
+                "creditLevel": "极好",
+                "itemCount": 3,
+                "ratingCount": 17,
+                "followerCount": 2,
+                "verified": true
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        }
+      ],
+      "images": {
+        "https://gw.alicdn.com/fixture/m7-alpha-1.jpg": {
+          "status_code": 200,
+          "final_url": "https://gw.alicdn.com/fixture/m7-alpha-1.jpg",
+          "content_type": "image/jpeg",
+          "width": 320,
+          "height": 180,
+          "color_rgb": [
+            36,
+            96,
+            160
+          ]
+        },
+        "https://img.alicdn.com/fixture/m7-ambiguous-1.jpg": {
+          "status_code": 200,
+          "final_url": "https://img.alicdn.com/fixture/m7-ambiguous-1.jpg",
+          "content_type": "image/jpeg",
+          "width": 320,
+          "height": 180,
+          "color_rgb": [
+            96,
+            72,
+            144
+          ]
+        },
+        "https://g-search1.alicdn.com/fixture/m7-beta-1.jpg": {
+          "status_code": 200,
+          "final_url": "https://g-search1.alicdn.com/fixture/m7-beta-1.jpg",
+          "content_type": "image/jpeg",
+          "width": 320,
+          "height": 180,
+          "color_rgb": [
+            42,
+            132,
+            92
+          ]
+        },
+        "https://gw.alicdn.com/fixture/m7-shared-1.jpg": {
+          "status_code": 200,
+          "final_url": "https://gw.alicdn.com/fixture/m7-shared-1.jpg",
+          "content_type": "image/jpeg",
+          "width": 320,
+          "height": 180,
+          "color_rgb": [
+            150,
+            98,
+            38
+          ]
+        },
+        "https://img.alicdn.com/fixture/m7-delta-1.jpg": {
+          "status_code": 200,
+          "final_url": "https://img.alicdn.com/fixture/m7-delta-1.jpg",
+          "content_type": "image/jpeg",
+          "width": 320,
+          "height": 180,
+          "color_rgb": [
+            48,
+            118,
+            142
+          ]
+        },
+        "https://g-search1.alicdn.com/fixture/m7-epsilon-1.jpg": {
+          "status_code": 200,
+          "final_url": "https://g-search1.alicdn.com/fixture/m7-epsilon-1.jpg",
+          "content_type": "image/jpeg",
+          "width": 320,
+          "height": 180,
+          "color_rgb": [
+            124,
+            82,
+            112
+          ]
+        }
+      },
+      "expected": {
+        "target_model": "小米7spro",
+        "search_calls": 5,
+        "raw_items": 13,
+        "unique_items": 11,
+        "relevant_items": 6,
+        "uncertain_items": 1,
+        "excluded_items": 4,
+        "details_attempted": 7,
+        "details_succeeded": 6,
+        "details_failed": 1,
+        "scored_items": 6,
+        "coverage_state": "partial",
+        "all_item_ids": [
+          "m7-alpha",
+          "m7-accessory",
+          "m7-ambiguous",
+          "m7-beta",
+          "m7-wanted",
+          "m7-shared",
+          "m7-gamma",
+          "m7-rental",
+          "m7-delta",
+          "m7-repair",
+          "m7-epsilon"
+        ],
+        "ranked_item_ids": [
+          "m7-epsilon",
+          "m7-alpha",
+          "m7-shared",
+          "m7-delta",
+          "m7-beta",
+          "m7-ambiguous"
+        ],
+        "shortlist_item_ids": [
+          "m7-epsilon",
+          "m7-alpha",
+          "m7-shared"
+        ],
+        "seller_ids": [
+          "seller-epsilon",
+          "seller-alpha",
+          "seller-shared"
+        ],
+        "image_urls": [
+          "https://g-search1.alicdn.com/fixture/m7-epsilon-1.jpg",
+          "https://gw.alicdn.com/fixture/m7-alpha-1.jpg"
+        ],
+        "query_summaries": [
+          {
+            "keyword": "小米7sPRO12+256",
+            "pages": 3,
+            "raw_items": 8,
+            "unique_items": 8,
+            "relevant_items": 4,
+            "stop_reason": "natural_end",
+            "coverage": "partial"
+          },
+          {
+            "keyword": "小米 7S Pro 12+256",
+            "pages": 2,
+            "raw_items": 5,
+            "unique_items": 5,
+            "relevant_items": 4,
+            "stop_reason": "natural_end",
+            "coverage": "complete"
+          }
+        ],
+        "cross_keyword_duplicates": [
+          "m7-alpha",
+          "m7-shared"
+        ],
+        "excluded_item_ids": [
+          "m7-accessory",
+          "m7-wanted",
+          "m7-rental",
+          "m7-repair"
+        ],
+        "failed_detail_item_ids": [
+          "m7-gamma"
+        ]
+      }
+    },
+    "duplicate": {
+      "request": {
+        "original_keyword": "小米7sPRO12+256",
+        "alias_keyword": null,
+        "exclude_terms": []
+      },
+      "keywords": [
+        {
+          "position": 1,
+          "keyword": "小米7sPRO12+256"
+        }
+      ],
+      "search_pages": [
+        {
+          "keyword": "小米7sPRO12+256",
+          "page_number": 1,
+          "cursor": null,
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "duplicate-a",
+                  "title": "小米7sPRO12+256 自用平板 A",
+                  "price": "1500",
+                  "region": "杭州"
+                },
+                {
+                  "itemId": "duplicate-b",
+                  "title": "小米7sPRO12+256 自用平板 B",
+                  "price": "1600",
+                  "region": "上海"
+                }
+              ],
+              "nextCursor": "duplicate-page-2",
+              "hasMore": true,
+              "totalCount": 2
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "keyword": "小米7sPRO12+256",
+          "page_number": 2,
+          "cursor": "duplicate-page-2",
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "duplicate-a",
+                  "title": "小米7sPRO12+256 自用平板 A",
+                  "price": "1500",
+                  "region": "杭州"
+                },
+                {
+                  "itemId": "duplicate-b",
+                  "title": "小米7sPRO12+256 自用平板 B",
+                  "price": "1600",
+                  "region": "上海"
+                }
+              ],
+              "nextCursor": "duplicate-page-2",
+              "hasMore": true,
+              "totalCount": 2
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        }
+      ],
+      "details": [
+        {
+          "item_id": "duplicate-a",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "duplicate-a",
+                "title": "小米 7S Pro 12+256 自用平板 A",
+                "desc": "个人自用，屏幕触控、电池和充电功能正常，无拆无修。",
+                "soldPrice": "1500",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-10T08:00:00+08:00",
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "9 成新"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "duplicate-seller-a",
+                "nick": "重复页卖家甲"
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        },
+        {
+          "item_id": "duplicate-b",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "duplicate-b",
+                "title": "小米 7S Pro 12+256 自用平板 B",
+                "desc": "一手自用，外观有正常痕迹，屏幕、触控、声音和充电功能正常，无维修。",
+                "soldPrice": "1600",
+                "originalPrice": "2299",
+                "publishedAt": "2026-07-10T09:00:00+08:00",
+                "itemLabelExtList": [
+                  {
+                    "propertyText": "成色",
+                    "text": "9 成新"
+                  }
+                ]
+              },
+              "sellerDO": {
+                "sellerId": "duplicate-seller-b",
+                "nick": "重复页卖家乙"
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        }
+      ],
+      "seller_profiles": [],
+      "images": {},
+      "expected": {
+        "target_model": "小米7spro",
+        "search_calls": 2,
+        "raw_items": 4,
+        "unique_items": 2,
+        "coverage_state": "partial",
+        "stop_reason": "duplicate_page",
+        "query_summaries": [
+          {
+            "keyword": "小米7sPRO12+256",
+            "pages": 2,
+            "raw_items": 4,
+            "unique_items": 2,
+            "relevant_items": 2,
+            "stop_reason": "duplicate_page",
+            "coverage": "partial"
+          }
+        ]
+      }
+    },
+    "empty": {
+      "request": {
+        "original_keyword": "小米7sPRO12+256",
+        "alias_keyword": null,
+        "exclude_terms": [
+          "配件",
+          "求购",
+          "维修",
+          "租赁"
+        ]
+      },
+      "keywords": [
+        {
+          "position": 1,
+          "keyword": "小米7sPRO12+256"
+        }
+      ],
+      "search_pages": [
+        {
+          "keyword": "小米7sPRO12+256",
+          "page_number": 1,
+          "cursor": null,
+          "network_payload": {
+            "data": {
+              "resultList": [],
+              "emptyPage": true,
+              "hasMore": false,
+              "totalCount": 0
+            }
+          },
+          "dom_payload": null,
+          "evidence": {
+            "http_status": 200
+          }
+        }
+      ],
+      "details": [],
+      "seller_profiles": [],
+      "images": {},
+      "expected": {
+        "target_model": "小米7spro",
+        "search_calls": 1,
+        "raw_items": 0,
+        "unique_items": 0,
+        "details_attempted": 0,
+        "scored_items": 0,
+        "coverage_state": "complete",
+        "stop_reason": "natural_end",
+        "query_summaries": [
+          {
+            "keyword": "小米7sPRO12+256",
+            "pages": 1,
+            "raw_items": 0,
+            "unique_items": 0,
+            "relevant_items": 0,
+            "stop_reason": "natural_end",
+            "coverage": "complete"
+          }
+        ]
+      }
+    }
+  }
+}

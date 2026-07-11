@@ -811,7 +811,7 @@ class ResearchRepository:
         where.append("ri.rowid <= ?")
         parameters = (*base_parameters, anchor)
         order_sql = {
-            "score_desc": "ri.score IS NULL, ri.score DESC, ri.item_id",
+            "score_desc": ("ri.rank_position IS NULL, ri.rank_position, ri.score IS NULL, ri.score DESC, ri.item_id"),
             "price_asc": "compact_price_cents IS NULL, compact_price_cents, ri.item_id",
             "price_desc": "compact_price_cents IS NULL, compact_price_cents DESC, ri.item_id",
         }[order_by]

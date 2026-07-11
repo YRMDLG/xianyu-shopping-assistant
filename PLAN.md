@@ -391,19 +391,19 @@
 | 完成时间 | 2026-07-12 05:02:08 |
 | 备注 | 不手工改写已安装插件缓存。最终正式 Quick-check 62 passed；全量 525 passed，Ruff、Action 涉及文件严格 Pyright、wheel/sdist、官方插件校验、PowerShell 5.1 AST/BOM、差异/敏感/规避实现扫描均通过。MCP 包装器在解释器启动前持共享锁，安装/更新/卸载持独占锁；marketplace 使用 V2 完整性 journal、幂等 commit receipt、ReplaceFileW 部分失败收敛、并发版本/conflict 证据保留和按 Windows 句柄精确 sidecar 清理。更新与卸载可恢复 orphan；Codex 后验要求同 pluginId 唯一记录且以真实 list 状态判定；默认卸载保留数据，Purge 可跨 marketplace 变更及 owner-only 窗口幂等重试。两轮最终只读审计未发现剩余 P1/P2。恢复保证覆盖进程崩溃，不承诺突然断电时的目录元数据持久性。全项目 Pyright 的 29 个既有测试类型问题保持在 Action 4.7 Gate 清零 |
 
-### Action 4.6: 完成离线 E2E 与安全回归 [⭕]
+### Action 4.6: 完成离线 E2E 与安全回归 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.5 |
 | 描述 | 覆盖多页、重复、空结果、DOM 变化、详情失败、重启、取消、登录失效、挑战、403、429 和风险后零外呼 |
-| 涉及文件 | `tests/e2e/test_research_workflow.py` `tests/fixtures/research_scenarios.json` |
+| 涉及文件 | `src/xianyu_shopping_assistant/repository.py` `tests/e2e/test_research_workflow.py` `tests/fixtures/research_scenarios.json` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\e2e\test_research_workflow.py -q` |
 | 验证预期 | 所有离线工作流通过，数据库/报告/导出计数一致，风险后无平台调用 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 离线 fixture 不包含真实 Cookie 或账号数据 |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-07-12 05:57:24 |
+| 备注 | 离线 fixture 不包含真实 Cookie 或账号数据。首次正式 Quick-check 为 5 passed/4 failed，原因是 E2E 风险断言误用了不存在的 `risk_state.reason` 列，已按真实 schema 改为 `reason_code`；第二次审计强化后的 Quick-check 为 10 passed/1 failed，发现 MCP `score_desc` 未遵循分析器持久 `rank_position` 的同分顺序，已统一分页排序。最终正式 Quick-check 11 passed，全量 536 passed，Ruff、格式、Action 文件严格 Pyright、fixture 契约、diff 与敏感扫描均通过。真实双连接工作流覆盖 5 个搜索页、跨词去重、DOM 降级、详情失败、固定评分/短名单/卖家/图片 oracle、报告及 JSONL/CSV；完整列表后重建平台与 worker 不重放，中途重启安全标记 partial 并继续别名；登录失效、挑战、403、429、取消及卖家风控后待处理图片在轮询和重启后均零外呼。两轮最终只读复核未发现剩余 P1/P2 |
 
 ### Action 4.7: 运行发布 Gate 并安装个人插件 [⭕]
 
