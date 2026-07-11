@@ -251,6 +251,39 @@ class ResearchRepository:
         row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
         return None if row is None else _job_from_row(row)
 
+    def get_research_request(self, job_id: str) -> ResearchRequest:
+        """严格恢复创建任务时持久化的规范化研究条件。"""
+        row = self._connection.execute(
+            """
+            SELECT original_keyword, normalized_request_hash, requirement_json
+            FROM research_job WHERE job_id = ?
+            """,
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("研究任务不存在。")
+        request = _request_from_json(
+            str(row["requirement_json"]),
+            expected_original_keyword=str(row["original_keyword"]),
+        )
+        request_hash, canonical_json = _request_identity(request)
+        if (
+            request_hash != str(row["normalized_request_hash"])
+            or canonical_json != str(row["requirement_json"])
+        ):
+            raise RepositoryError("研究任务条件完整性校验失败。")
+        stored_queries = tuple(
+            (int(query["position"]), str(query["keyword"]))
+            for query in self._connection.execute(
+                "SELECT position, keyword FROM query_variant WHERE job_id = ? ORDER BY position",
+                (job_id,),
+            )
+        )
+        expected_queries = tuple(enumerate(request.query_keywords, start=1))
+        if stored_queries != expected_queries:
+            raise RepositoryError("研究任务条件与持久查询关键词不一致。")
+        return request
+
     def get_query_checkpoints(self, job_id: str) -> tuple[QueryCheckpoint, ...]:
         """按原始查询顺序读取全部关键词检查点。"""
         rows = self._connection.execute(
@@ -346,6 +379,41 @@ class ResearchRepository:
                     WHERE job_id = ?
                     """,
                     (timestamp, timestamp, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE query_variant
+                    SET state = 'partial', coverage_state = 'partial', stop_reason = 'cancelled',
+                        started_at = COALESCE(started_at, ?), finished_at = ?, revision = revision + 1
+                    WHERE job_id = ? AND state IN ('pending', 'collecting')
+                    """,
+                    (timestamp, timestamp, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE detail_attempt
+                    SET status = 'cancelled', started_at = COALESCE(started_at, reserved_at),
+                        finished_at = ?, error_code = 'cancelled_before_platform_call'
+                    WHERE job_id = ? AND status IN ('reserved', 'started')
+                      AND budget_event_id IN (
+                          SELECT budget_event_id FROM budget_event
+                          WHERE job_id = ? AND outcome = 'reserved'
+                      )
+                    """,
+                    (timestamp, job_id, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE seller_attempt
+                    SET status = 'cancelled', started_at = COALESCE(started_at, reserved_at),
+                        finished_at = ?, error_code = 'cancelled_before_platform_call'
+                    WHERE job_id = ? AND status IN ('reserved', 'started')
+                      AND budget_event_id IN (
+                          SELECT budget_event_id FROM budget_event
+                          WHERE job_id = ? AND outcome = 'reserved'
+                      )
+                    """,
+                    (timestamp, job_id, job_id),
                 )
                 self._connection.execute(
                     """
@@ -788,6 +856,93 @@ def _request_identity(request: ResearchRequest) -> tuple[str, str]:
     }
     canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode("utf-8")).hexdigest(), canonical
+
+
+def _request_from_json(payload_json: str, *, expected_original_keyword: str) -> ResearchRequest:
+    try:
+        raw_payload: object = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError):
+        raise RepositoryError("研究任务条件不是有效 JSON。") from None
+    if not isinstance(raw_payload, dict):
+        raise RepositoryError("研究任务条件必须是 JSON 对象。")
+    object_mapping = cast(dict[object, object], raw_payload)
+    if not all(isinstance(key, str) for key in object_mapping):
+        raise RepositoryError("研究任务条件包含无效字段名。")
+    payload = cast(dict[str, object], object_mapping)
+    expected_fields = {
+        "version",
+        "original_keyword",
+        "alias_keyword",
+        "requirement",
+        "min_price_cents",
+        "max_price_cents",
+        "region",
+        "condition_terms",
+        "include_terms",
+        "exclude_terms",
+    }
+    if (
+        set(payload) != expected_fields
+        or type(payload.get("version")) is not int
+        or payload["version"] != 1
+    ):
+        raise RepositoryError("研究任务条件版本或字段集合无效。")
+
+    original_keyword = _required_string_field(payload, "original_keyword")
+    if original_keyword != expected_original_keyword:
+        raise RepositoryError("研究任务原始关键词与持久条件不一致。")
+    request = ResearchRequest(
+        original_keyword=original_keyword,
+        alias_keyword=_optional_string_field(payload, "alias_keyword"),
+        requirement=_required_string_field(payload, "requirement", allow_empty=True),
+        min_price_cents=_optional_integer_field(payload, "min_price_cents"),
+        max_price_cents=_optional_integer_field(payload, "max_price_cents"),
+        region=_optional_string_field(payload, "region"),
+        condition_terms=_string_tuple_field(payload, "condition_terms"),
+        include_terms=_string_tuple_field(payload, "include_terms"),
+        exclude_terms=_string_tuple_field(payload, "exclude_terms"),
+    )
+    return request
+
+
+def _required_string_field(
+    payload: dict[str, object],
+    field: str,
+    *,
+    allow_empty: bool = False,
+) -> str:
+    value = payload[field]
+    if not isinstance(value, str) or not allow_empty and not value:
+        raise RepositoryError("研究任务条件包含无效文本字段。")
+    return value
+
+
+def _optional_string_field(payload: dict[str, object], field: str) -> str | None:
+    value = payload[field]
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise RepositoryError("研究任务条件包含无效可选文本字段。")
+    return value
+
+
+def _optional_integer_field(payload: dict[str, object], field: str) -> int | None:
+    value = payload[field]
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise RepositoryError("研究任务条件包含无效价格字段。")
+    return value
+
+
+def _string_tuple_field(payload: dict[str, object], field: str) -> tuple[str, ...]:
+    value = payload[field]
+    if not isinstance(value, list):
+        raise RepositoryError("研究任务条件包含无效词组字段。")
+    raw_values = cast(list[object], value)
+    if not all(isinstance(item, str) and item for item in raw_values):
+        raise RepositoryError("研究任务条件词组必须全部为非空文本。")
+    return tuple(cast(str, item) for item in raw_values)
 
 
 def _job_from_row(row: sqlite3.Row) -> JobRecord:

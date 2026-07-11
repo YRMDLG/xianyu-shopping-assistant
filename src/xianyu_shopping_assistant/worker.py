@@ -811,7 +811,7 @@ class ResearchWorker:
         *,
         now: datetime | None,
     ) -> WorkerRunResult:
-        current_time = _ensure_utc(now)
+        current_time = _ensure_utc(self._clock() if now is None else now)
         self._leases.assert_fence(fence, now=current_time)
         gate_decision = self._leases.prepare_run(fence, now=current_time)
         if not gate_decision.can_run:
@@ -865,7 +865,7 @@ class ResearchWorker:
         heartbeat_time = current_time if now is not None else _ensure_utc(self._clock())
         self._leases.heartbeat(fence, now=heartbeat_time)
         await self._run_step_with_heartbeat(job, fence=fence, now=current_time)
-        completion_time = current_time if now is not None else datetime.now(UTC)
+        completion_time = current_time if now is not None else _ensure_utc(self._clock())
         self._leases.assert_fence(fence, now=completion_time)
         updated = self._jobs.get_job(job.job_id)
         return WorkerRunResult(

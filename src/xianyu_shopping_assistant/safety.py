@@ -464,6 +464,91 @@ class SafetyRepository:
             process_failed_closed=self._process_latch.failed,
         )
 
+    def pause_for_missing_login(
+        self,
+        job_id: str,
+        *,
+        expected_job_revision: int,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """在零平台外呼时因本地登录态缺失暂停全部活动研究任务。"""
+        current_time = _ensure_utc(now)
+        timestamp = _format_time(current_time)
+        _validate_identifier(job_id, "任务 ID")
+        self._raise_if_process_failed_closed()
+        self._process_login_paused = True
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            risk = self._connection.execute(
+                "SELECT paused FROM risk_state WHERE singleton_id = 1"
+            ).fetchone()
+            gate = self._connection.execute(
+                "SELECT * FROM platform_gate WHERE singleton_id = 1"
+            ).fetchone()
+            job = self._connection.execute(
+                "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            inflight = self._connection.execute(
+                "SELECT 1 FROM budget_event WHERE outcome IN ('reserved', 'platform_called') LIMIT 1"
+            ).fetchone()
+            if risk is None or gate is None:
+                raise SafetyStorageError("安全闸门记录缺失，当前进程已停止平台外呼。")
+            if bool(risk["paused"]):
+                self._process_risk_paused = True
+                raise RiskPausedError("平台风险已暂停，doctor 确认前禁止平台外呼。")
+            if gate["active_operation_id"] is not None or inflight is not None:
+                raise PlatformCallBusyError("已有全局平台调用正在处理，不能切换登录暂停。")
+            if (
+                job is None
+                or bool(job["cancel_requested"])
+                or int(job["revision"]) != expected_job_revision
+                or TaskState(str(job["state"])) not in _PAUSABLE_PLATFORM_STATES
+            ):
+                raise SafetyInputError("研究任务状态已变化，不能写入登录暂停。")
+
+            gate_cursor = self._connection.execute(
+                """
+                UPDATE platform_gate
+                SET login_paused = 1, reason_code = 'login_required', detected_at = ?,
+                    cleared_at = NULL, clear_confirmation = NULL, updated_at = ?
+                WHERE singleton_id = 1 AND login_paused = 0
+                """,
+                (timestamp, timestamp),
+            )
+            if gate_cursor.rowcount == 1:
+                self._connection.execute(
+                    """
+                    INSERT INTO risk_event(job_id, event_kind, detected_at, safe_details_json)
+                    VALUES (?, 'login_required', ?, '{}')
+                    """,
+                    (job_id, timestamp),
+                )
+            placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
+            pausable_values = tuple(
+                state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str)
+            )
+            self._connection.execute(
+                f"""
+                UPDATE research_job
+                SET blocked_from_state = CASE
+                        WHEN state = 'waiting_budget' THEN blocked_from_state ELSE state
+                    END,
+                    state = 'paused_login',
+                    pause_reason = '本地没有可用登录态，已暂停等待用户扫码。',
+                    resume_at = CASE WHEN state = 'waiting_budget' THEN resume_at ELSE NULL END,
+                    coverage_state = CASE
+                        WHEN coverage_state = 'not_started' THEN coverage_state ELSE 'partial'
+                    END,
+                    coverage_conclusion = '本地登录态缺失，当前覆盖尚未完成。',
+                    updated_at = ?, started_at = COALESCE(started_at, ?),
+                    revision = revision + 1
+                WHERE state IN ({placeholders})
+                """,
+                (timestamp, timestamp, *pausable_values),
+            )
+
     def reserve(
         self,
         job_id: str,
@@ -472,6 +557,7 @@ class SafetyRepository:
         *,
         expected_job_revision: int,
         worker_fence: WorkerFenceIdentity | None = None,
+        prepare_call: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
     ) -> ReservationDecision:
         """在单个立即事务中检查全部预算并预留一个平台调用。"""
@@ -588,7 +674,7 @@ class SafetyRepository:
                 )
 
             worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
-            self._connection.execute(
+            event_cursor = self._connection.execute(
                 """
                 INSERT INTO budget_event(
                     reservation_id, job_id, navigation_kind, units, reserved_at, outcome,
@@ -605,6 +691,9 @@ class SafetyRepository:
                     fencing_token,
                 ),
             )
+            budget_event_id = event_cursor.lastrowid
+            if budget_event_id is None:
+                raise SafetyStorageError("预算事件缺少数据库标识，当前进程已停止平台外呼。")
             self._acquire_active_operation(
                 reservation_id,
                 kind.value,
@@ -613,6 +702,9 @@ class SafetyRepository:
                 acquired_at=current_time,
                 worker_fence=worker_fence,
             )
+            if prepare_call is not None:
+                with self._trip_failure_guard():
+                    prepare_call(self._connection, budget_event_id)
             return ReservationDecision(
                 status=ReservationStatus.GRANTED,
                 reservation_id=reservation_id,
@@ -709,6 +801,7 @@ class SafetyRepository:
         outcome: CompletionOutcome,
         *,
         worker_fence: WorkerFenceIdentity | None = None,
+        failure_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
     ) -> None:
         """将已授权调用单向结束为 completed 或 failed。"""
@@ -741,6 +834,11 @@ class SafetyRepository:
                 job_id=str(row["job_id"]),
                 worker_fence=worker_fence,
             )
+            if outcome is CompletionOutcome.FAILED and failure_checkpoint is not None:
+                with self._trip_failure_guard():
+                    failure_checkpoint(self._connection, int(row["budget_event_id"]))
+                if worker_fence is not None:
+                    self._assert_worker_lease(worker_fence, current_time)
             self._connection.execute(
                 "UPDATE budget_event SET outcome = ? WHERE reservation_id = ?",
                 (outcome.value, reservation_id),
@@ -757,9 +855,10 @@ class SafetyRepository:
         checkpoint: Callable[[sqlite3.Connection], None],
         *,
         worker_fence: WorkerFenceIdentity,
+        cancelled_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
     ) -> None:
-        """将领域检查点、调用完成账本和活动槽释放原子提交。"""
+        """将成功或用户取消检查点、调用账本和活动槽原子提交。"""
         current_time = _ensure_utc(now)
         _validate_identifier(reservation_id, "预留 ID")
         self._raise_if_process_failed_closed()
@@ -786,9 +885,34 @@ class SafetyRepository:
                 (event["job_id"],),
             ).fetchone()
             kind = NavigationKind(str(event["navigation_kind"]))
+            job_was_cancelled = bool(
+                job is not None
+                and bool(job["cancel_requested"])
+                and TaskState(str(job["state"])) is TaskState.CANCELLED
+            )
+            if job_was_cancelled:
+                if cancelled_checkpoint is None:
+                    raise WorkerLeaseLostError("任务已取消且缺少取消检查点，禁止丢弃平台结果。")
+                cancelled_checkpoint(self._connection, int(event["budget_event_id"]))
+                self._assert_worker_lease(worker_fence, current_time)
+                cursor = self._connection.execute(
+                    """
+                    UPDATE budget_event SET outcome = 'failed'
+                    WHERE reservation_id = ? AND outcome = 'platform_called'
+                      AND worker_owner_id = ? AND worker_fencing_token = ?
+                    """,
+                    (reservation_id, worker_fence.owner_id, worker_fence.fencing_token),
+                )
+                if cursor.rowcount != 1:
+                    raise WorkerLeaseLostError("worker fencing 已变化，禁止提交取消检查点。")
+                self._release_active_operation(
+                    reservation_id,
+                    expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                    worker_fence=worker_fence,
+                )
+                return
             if (
                 job is None
-                or bool(job["cancel_requested"])
                 or int(job["revision"]) != int(event["job_revision"])
                 or TaskState(str(job["state"])) is not _REQUIRED_JOB_STATE[kind]
             ):
@@ -867,6 +991,7 @@ class SafetyRepository:
         signal: RiskSignal,
         *,
         worker_fence: WorkerFenceIdentity | None = None,
+        failure_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
     ) -> None:
         """原子持久化首次暂停、失败当前调用并取消所有未调用预留。"""
@@ -877,6 +1002,7 @@ class SafetyRepository:
         else:
             self._process_risk_paused = True
         timestamp = _format_time(current_time)
+        checkpoint_failed = False
         with self._trip_failure_guard(), self._transaction():
             if worker_fence is None:
                 self._assert_unfenced_research_allowed()
@@ -946,6 +1072,23 @@ class SafetyRepository:
                     ),
                 )
 
+            if failure_checkpoint is not None:
+                self._connection.execute("SAVEPOINT risk_failure_checkpoint")
+                try:
+                    failure_checkpoint(self._connection, int(event["budget_event_id"]))
+                    if worker_fence is not None:
+                        self._assert_worker_lease(worker_fence, current_time)
+                except WorkerLeaseLostError:
+                    self._connection.execute("ROLLBACK TO SAVEPOINT risk_failure_checkpoint")
+                    self._connection.execute("RELEASE SAVEPOINT risk_failure_checkpoint")
+                    raise
+                except Exception:
+                    self._connection.execute("ROLLBACK TO SAVEPOINT risk_failure_checkpoint")
+                    self._connection.execute("RELEASE SAVEPOINT risk_failure_checkpoint")
+                    checkpoint_failed = True
+                else:
+                    self._connection.execute("RELEASE SAVEPOINT risk_failure_checkpoint")
+
             self._connection.execute(
                 """
                 UPDATE budget_event SET outcome = 'failed'
@@ -989,6 +1132,11 @@ class SafetyRepository:
                     timestamp,
                     *pausable_values,
                 ),
+            )
+        if checkpoint_failed:
+            self._process_latch.trip()
+            raise SafetyStorageError(
+                "风险暂停已持久化，但领域失败检查点未能同步，当前进程已停止平台外呼。"
             )
 
     def begin_login_call(
@@ -1198,6 +1346,7 @@ class SafetyRepository:
         *,
         login: bool,
         worker_fence: WorkerFenceIdentity | None = None,
+        failure_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
     ) -> None:
         """收敛畸形传输结果并不可逆关闭当前进程的平台执行器。"""
@@ -1236,6 +1385,11 @@ class SafetyRepository:
                         job_id=str(event["job_id"]),
                         worker_fence=worker_fence,
                     )
+                    if failure_checkpoint is not None:
+                        with self._trip_failure_guard():
+                            failure_checkpoint(self._connection, int(event["budget_event_id"]))
+                        if worker_fence is not None:
+                            self._assert_worker_lease(worker_fence, current_time)
                     self._connection.execute(
                         """
                         UPDATE budget_event SET outcome = 'failed'
@@ -1767,6 +1921,9 @@ class GuardedPlatformNavigator:
         operation_key: str,
         operation: Callable[[], Awaitable[NavigationResponse[T]]],
         commit_success: Callable[[sqlite3.Connection, T], None] | None = None,
+        prepare_call: Callable[[sqlite3.Connection, int], None] | None = None,
+        failure_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
+        cancelled_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
     ) -> T:
         """持锁直到平台结果已完成记账或原子触发暂停。"""
@@ -1780,6 +1937,7 @@ class GuardedPlatformNavigator:
                 operation_key,
                 expected_job_revision=expected_job_revision,
                 worker_fence=self._worker_fence,
+                prepare_call=prepare_call,
                 now=reserve_time,
             )
             if decision.status is ReservationStatus.WAITING:
@@ -1801,6 +1959,7 @@ class GuardedPlatformNavigator:
                     self._repository.finish_call(
                         operation_key,
                         CompletionOutcome.FAILED,
+                        failure_checkpoint=failure_checkpoint,
                         now=self._stage_time(now),
                     )
                 raise
@@ -1809,6 +1968,7 @@ class GuardedPlatformNavigator:
                     self._repository.finish_call(
                         operation_key,
                         CompletionOutcome.FAILED,
+                        failure_checkpoint=failure_checkpoint,
                         now=self._stage_time(now),
                     )
                 raise PlatformNavigationError(
@@ -1819,6 +1979,7 @@ class GuardedPlatformNavigator:
                     operation_key,
                     login=False,
                     worker_fence=self._worker_fence,
+                    failure_checkpoint=failure_checkpoint,
                     now=self._stage_time(now),
                 )
                 raise SafetyStorageError("平台传输证据无效，当前进程已停止平台外呼。") from None
@@ -1827,6 +1988,7 @@ class GuardedPlatformNavigator:
                     operation_key,
                     CompletionOutcome.FAILED,
                     worker_fence=self._worker_fence,
+                    failure_checkpoint=failure_checkpoint,
                     now=self._stage_time(now),
                 )
                 raise PlatformNavigationError("平台导航失败，原始异常已丢弃。") from None
@@ -1842,6 +2004,7 @@ class GuardedPlatformNavigator:
                     operation_key,
                     login=False,
                     worker_fence=self._worker_fence,
+                    failure_checkpoint=failure_checkpoint,
                     now=self._stage_time(now),
                 )
                 raise SafetyStorageError("平台传输证据无效，当前进程已停止平台外呼。") from None
@@ -1853,6 +2016,7 @@ class GuardedPlatformNavigator:
                     kind,
                     signal,
                     worker_fence=self._worker_fence,
+                    failure_checkpoint=failure_checkpoint,
                     now=self._stage_time(now),
                 )
                 if signal.kind is RiskKind.LOGIN_REQUIRED:
@@ -1870,6 +2034,7 @@ class GuardedPlatformNavigator:
                     operation_key,
                     lambda connection: commit_success(connection, response.value),
                     worker_fence=self._worker_fence,
+                    cancelled_checkpoint=cancelled_checkpoint,
                     now=self._stage_time(now),
                 )
             return response.value

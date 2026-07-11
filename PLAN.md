@@ -259,19 +259,19 @@
 | 完成时间 | 2026-07-11 16:06:22 |
 | 备注 | 商品与卖家文本仅作为不可信数据保留，不参与指令执行。首次正式 Quick-check 为 21 passed/1 failed，修复 DOM snake_case 降级；补充误杀边界后第 2 次为 30 passed/1 failed，修复维修服务与配件原因优先级；最终 34 passed。实现真实 `itemDO/sellerDO` 可选字段、网络优先/结构化 DOM 降级、商品 ID 归属校验、图片域名/协议校验、卖家公开指标白名单和异常字段稳定降级；高召回规则覆盖配件主体、求购、维修、租赁、错型号、否定语义、随附配件及混合型号。两轮只读审计发现的异常指数价格、本体误杀、备用卖家名、ID-only/seller-only 网络空详情均已补回归。搜索联动 68 passed，全量 230 passed，Ruff、Action 格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描通过；全项目 Pyright 仍只有已记录的 contract 测试 8 个既有 Unknown 问题，留待 Phase Gate 修复 |
 
-### Action 3.3: 实现搜索与详情两阶段采集器 [⭕]
+### Action 3.3: 实现搜索与详情两阶段采集器 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.2 |
-| 描述 | 先串行完成最多两个关键词的全部列表快照，再对相关和不确定项逐个补详情并逐项落盘 |
-| 涉及文件 | `src/xianyu_shopping_assistant/collector.py` `tests/integration/test_collector.py` |
+| 描述 | 先串行完成最多两个关键词的全部列表快照，再对相关和不确定项逐个补详情并逐项落盘；详情尝试必须与安全预留及已知失败原子关联，确保崩溃后不重放 |
+| 涉及文件 | `src/xianyu_shopping_assistant/collector.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/safety.py` `src/xianyu_shopping_assistant/worker.py` `tests/integration/test_collector.py` `tests/unit/test_repository.py` `tests/unit/test_safety.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\integration\test_collector.py -q` |
 | 验证预期 | 原关键词顺序不变、跨关键词按商品 ID 去重、中断后从正确阶段继续 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 所有平台 I/O 全局串行 |
+| 重试次数 | 1/3 |
+| 完成时间 | 2026-07-11 17:38:53 |
+| 备注 | 所有平台 I/O 全局串行，每步最多一次导航；实施审计补入严格请求条件恢复、预算事件与详情尝试事务钩子、默认登录 fail-closed、真实 worker 预算到期续跑及注入时钟。首次正式 Quick-check 因 `Protocol` 导入模块错误在测试收集阶段失败，保留重试 1/3；最终 Quick-check 22 passed，安全/仓库/worker/collector 联动 124 passed，全量 259 passed，Ruff、Action 新文件格式、定向严格 Pyright、全部 src Pyright、diff 与敏感扫描均通过。列表全部结束后才分类和采详情，原始关键词顺序、跨词去重、逐页/逐项断点、已知失败与未知结果分离、风险 hook 失败仍持久暂停、取消在 reserve 前后及平台返回各阶段的原子收敛均有回归；两轮最终只读复审未发现 P1/P2 |
 
 ### Action 3.4: 实现短名单卖家与图片补证据 [⭕]
 

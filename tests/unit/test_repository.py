@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -104,6 +105,54 @@ def test_create_preserves_original_keyword_and_reuses_normalized_request(
     assert failed_reused.reused is True
     assert failed_reused.job.job_id == failed_created.job_id
     assert failed_reused.job.state is TaskState.FAILED
+
+
+def test_get_research_request_validates_identity_and_query_sequence(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    created = repo.create_or_reuse_job(
+        ResearchRequest(
+            original_keyword="小米7sPRO12+256",
+            alias_keyword="小米 7S Pro 12+256",
+            exclude_terms=("求购", "配件"),
+        ),
+        now=now,
+    ).job
+
+    restored = repo.get_research_request(created.job_id)
+    assert restored.original_keyword == "小米7sPRO12+256"
+    assert restored.query_keywords == ("小米7sPRO12+256", "小米 7S Pro 12+256")
+    original_json = str(
+        connection.execute(
+            "SELECT requirement_json FROM research_job WHERE job_id = ?",
+            (created.job_id,),
+        ).fetchone()[0]
+    )
+    tampered = json.loads(original_json)
+    tampered["exclude_terms"] = ["篡改"]
+    connection.execute(
+        "UPDATE research_job SET requirement_json = ? WHERE job_id = ?",
+        (
+            json.dumps(tampered, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            created.job_id,
+        ),
+    )
+
+    with pytest.raises(RepositoryError, match="完整性"):
+        repo.get_research_request(created.job_id)
+
+    connection.execute(
+        "UPDATE research_job SET requirement_json = ? WHERE job_id = ?",
+        (original_json, created.job_id),
+    )
+    connection.execute(
+        "DELETE FROM query_variant WHERE job_id = ? AND position = 2",
+        (created.job_id,),
+    )
+    with pytest.raises(RepositoryError, match="查询关键词"):
+        repo.get_research_request(created.job_id)
 
 
 def test_concurrent_equal_requests_create_one_job(tmp_path: Path) -> None:

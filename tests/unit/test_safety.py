@@ -48,6 +48,7 @@ from xianyu_shopping_assistant.safety import (
     login_route_from_url,
 )
 from xianyu_shopping_assistant.storage import initialize_database
+from xianyu_shopping_assistant.worker import WorkerLeaseRepository
 
 
 @pytest.fixture
@@ -110,6 +111,18 @@ def _insert_historical_call(
             platform_called_at,
             outcome.value,
         ),
+    )
+
+
+def _create_domain_hook_audit_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE domain_hook_audit (
+            budget_event_id INTEGER PRIMARY KEY,
+            phase TEXT NOT NULL CHECK (phase IN ('reserved', 'failed')),
+            FOREIGN KEY (budget_event_id) REFERENCES budget_event(budget_event_id)
+        ) STRICT
+        """
     )
 
 
@@ -1555,6 +1568,358 @@ def test_plain_budget_wait_survives_restart_and_resumes_only_at_deadline(
         assert resumed.state is TaskState.COLLECTING_DETAILS
     finally:
         reopened.close()
+
+
+def test_prepare_call_is_atomic_and_not_repeated_for_existing_reservation(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    _create_domain_hook_audit_table(connection)
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "准备钩子原子性", now=now)
+    safety = SafetyRepository(connection)
+    prepared_event_ids: list[int] = []
+
+    def prepare_call(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        event = hook_connection.execute(
+            "SELECT reservation_id, outcome FROM budget_event WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        gate = hook_connection.execute(
+            """
+            SELECT active_operation_id, active_operation_phase
+            FROM platform_gate WHERE singleton_id = 1
+            """
+        ).fetchone()
+        assert event is not None and gate is not None
+        assert tuple(event) == ("prepare-atomic", ReservationOutcome.RESERVED.value)
+        assert tuple(gate) == ("prepare-atomic", ReservationOutcome.RESERVED.value)
+        hook_connection.execute(
+            "INSERT INTO domain_hook_audit(budget_event_id, phase) VALUES (?, 'reserved')",
+            (budget_event_id,),
+        )
+        prepared_event_ids.append(budget_event_id)
+
+    first = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "prepare-atomic",
+        expected_job_revision=job.revision,
+        prepare_call=prepare_call,
+        now=now,
+    )
+
+    def must_not_prepare(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+        pytest.fail("复用已有预留时不应重复执行准备钩子")
+
+    reused = safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        "prepare-atomic",
+        expected_job_revision=job.revision,
+        prepare_call=must_not_prepare,
+        now=now,
+    )
+
+    assert first.status is ReservationStatus.GRANTED
+    assert reused.status is ReservationStatus.GRANTED
+    assert len(prepared_event_ids) == 1
+    assert connection.execute("SELECT count(*) FROM domain_hook_audit").fetchone()[0] == 1
+    safety.cancel_without_call("prepare-atomic", now=now)
+
+
+def test_prepare_call_failure_rolls_back_reservation_and_trips_process_latch(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    _create_domain_hook_audit_table(connection)
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "准备钩子失败", now=now)
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+
+    def broken_prepare(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        hook_connection.execute(
+            "INSERT INTO domain_hook_audit(budget_event_id, phase) VALUES (?, 'reserved')",
+            (budget_event_id,),
+        )
+        raise RuntimeError("模拟领域准备失败")
+
+    with pytest.raises(RuntimeError, match="模拟领域准备失败"):
+        safety.reserve(
+            job.job_id,
+            NavigationKind.SEARCH,
+            "prepare-rollback",
+            expected_job_revision=job.revision,
+            prepare_call=broken_prepare,
+            now=now,
+        )
+
+    assert connection.execute(
+        "SELECT count(*) FROM budget_event WHERE reservation_id = 'prepare-rollback'"
+    ).fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM domain_hook_audit").fetchone()[0] == 0
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+    assert process_latch.failed is True
+
+
+@pytest.mark.asyncio
+async def test_known_operation_failure_commits_domain_checkpoint_with_failed_ledger(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    _create_domain_hook_audit_table(connection)
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "已知失败检查点",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    observed_phases: list[tuple[str, int]] = []
+
+    def prepare_call(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        hook_connection.execute(
+            "INSERT INTO domain_hook_audit(budget_event_id, phase) VALUES (?, 'reserved')",
+            (budget_event_id,),
+        )
+        observed_phases.append(("prepared", budget_event_id))
+
+    def failure_checkpoint(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        event = hook_connection.execute(
+            "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        gate = hook_connection.execute(
+            "SELECT active_operation_phase FROM platform_gate WHERE singleton_id = 1"
+        ).fetchone()
+        assert event is not None and gate is not None
+        assert event["outcome"] == ReservationOutcome.PLATFORM_CALLED.value
+        assert gate["active_operation_phase"] == ReservationOutcome.PLATFORM_CALLED.value
+        hook_connection.execute(
+            "UPDATE domain_hook_audit SET phase = 'failed' WHERE budget_event_id = ?",
+            (budget_event_id,),
+        )
+        observed_phases.append(("failed", budget_event_id))
+
+    async def known_failure() -> NavigationResponse[None]:
+        raise RuntimeError("不应暴露的传输异常")
+
+    navigator = GuardedPlatformNavigator(SafetyRepository(connection))
+    with pytest.raises(PlatformNavigationError, match="原始异常已丢弃"):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.DETAIL,
+            operation_key="known-failure-checkpoint",
+            operation=known_failure,
+            prepare_call=prepare_call,
+            failure_checkpoint=failure_checkpoint,
+            now=now,
+        )
+
+    event = connection.execute(
+        """
+        SELECT budget_event_id, outcome FROM budget_event
+        WHERE reservation_id = 'known-failure-checkpoint'
+        """
+    ).fetchone()
+    assert event is not None
+    budget_event_id = int(event["budget_event_id"])
+    assert event["outcome"] == ReservationOutcome.FAILED.value
+    assert observed_phases == [("prepared", budget_event_id), ("failed", budget_event_id)]
+    assert connection.execute(
+        "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()[0] == "failed"
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+
+    def must_not_repeat(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+        pytest.fail("已经结束的失败事件不应重复执行领域检查点")
+
+    SafetyRepository(connection).finish_call(
+        "known-failure-checkpoint",
+        CompletionOutcome.FAILED,
+        failure_checkpoint=must_not_repeat,
+        now=now,
+    )
+
+
+def test_failure_checkpoint_error_rolls_back_both_domain_and_ledger(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    _create_domain_hook_audit_table(connection)
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "失败检查点回滚",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+
+    def prepare_call(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        hook_connection.execute(
+            "INSERT INTO domain_hook_audit(budget_event_id, phase) VALUES (?, 'reserved')",
+            (budget_event_id,),
+        )
+
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        "failure-checkpoint-rollback",
+        expected_job_revision=job.revision,
+        prepare_call=prepare_call,
+        now=now,
+    )
+    safety.authorize_platform_call("failure-checkpoint-rollback", now=now)
+
+    def broken_checkpoint(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        hook_connection.execute(
+            "UPDATE domain_hook_audit SET phase = 'failed' WHERE budget_event_id = ?",
+            (budget_event_id,),
+        )
+        raise RuntimeError("模拟领域失败落盘异常")
+
+    with pytest.raises(RuntimeError, match="模拟领域失败落盘异常"):
+        safety.finish_call(
+            "failure-checkpoint-rollback",
+            CompletionOutcome.FAILED,
+            failure_checkpoint=broken_checkpoint,
+            now=now,
+        )
+
+    event = connection.execute(
+        """
+        SELECT budget_event_id, outcome FROM budget_event
+        WHERE reservation_id = 'failure-checkpoint-rollback'
+        """
+    ).fetchone()
+    assert event is not None
+    assert event["outcome"] == ReservationOutcome.PLATFORM_CALLED.value
+    assert connection.execute(
+        "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
+        (event["budget_event_id"],),
+    ).fetchone()[0] == "reserved"
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] == "failure-checkpoint-rollback"
+    assert process_latch.failed is True
+
+
+@pytest.mark.asyncio
+async def test_risk_pause_survives_domain_checkpoint_failure(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    _create_domain_hook_audit_table(connection)
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(connection, "风险优先持久化", now=now)
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+
+    def prepare_call(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        hook_connection.execute(
+            "INSERT INTO domain_hook_audit(budget_event_id, phase) VALUES (?, 'reserved')",
+            (budget_event_id,),
+        )
+
+    def broken_checkpoint(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        hook_connection.execute(
+            "UPDATE domain_hook_audit SET phase = 'failed' WHERE budget_event_id = ?",
+            (budget_event_id,),
+        )
+        raise RuntimeError("模拟风险领域检查点失败")
+
+    async def risk_response() -> NavigationResponse[None]:
+        return NavigationResponse(value=None, evidence=ResponseEvidence(http_status=403))
+
+    with pytest.raises(SafetyStorageError, match="风险暂停已持久化"):
+        await GuardedPlatformNavigator(safety).execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key="risk-checkpoint-fallback",
+            operation=risk_response,
+            prepare_call=prepare_call,
+            failure_checkpoint=broken_checkpoint,
+            now=now,
+        )
+
+    event = connection.execute(
+        "SELECT budget_event_id, outcome FROM budget_event WHERE reservation_id = 'risk-checkpoint-fallback'"
+    ).fetchone()
+    paused_job = ResearchRepository(connection).get_job(job.job_id)
+    assert event is not None and event["outcome"] == ReservationOutcome.FAILED.value
+    assert connection.execute(
+        "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
+        (event["budget_event_id"],),
+    ).fetchone()[0] == "reserved"
+    assert connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 1
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] is None
+    assert paused_job is not None and paused_job.state is TaskState.PAUSED_RISK
+    assert process_latch.failed is True
+
+
+@pytest.mark.asyncio
+async def test_fenced_timeout_keeps_unknown_call_for_takeover_without_failure_checkpoint(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "持 fencing 超时",
+        now=now,
+        state=TaskState.COLLECTING_DETAILS,
+    )
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("safety-timeout-worker", now=now).fence
+    failure_event_ids: list[int] = []
+
+    async def timeout_operation() -> NavigationResponse[None]:
+        await asyncio.sleep(0.05)
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    def commit_success(_connection: sqlite3.Connection, _value: None) -> None:
+        pytest.fail("超时调用不应提交成功检查点")
+
+    def failure_checkpoint(_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        failure_event_ids.append(budget_event_id)
+
+    navigator = GuardedPlatformNavigator(
+        SafetyRepository(connection),
+        fence,
+        operation_timeout_seconds=0.01,
+        clock=lambda: now,
+    )
+    with pytest.raises(PlatformNavigationError, match="调用结果未知"):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.DETAIL,
+            operation_key="fenced-timeout-unknown",
+            operation=timeout_operation,
+            commit_success=commit_success,
+            failure_checkpoint=failure_checkpoint,
+            now=now,
+        )
+
+    assert failure_event_ids == []
+    assert connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = 'fenced-timeout-unknown'"
+    ).fetchone()[0] == ReservationOutcome.PLATFORM_CALLED.value
+    assert connection.execute(
+        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()[0] == "fenced-timeout-unknown"
 
 
 @pytest.mark.asyncio
