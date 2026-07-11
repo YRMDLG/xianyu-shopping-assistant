@@ -348,19 +348,19 @@
 | 完成时间 | 2026-07-12 00:43:06 |
 | 备注 | Action 4.1 审计发现原计划缺少生产平台传输与 worker 装配；首次正式 Quick-check 为 12 passed/2 failed：目标详情响应被后续同端点错 ID 响应覆盖，且空闲 runtime 停止后 worker 租约未释放；最终正式 Quick-check 32 passed，全量 453 passed，Ruff、全部 src + Action 测试严格 Pyright、wheel/内置 manifest、diff 与敏感高熵扫描通过。系统 Chrome 固定有头专用上下文，DPAPI 状态仅保留 Goofish/Taobao 登录域；页面自然响应绑定本次动作 Request、关键词/页码/可用游标或公开 ID，详情与卖家 DOM 降级必须有独立 canonical/data/结构化 JSON 身份；延迟 document 403/429 与挑战立即中断，风险结果即使页面连续关闭失败也先持久暂停并 poison 会话。MCP 与单 worker 使用独立 SQLite 连接同生共死，停止时先关闭接单门并排空已接纳调用；搜索 owner 保持连续页面，登录竞争不终止 worker。补充全项目 Pyright 仍有 29 个既有测试类型问题，均不在本 Action 改动文件，保留到最终 Phase Gate 清零；两轮最终只读审计未发现剩余 P1/P2 |
 
-### Action 4.3: 完成 Skill 工作流并独立前向测试 [⭕]
+### Action 4.3: 完成 Skill 工作流并独立前向测试 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.2 |
 | 描述 | 让 Skill 解析需求、最多生成一个别名、轮询任务、遍历全部候选、选择 20/10 短名单并推荐 3 项 |
 | 涉及文件 | `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `tests/contract/test_skill_workflow.py` |
 | 验证命令 | `.runtime\python.exe -m pytest tests\contract\test_skill_workflow.py -q` |
 | 验证预期 | 原始关键词不被改写，所有游标被消费，覆盖不足时不声称全量或虚构证据 |
-| 重试次数 | 0/3 |
-| 完成时间 | - |
-| 备注 | 使用独立子代理对真实示例进行无答案泄漏的前向测试 |
+| 重试次数 | 2/3 |
+| 完成时间 | 2026-07-12 01:34:54 |
+| 备注 | 首次正式 Quick-check 为 1 passed/8 failed：Skill 尚未把原词不改写、逐状态工具动作、游标赋值、20/10/50/10/5 上限、补证据后轮询、报告终态、推荐不足不凑数和不可信内容处理写成可机器验证的不变量；第二次为 7 passed/2 failed；最终强化契约后 10 passed。全量 463 passed、Ruff、全部 src + Action 测试严格 Pyright、官方 skill-creator 校验、diff 与敏感高熵扫描通过。Skill 固定原始关键词、最多一别名和 12 状态分派，候选按稳定游标消费全部页并处理 snapshot revision，只有详情成功的 relevant/uncertain 项进入一次性 20/10 调查短名单；空数组、报告未就绪、25 MiB 图片上限、跨对话短名单丢失和统一工具错误均安全降级。无上下文嵌套子代理使用 `小米7sPRO12+256` 完成离线前向测试，正确生成可选单别名、完整工具轨迹、预算等待答复和 0–3 推荐边界，未访问平台、未虚构商品、未修改文件 |
 
 ### Action 4.4: 实现安装与诊断脚本 [⭕]
 

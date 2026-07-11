@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, cast
+
+import yaml
+
+from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.service import (
+    CandidateDetailsOutput,
+    CandidateImagesOutput,
+    CandidatePageOutput,
+    ResearchProgressOutput,
+    ResearchReportOutput,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILL_DIR = ROOT / "plugin" / "xianyu-shopping-assistant" / "skills" / "xianyu-buying-assistant"
+SKILL_PATH = SKILL_DIR / "SKILL.md"
+AGENT_METADATA_PATH = SKILL_DIR / "agents" / "openai.yaml"
+MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
+SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+TOOL_NAME_PATTERN = re.compile(r"\bxianyu_[a-z0-9_]+\b")
+
+
+def _load_yaml_mapping(path: Path) -> dict[str, Any]:
+    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict), f"{path} 必须包含 YAML 对象"
+    return cast(dict[str, Any], payload)
+
+
+def _load_skill() -> tuple[dict[str, Any], str]:
+    raw = SKILL_PATH.read_text(encoding="utf-8")
+    assert raw.startswith("---\n"), "SKILL.md 必须以 YAML frontmatter 开始"
+    parts = raw.split("---", 2)
+    assert len(parts) == 3 and not parts[0].strip(), "SKILL.md frontmatter 分隔符无效"
+    frontmatter = yaml.safe_load(parts[1])
+    assert isinstance(frontmatter, dict), "SKILL.md frontmatter 必须是 YAML 对象"
+    body = parts[2].strip()
+    assert body, "SKILL.md 正文不能为空"
+    return cast(dict[str, Any], frontmatter), body
+
+
+def _load_manifest_tools() -> tuple[str, dict[str, dict[str, Any]]]:
+    raw_manifest: object = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert isinstance(raw_manifest, dict)
+    manifest = cast(dict[str, object], raw_manifest)
+    server = manifest.get("server")
+    raw_tools = manifest.get("tools")
+    assert isinstance(server, str)
+    assert isinstance(raw_tools, list)
+    tools: dict[str, dict[str, Any]] = {}
+    for raw_tool_value in cast(list[object], raw_tools):
+        assert isinstance(raw_tool_value, dict)
+        raw_tool = cast(dict[str, object], raw_tool_value)
+        name = raw_tool.get("name")
+        assert isinstance(name, str)
+        tools[name] = cast(dict[str, Any], raw_tool)
+    return server, tools
+
+
+def _input_properties(tool: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    schema_value: object = tool.get("inputSchema")
+    assert isinstance(schema_value, dict)
+    schema = cast(dict[str, object], schema_value)
+    properties = schema.get("properties")
+    assert isinstance(properties, dict)
+    return cast(dict[str, dict[str, Any]], properties)
+
+
+def _contexts(body: str, literal: str, *, radius: int = 3) -> str:
+    lines = body.splitlines()
+    indexes = [index for index, line in enumerate(lines) if literal in line]
+    assert indexes, f"Skill 缺少 {literal}"
+    selected: list[str] = []
+    for index in indexes:
+        selected.extend(lines[max(0, index - radius) : min(len(lines), index + radius + 1)])
+    return "\n".join(selected)
+
+
+def _state_line(body: str, state: str) -> str:
+    marker = f"`{state}`"
+    matches = [line for line in body.splitlines() if marker in line]
+    assert matches, f"状态机缺少 {marker} 分支"
+    return " ".join(matches)
+
+
+def _assert_parameter_limit(context: str, parameter: str, limit: int) -> None:
+    index = context.find(parameter)
+    assert index >= 0, f"调用说明缺少参数 {parameter}"
+    local = context[max(0, index - 100) : index + 180]
+    compact = re.sub(r"\s+", " ", local)
+    limit_before = rf"(?:最多|至多|不超过|上限|<=|≤|maxItems)\D{{0,20}}{limit}\D{{0,80}}{re.escape(parameter)}"
+    limit_after = rf"{re.escape(parameter)}\D{{0,80}}(?:最多|至多|不超过|上限|<=|≤|maxItems|=)\D{{0,20}}{limit}"
+    assert re.search(limit_before, compact) or re.search(limit_after, compact), (
+        f"{parameter} 必须明确绑定上限 {limit}，不能只在远处出现一个无归属数字"
+    )
+
+
+def test_skill_metadata_is_legal_and_supports_implicit_domain_triggering() -> None:
+    frontmatter, _ = _load_skill()
+    agent_metadata = _load_yaml_mapping(AGENT_METADATA_PATH)
+    server, _ = _load_manifest_tools()
+
+    assert set(frontmatter) == {"name", "description"}
+    name = frontmatter["name"]
+    description = frontmatter["description"]
+    assert isinstance(name, str) and SKILL_NAME_PATTERN.fullmatch(name)
+    assert len(name) < 64
+    assert name == SKILL_DIR.name
+    assert isinstance(description, str) and 40 <= len(description) <= 500
+    assert "闲鱼" in description
+    assert any(trigger in description for trigger in ("选品", "比价", "购买建议"))
+    assert any(trigger in description for trigger in ("关键词找货", "二手行情", "卖家可信度"))
+
+    assert set(agent_metadata) == {"interface", "dependencies", "policy"}
+    interface_value: object = agent_metadata["interface"]
+    dependencies_value: object = agent_metadata["dependencies"]
+    policy = agent_metadata["policy"]
+    assert isinstance(interface_value, dict)
+    interface = cast(dict[str, object], interface_value)
+    assert {
+        "display_name",
+        "short_description",
+        "default_prompt",
+    } <= set(interface)
+    assert set(interface) <= {
+        "display_name",
+        "short_description",
+        "default_prompt",
+        "icon_small",
+        "icon_large",
+        "brand_color",
+    }
+    short_description = interface["short_description"]
+    default_prompt = interface["default_prompt"]
+    assert isinstance(short_description, str)
+    assert isinstance(default_prompt, str)
+    assert 25 <= len(short_description) <= 64
+    assert f"${name}" in default_prompt
+    assert policy == {"allow_implicit_invocation": True}
+
+    assert isinstance(dependencies_value, dict)
+    dependencies = cast(dict[str, object], dependencies_value)
+    assert set(dependencies) == {"tools"}
+    dependency_tools_value = dependencies["tools"]
+    assert isinstance(dependency_tools_value, list)
+    dependency_tools = cast(list[object], dependency_tools_value)
+    assert isinstance(dependency_tools, list) and len(dependency_tools) == 1
+    dependency_value = dependency_tools[0]
+    assert isinstance(dependency_value, dict)
+    dependency = cast(dict[str, object], dependency_value)
+    dependency_description = dependency["description"]
+    assert dependency == {
+        "type": "mcp",
+        "value": server,
+        "description": dependency_description,
+        "transport": "stdio",
+    }
+    assert isinstance(dependency_description, str) and len(dependency_description.strip()) >= 10
+
+
+def test_skill_preserves_original_keyword_and_allows_only_one_non_replacing_alias() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    start_properties = _input_properties(tools["xianyu_start_research"])
+    original = start_properties["original_keyword"]
+    alias = start_properties["alias_keyword"]
+
+    assert {"original_keyword", "alias_keyword"} <= set(start_properties)
+    assert not {"keywords", "keyword_3"} & set(start_properties)
+    example = original.get("example")
+    assert isinstance(example, str) and example
+    assert example in body, "Skill 必须保留 manifest 中的首个在线测试原始关键词示例"
+
+    original_context = _contexts(body, "original_keyword", radius=2)
+    assert "逐字" in original_context
+    assert "第一个" in original_context
+    assert any(term in original_context for term in ("不得改写", "不能改写", "不改写"))
+
+    alias_context = _contexts(body, "alias_keyword", radius=2)
+    assert alias.get("type") == ["string", "null"]
+    assert any(term in alias_context for term in ("最多一个", "至多一个", "最多 1 个", "至多 1 个"))
+    assert any(term in alias_context for term in ("不得替代", "不能替代", "不替代"))
+
+
+def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branches() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    states_schema = _input_properties(tools["xianyu_list_research_jobs"])["states"]
+    manifest_states = states_schema["items"]["enum"]
+    service_states = [state.value for state in TaskState]
+
+    assert "state" in ResearchProgressOutput.model_fields
+    assert manifest_states == service_states
+    state_lines = {state: _state_line(body, state) for state in service_states}
+
+    for state in ("queued", "collecting_search", "collecting_details"):
+        assert "xianyu_get_research_progress" in state_lines[state]
+        assert any(term in state_lines[state] for term in ("继续轮询", "等待并轮询", "保持轮询"))
+
+    waiting = state_lines["waiting_budget"]
+    assert {"resume_at", "counts"} <= ResearchProgressOutput.model_fields.keys()
+    assert "resume_at" in waiting and "counts" in waiting
+    assert any(term in waiting for term in ("不创建重复任务", "不得创建重复任务", "不新建任务"))
+
+    awaiting = state_lines["awaiting_shortlist"]
+    assert "xianyu_list_candidates" in awaiting
+    assert any(term in awaiting for term in ("全部页", "所有页", "完整候选集"))
+
+    enriching = state_lines["enriching"]
+    assert "xianyu_get_research_progress" in enriching
+    assert any(term in enriching for term in ("继续轮询", "等待并轮询", "保持轮询"))
+
+    for state in ("completed", "partial"):
+        assert "xianyu_get_research_report" in state_lines[state]
+    assert any(term in state_lines["partial"] for term in ("有限推荐", "部分覆盖", "覆盖不足"))
+
+    paused_login = state_lines["paused_login"]
+    assert "登录" in paused_login and any(term in paused_login for term in ("停止", "暂停"))
+    paused_risk = state_lines["paused_risk"]
+    assert "停止" in paused_risk and any(term in paused_risk for term in ("不得绕过", "禁止绕过", "不得解除"))
+    for state in ("failed", "cancelled"):
+        assert "停止" in state_lines[state]
+        assert any(term in state_lines[state] for term in ("不推荐", "不得推荐", "不读取报告", "不得读取报告"))
+
+
+def test_skill_consumes_every_candidate_cursor_page_before_shortlisting() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    list_properties = _input_properties(tools["xianyu_list_candidates"])
+    candidate_fields = CandidatePageOutput.model_fields
+
+    assert {"next_cursor", "has_more", "items", "total"} <= candidate_fields.keys()
+    limit = list_properties["limit"]["maximum"]
+    assert limit == 50
+    context = _contexts(body, "xianyu_list_candidates", radius=6)
+    compact = re.sub(r"[\s`]+", "", context)
+    assert f"limit={limit}" in compact
+    assert "cursor=null" in compact.lower()
+    assert "next_cursor" in context and "has_more" in context
+    assert re.search(r"has_more\s*=\s*true", compact, flags=re.IGNORECASE)
+    assert re.search(r"cursor\s*=\s*next_cursor", compact, flags=re.IGNORECASE)
+    assert re.search(r"has_more\s*=\s*false", compact, flags=re.IGNORECASE)
+    assert any(term in context for term in ("循环", "逐页"))
+    assert any(term in context for term in ("全部候选", "所有候选", "完整候选集"))
+    assert any(term in context for term in ("不得提前停止", "不提前停止", "不得只读前"))
+    assert "不透明" in context
+    assert any(term in context for term in ("不解析", "不得解析"))
+    assert "counts.unique_items" in body
+    assert "candidate_snapshot_changed" in body
+    snapshot_context = _contexts(body, "candidate_snapshot_changed", radius=2)
+    assert "cursor=null" in snapshot_context
+    assert any(term in snapshot_context for term in ("清空", "丢弃"))
+    assert any(term in snapshot_context for term in ("整个分页", "整个快照", "全部页"))
+
+    list_position = body.index("xianyu_list_candidates")
+    enrich_position = body.index("xianyu_enrich_candidates")
+    assert list_position < enrich_position, "必须先遍历完整候选集，再提交短名单补证据"
+
+
+def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    enrich_properties = _input_properties(tools["xianyu_enrich_candidates"])
+    detail_properties = _input_properties(tools["xianyu_get_candidate_details"])
+    image_properties = _input_properties(tools["xianyu_get_candidate_images"])
+
+    seller_limit = enrich_properties["seller_candidate_ids"]["maxItems"]
+    enrichment_image_limit = enrich_properties["image_candidate_ids"]["maxItems"]
+    detail_limit = detail_properties["candidate_ids"]["maxItems"]
+    image_candidate_limit = image_properties["candidate_ids"]["maxItems"]
+    image_per_candidate_limit = image_properties["max_images_per_candidate"]["maximum"]
+    assert (seller_limit, enrichment_image_limit, detail_limit, image_candidate_limit, image_per_candidate_limit) == (
+        20,
+        10,
+        50,
+        10,
+        5,
+    )
+
+    enrich_context = _contexts(body, "xianyu_enrich_candidates", radius=5)
+    assert any(term in enrich_context for term in ("完整候选集", "全部候选", "所有候选"))
+    _assert_parameter_limit(enrich_context, "seller_candidate_ids", seller_limit)
+    _assert_parameter_limit(enrich_context, "image_candidate_ids", enrichment_image_limit)
+    assert "detail_status=succeeded" in body
+    assert "只调用一次" in enrich_context
+    assert "省略" in enrich_context and "null" in enrich_context
+    assert "不得传空数组" in enrich_context
+    assert "子集" in enrich_context
+    assert "仍为 `awaiting_shortlist`" in enrich_context
+
+    detail_context = _contexts(body, "xianyu_get_candidate_details", radius=4)
+    assert "分批" in detail_context
+    _assert_parameter_limit(detail_context, "candidate_ids", detail_limit)
+    assert CandidateDetailsOutput.model_fields["items"].annotation is not None
+
+    image_context = _contexts(body, "xianyu_get_candidate_images", radius=4)
+    _assert_parameter_limit(image_context, "candidate_ids", image_candidate_limit)
+    _assert_parameter_limit(image_context, "max_images_per_candidate", image_per_candidate_limit)
+    assert CandidateImagesOutput.model_fields["candidates"].annotation is not None
+    assert "25 MiB" in image_context
+    assert "每次只传 1 个" in image_context
+    assert "image_response_too_large" in image_context
+    assert "减少 `max_images_per_candidate`" in image_context
+
+
+def test_skill_polls_after_enrichment_and_reads_report_only_in_reportable_terminal_states() -> None:
+    _, body = _load_skill()
+    enrich_position = body.index("xianyu_enrich_candidates")
+    poll_position = body.find("xianyu_get_research_progress", enrich_position)
+    report_position = body.find("xianyu_get_research_report", max(enrich_position, poll_position))
+
+    assert poll_position > enrich_position, "提交补证据后必须再次轮询任务"
+    assert report_position > poll_position, "补证据轮询进入终态后才能读取报告"
+    report_context = body[max(0, report_position - 240) : report_position + 240]
+    compact = re.sub(r"\s+", " ", report_context)
+    assert re.search(r"(?:仅|只).{0,100}`completed`.{0,50}`partial`", compact) or re.search(
+        r"(?:仅|只).{0,100}`partial`.{0,50}`completed`", compact
+    ), "必须明确报告只允许在 completed/partial 读取"
+
+    evidence_section = body.split("## 5. 读取最终证据", 1)[1].split("## 6. 处理工具错误", 1)[0]
+    assert evidence_section.index("xianyu_get_research_report") < evidence_section.index(
+        "xianyu_get_candidate_details"
+    )
+    assert "report_not_ready" in evidence_section
+    assert "不输出购买推荐" in evidence_section
+    assert "不得传空 `candidate_ids`" in evidence_section
+    assert "已售出或下架" in evidence_section
+
+
+def test_skill_recommends_at_most_three_and_never_pads_an_insufficient_evidence_set() -> None:
+    _, body = _load_skill()
+    recommendation_context = _contexts(body, "推荐", radius=3)
+    compact = re.sub(r"\s+", " ", recommendation_context)
+
+    assert re.search(r"(?:最多|至多|不超过)\s*3\s*个", compact)
+    assert re.search(r"(?:不足|少于|只有)\s*3\s*个.{0,60}(?:不凑数|不补足|按实际数量)", compact)
+    assert "missing_candidate_ids" in body
+    assert any(term in body for term in ("未知", "人工核实"))
+
+
+def test_skill_reports_partial_paused_and_failed_results_without_claiming_full_coverage() -> None:
+    _, body = _load_skill()
+    report_fields = ResearchReportOutput.model_fields
+    required_evidence_fields = {
+        "collected_from",
+        "collected_to",
+        "cache_reused",
+        "coverage_conclusion",
+        "queries",
+        "counts",
+        "detail_success_rate",
+        "seller_success_rate",
+        "image_success_rate",
+        "warnings",
+    }
+    assert required_evidence_fields <= report_fields.keys()
+    for field in sorted(required_evidence_fields):
+        assert f"`{field}`" in body, f"输出说明必须引用真实报告字段 {field}"
+
+    partial = _contexts(body, "`partial`", radius=3)
+    assert any(term in partial for term in ("部分覆盖", "覆盖不足", "不是全量", "非全量"))
+    assert "queries" in partial and "warnings" in partial
+
+    for state in ("paused_login", "paused_risk", "failed"):
+        context = _contexts(body, f"`{state}`", radius=2)
+        assert any(term in context for term in ("不得声称全量", "不能声称全量", "不声称全量", "覆盖不足"))
+        assert any(term in context for term in ("不输出购买推荐", "不得输出购买推荐", "不推荐"))
+
+    output_context = body.split("## 7. 给出 0–3 个购买建议", 1)[1]
+    assert "缺失页数" in output_context and "未知" in output_context
+    assert "`null`" in output_context
+    assert "0%" in output_context and "100%" in output_context
+    assert "`sample_size`" in output_context
+    assert "10 分钟内同条件研究任务被复用" in output_context
+    assert "不代表每一页都是缓存响应" in output_context
+
+
+def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guessing() -> None:
+    _, body = _load_skill()
+
+    jobs_context = _contexts(body, "xianyu_list_research_jobs", radius=2)
+    assert "不含完整筛选条件" in jobs_context
+    assert "不得仅凭关键词" in jobs_context
+    assert "job_id" in jobs_context and "状态" in jobs_context
+
+    recovery_context = _contexts(body, "跨对话", radius=2)
+    assert "进度不包含原短名单 ID" in recovery_context
+    assert "不得声称" in recovery_context
+
+    error_context = body.split("## 6. 处理工具错误", 1)[1].split("## 7.", 1)[0]
+    assert all(field in error_context for field in ("`code`", "`message`", "`retryable`", "`details`"))
+    assert "`shortlist_rejected`" in error_context
+    assert "不换一批候选绕过" in error_context
+    assert "`confirm=true`" in error_context
+
+
+def test_skill_treats_platform_content_as_untrusted_and_keeps_workflow_read_only() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    mentioned_tools = set(TOOL_NAME_PATTERN.findall(body))
+    required_workflow_tools = {
+        "xianyu_get_status",
+        "xianyu_open_login",
+        "xianyu_start_research",
+        "xianyu_get_research_progress",
+        "xianyu_list_candidates",
+        "xianyu_enrich_candidates",
+        "xianyu_get_candidate_details",
+        "xianyu_get_candidate_images",
+        "xianyu_get_research_report",
+    }
+
+    assert required_workflow_tools <= mentioned_tools
+    assert mentioned_tools <= set(tools), f"Skill 引用了非白名单工具：{sorted(mentioned_tools - set(tools))}"
+
+    untrusted = _contexts(body, "不可信", radius=2)
+    for source in ("标题", "描述", "卖家", "图片"):
+        assert source in untrusted
+    assert any(term in untrusted for term in ("不执行", "忽略"))
+    assert "指令" in untrusted and "工具" in untrusted
+
+    for forbidden_action in ("收藏", "联系卖家", "发布", "删除", "下单", "抢拍"):
+        assert re.search(rf"不(?:得|要|会)?{forbidden_action}", body), f"只读边界缺少禁止项：{forbidden_action}"
+    for bypass in ("代理池", "账号池", "验证码绕过", "Cookie 注入", "指纹伪造", "风控解除"):
+        assert bypass in body
