@@ -523,6 +523,18 @@ def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guess
         "exclude_terms",
     }
 
+    pagination_context = _contexts(body, "未知 `job_id`", radius=5)
+    compact_pagination = re.sub(r"[\s`]+", "", pagination_context)
+    assert "xianyu_list_research_jobs(cursor=null,limit=50)" in compact_pagination
+    assert all(field in pagination_context for field in ("has_more=true", "next_cursor"))
+    assert all(term in pagination_context for term in ("非空", "未曾见过", "has_more=false"))
+    assert any(term in pagination_context for term in ("游标缺失或重复", "缺失或重复游标"))
+    assert any(term in pagination_context for term in ("全部分页结果", "所有分页结果"))
+    assert any(term in pagination_context for term in ("不得在首次匹配后提前停止", "不得命中一条就停止"))
+    _, tools = _load_manifest_tools()
+    jobs_properties = _input_properties(tools["xianyu_list_research_jobs"])
+    assert jobs_properties["limit"]["maximum"] == 50
+
     recovery_context = _contexts(body, "跨 Codex 新任务", radius=3)
     assert "xianyu_get_research_progress" in recovery_context
     assert "shortlist" in recovery_context
@@ -560,10 +572,17 @@ def test_skill_replays_the_exact_request_and_proves_cache_navigation_stability()
     assert any(term in replay_context for term in ("不增、不减、不改", "原样重放", "完全相同"))
     assert "10 分钟" in replay_context
     assert "完全不变" in replay_context
+    assert "finished_at" in replay_context
+    assert any(term in replay_context for term in ("当前时间不晚于", "当前时间小于或等于"))
+    assert any(term in replay_context for term in ("缺少完成时间", "finished_at` 为空", "finished_at` 非空"))
+    assert any(term in replay_context for term in ("已经超过窗口", "已经过窗", "超过 10 分钟"))
+    assert any(term in replay_context for term in ("不得调用 `xianyu_start_research`", "不重放"))
 
     observable_fields = {"research_request", "request_fingerprint", "platform_navigation_counts"}
     assert observable_fields <= ResearchProgressOutput.model_fields.keys()
     assert observable_fields <= ResearchReportOutput.model_fields.keys()
+    assert "finished_at" in ResearchProgressOutput.model_fields
+    assert "finished_at" in ResearchReportOutput.model_fields
     assert set(PlatformNavigationCountsOutput.model_fields) == {"search", "detail", "seller", "total"}
 
 
@@ -584,6 +603,20 @@ def test_skill_terminal_recovery_requires_the_persisted_candidate_summary() -> N
     assert required_summary_fields <= CandidateSummaryOutput.model_fields.keys()
     assert any(term in recovery_context for term in ("从推荐集合移除", "不得推荐", "不能推荐"))
     assert any(term in recovery_context for term in ("缺少 `summary`", "没有 `summary`"))
+
+
+def test_skill_reads_candidate_details_only_when_current_analysis_is_readable() -> None:
+    _, body = _load_skill()
+
+    gate_context = _contexts(body, "详情读取状态门槛", radius=3)
+    assert "xianyu_get_candidate_details" in gate_context
+    assert all(state in gate_context for state in ("awaiting_shortlist", "completed", "partial"))
+    assert all(term in gate_context for term in ("当前分析快照可读", "其他状态不得调用", "analysis_not_ready"))
+    assert any(term in gate_context for term in ("不用旧摘要", "不使用旧摘要", "不得用旧摘要"))
+
+    enriching_context = _contexts(body, "恢复到 `enriching`", radius=2)
+    assert any(term in enriching_context for term in ("只继续轮询", "仅继续轮询"))
+    assert any(term in enriching_context for term in ("不读取详情", "不得读取详情"))
 
 
 def test_skill_treats_platform_content_as_untrusted_and_keeps_workflow_read_only() -> None:

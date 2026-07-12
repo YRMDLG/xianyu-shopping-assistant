@@ -351,7 +351,7 @@
     },
     {
       "name": "xianyu_get_candidate_details",
-      "description": "\u6279\u91cf\u8bfb\u53d6\u6307\u5b9a\u4efb\u52a1\u4e2d\u5df2\u7f13\u5b58\u7684\u5019\u9009\u8be6\u60c5",
+      "description": "\u4ec5\u5728 awaiting_shortlist\u3001completed \u6216 partial \u4e14\u5f53\u524d\u5206\u6790\u5feb\u7167\u53ef\u7528\u65f6\u6279\u91cf\u8bfb\u53d6\u7f13\u5b58\u5019\u9009\u8be6\u60c5\uff0c\u5426\u5219\u8fd4\u56de analysis_not_ready",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,

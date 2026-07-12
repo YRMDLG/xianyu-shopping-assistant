@@ -413,6 +413,7 @@ class ResearchProgressOutput(_OutputModel):
     cache_reused: bool
     created_at: datetime
     updated_at: datetime
+    finished_at: datetime | None = None
     resume_at: datetime | None = None
     pause_reason: str | None = None
     coverage_conclusion: str | None = None
@@ -543,6 +544,7 @@ class ResearchReportOutput(_OutputModel):
     analysis_version: int = Field(ge=1)
     collected_from: datetime
     collected_to: datetime
+    finished_at: datetime
     cache_reused: bool
     coverage_conclusion: str
     research_request: ResearchRequestOutput
@@ -1074,6 +1076,7 @@ class AssistantService:
             cache_reused=job.cache_reused,
             created_at=job.created_at,
             updated_at=job.updated_at,
+            finished_at=job.finished_at,
             resume_at=job.resume_at,
             pause_reason=job.pause_reason,
             coverage_conclusion=job.coverage_conclusion,
@@ -1611,6 +1614,7 @@ class AssistantService:
             or job.state is not report.state
             or job.analysis_version != report.analysis_version
             or job.analysis_revision != job.revision
+            or job.finished_at is None
         ):
             raise AnalysisError("市场报告与当前研究任务快照不一致。")
         top = report.top_candidates if include_top_candidates else ()
@@ -1643,6 +1647,7 @@ class AssistantService:
             analysis_version=report.analysis_version,
             collected_from=report.collected_from,
             collected_to=report.collected_to,
+            finished_at=job.finished_at,
             cache_reused=report.cache_reused,
             coverage_conclusion=report.coverage_conclusion,
             research_request=self._research_request(job),

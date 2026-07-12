@@ -673,6 +673,11 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         request_fingerprint = _required_text(resumed.get("request_fingerprint"), "请求指纹")
         assert len(request_fingerprint) == 64
         assert all(character in "0123456789abcdef" for character in request_fingerprint)
+        finished_at = datetime.fromisoformat(
+            _required_text(resumed.get("finished_at"), "任务完成时间").replace("Z", "+00:00")
+        )
+        assert terminal.finished_at == finished_at
+        assert datetime.now(UTC) <= finished_at + timedelta(minutes=10)
         resumed_shortlist = _object_list(resumed.get("shortlist"), "持久短名单")
         assert tuple(_required_text(item.get("candidate_id"), "短名单候选 ID") for item in resumed_shortlist) == (
             shortlist_ids
@@ -684,6 +689,7 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         )
         assert _object(report.get("research_request"), "报告研究请求") == replay_request
         assert report.get("request_fingerprint") == request_fingerprint
+        assert report.get("finished_at") == resumed.get("finished_at")
         navigation_counts = _object(report.get("platform_navigation_counts"), "平台导航计数")
         expected_navigation_counts = {
             "search": sum(call.kind == "search" for call in harness.platform.calls),
@@ -799,6 +805,7 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         assert cached["cache_reused"] is True
         assert _object(cached.get("research_request"), "缓存研究请求") == replay_request
         assert cached.get("request_fingerprint") == request_fingerprint
+        assert cached.get("finished_at") == resumed.get("finished_at")
         assert _object(cached.get("platform_navigation_counts"), "缓存平台导航计数") == navigation_counts
         await harness.step()
         assert tuple(harness.platform.calls) == calls_before_cache

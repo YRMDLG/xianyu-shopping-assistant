@@ -36,9 +36,9 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 4. 只调用一次 `xianyu_start_research`。原样传入 `original_keyword`，可选传入唯一别名和筛选条件，并保存返回的 `job_id`。
 5. 若返回 `cache_reused=true`，继续使用同一任务并在最终报告中说明缓存复用。活动的同条件任务始终复用；终态任务只在 `finished_at` 后 10 分钟内复用。不得为了刷新结果重复创建相同任务。
 
-单个研究任务只在当前 Codex 任务的 MCP 运行时活动期间推进，不会脱离它在后台运行。新建 Codex 任务后可以恢复：优先使用已知 `job_id`；否则调用 `xianyu_list_research_jobs` 查找本地任务。列表每个条目与 `xianyu_get_research_progress` 都回显完整 `research_request` 和 `request_fingerprint`。先把当前需求结构化为完整请求并与 `research_request` 的全部字段逐字段完全匹配，再核对列表与进度的指纹相同，随后才恢复该 `job_id`；不得仅凭关键词匹配。用户只说“继续”且存在多个精确候选时，展示 `job_id`、完整请求和状态让用户选择。该恢复过程不访问平台，也不另建重复任务。
+单个研究任务只在当前 Codex 任务的 MCP 运行时活动期间推进，不会脱离它在后台运行。新建 Codex 任务后可以恢复：优先使用已知 `job_id`。未知 `job_id` 时，调用 `xianyu_list_research_jobs(cursor=null, limit=50)`，不按状态过滤，并从第一页开始遍历；每次 `has_more=true` 都要求 `next_cursor` 非空且未曾见过，再用它读取下一页，直到 `has_more=false`。游标缺失或重复时立即停止并报告分页不一致，不猜测后续任务。不得在首次匹配后提前停止；必须在全部分页结果中，将当前结构化需求与每项完整 `research_request` 的全部字段逐字段完全匹配，再核对选中项与 `xianyu_get_research_progress` 回显的 `request_fingerprint` 相同，随后才恢复该 `job_id`。不得仅凭关键词匹配；多个精确候选时展示 `job_id`、完整请求和状态让用户选择。该恢复过程不访问平台，也不另建重复任务。
 
-若用户要求缓存复跑验收，先在首次终态进度或报告中记录 `job_id`、`request_fingerprint` 及 `platform_navigation_counts.search`、`detail`、`seller`、`total`。在 `finished_at` 后 10 分钟内，把回显的完整 `research_request` 不增、不减、不改地重放给一次 `xianyu_start_research`。只有返回同一 `job_id`、`cache_reused=true`、相同 `request_fingerprint`，并且上述三类计数及 `total` 与重放前完全不变，才可判定缓存复跑通过；任一条件不符都报告验收失败，不继续重放。
+若用户要求缓存复跑验收，先确认首次任务已是终态、`finished_at` 非空，且当前时间不晚于 `finished_at + 10 分钟`；缺少完成时间或已经超过窗口时，报告“无法验收缓存复跑”并且不得调用 `xianyu_start_research`。窗口内先记录 `job_id`、`request_fingerprint` 及 `platform_navigation_counts.search`、`detail`、`seller`、`total`，再把回显的完整 `research_request` 不增、不减、不改地重放给一次 `xianyu_start_research`。只有返回同一 `job_id`、`cache_reused=true`、相同 `request_fingerprint`，并且上述三类计数及 `total` 与重放前完全不变，才可判定缓存复跑通过；任一条件不符都报告验收失败，不继续重放。
 
 ## 3. 按状态机推进
 
@@ -64,6 +64,8 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 ## 4. 读取有界多样前沿并形成调查短名单
 
 任务到达 `awaiting_shortlist` 后，执行以下有界流程：
+
+详情读取状态门槛：只有最新进度为 `awaiting_shortlist`、`completed` 或 `partial`，且当前分析快照可读时，才调用 `xianyu_get_candidate_details`；其他状态不得调用。若返回 `analysis_not_ready`，回到进度状态机等待，不用旧摘要继续比较或推荐。
 
 1. 保存最新进度中的 `counts`，并确认进度返回的持久 `shortlist` 仍为空。调用一次 `xianyu_list_candidates`，固定传 `job_id`、`cursor=null`、`limit=20`、`relevance="all"`、`order_by="frontier"`。
 2. 用候选页 `total` 核对 `counts.unique_items`；再核对 `counts.unique_items = counts.relevant_items + counts.uncertain_items + counts.excluded_items`、`0 <= counts.scored_items <= counts.details_succeeded`，且 `counts.scored_items <= counts.relevant_items + counts.uncertain_items`。详情成功后因详情中的明确排除证据转为 `excluded` 时，`details_succeeded` 大于 `scored_items` 是正确事实；除此之外任一不一致都停止短名单提交并报告本地分析快照不完整，不自行补数。
@@ -109,7 +111,7 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 
 若 `partial` 任务返回 `report_not_ready`，只使用进度和已缓存证据说明覆盖不足，不重复读取报告，也不输出购买推荐。
 
-跨 Codex 新任务恢复到 `enriching` 或终态时，必须使用 `xianyu_get_research_progress` 返回的持久 `shortlist`，按 `rank` 恢复原提交顺序，并从 `seller_requested`、`image_requested` 恢复原 20/10 集合。读取详情和图片时只能使用这个同一集合，不调用 `xianyu_list_candidates` 重新形成不同前沿，也不重复提交短名单。终态调用 `xianyu_get_candidate_details` 后，必须从每个 `items[].summary` 恢复 `item_url`、`price_percentile`、`score_components`、`risk_labels` 和 `evidence`，并与完整详情共同形成推荐证据；不得用报告摘要或记忆补齐。任何候选缺少 `summary` 都必须从推荐集合移除并报告证据不完整，不得推荐。`enriching` 状态却返回空 `shortlist` 时停止并报告本地状态不一致；终态为空时只按报告说明无可用调查短名单，不猜测 ID。
+跨 Codex 新任务恢复时，必须使用 `xianyu_get_research_progress` 返回的持久 `shortlist`，按 `rank` 恢复原提交顺序，并从 `seller_requested`、`image_requested` 恢复原 20/10 集合。恢复到 `enriching` 时只继续轮询，不读取详情；到 `completed` 或 `partial` 且当前分析快照可读后，读取详情和图片时只能使用这个同一集合，不调用 `xianyu_list_candidates` 重新形成不同前沿，也不重复提交短名单。终态调用 `xianyu_get_candidate_details` 后，必须从每个 `items[].summary` 恢复 `item_url`、`price_percentile`、`score_components`、`risk_labels` 和 `evidence`，并与完整详情共同形成推荐证据；不得用报告摘要或记忆补齐。任何候选缺少 `summary` 都必须从推荐集合移除并报告证据不完整，不得推荐。`enriching` 状态却返回空 `shortlist` 时停止并报告本地状态不一致；终态为空时只按报告说明无可用调查短名单，不猜测 ID。
 
 `xianyu_export_dataset` 只在用户明确要求导出完整数据时调用；格式只能是 `jsonl` 或 `csv`，不得传入路径。用户明确要求逐页审计时可以使用 `xianyu_list_candidates` 的不透明游标读取完整数据，但常规推荐不得这样消耗单次上下文。
 

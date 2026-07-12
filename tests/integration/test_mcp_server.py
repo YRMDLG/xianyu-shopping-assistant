@@ -348,6 +348,7 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
     assert persisted.max_price_cents == 160_099
     assert set(persisted.exclude_terms) == {"配件", "求购", "维修", "租赁"}
     assert first["state"] == "queued"
+    assert first["finished_at"] is None
     assert [query["keyword"] for query in cast(list[dict[str, object]], first["queries"])] == list(
         persisted.query_keywords
     )
@@ -390,6 +391,7 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
     assert repeated["platform_navigation_counts"] == {"search": 1, "detail": 1, "seller": 1, "total": 3}
     assert progress["job_id"] == job_id
     assert progress["revision"] == 0
+    assert progress["finished_at"] is None
     assert progress["research_request"] == replay_request
     assert progress["request_fingerprint"] == first["request_fingerprint"]
     assert progress["platform_navigation_counts"] == repeated["platform_navigation_counts"]
@@ -435,6 +437,7 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
     assert listed[job_id]["research_request"] == replay_request
     assert listed[job_id]["request_fingerprint"] == first["request_fingerprint"]
     assert listed[job_id]["platform_navigation_counts"] == repeated["platform_navigation_counts"]
+    assert listed[job_id]["finished_at"] is None
     assert listed[other.job_id]["platform_navigation_counts"] == {
         "search": 0,
         "detail": 0,
@@ -455,7 +458,47 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
         )
     )
     assert cancelled["state"] == "cancelled"
+    assert _parse_time(cast(str, cancelled["finished_at"])) >= NOW
     assert {item["job_id"] for item in cast(list[dict[str, object]], queued["items"])} == {other.job_id}
+
+
+@pytest.mark.asyncio
+async def test_job_listing_reaches_items_after_the_first_fifty_without_repeating_a_cursor(
+    mcp_context: McpContext,
+) -> None:
+    created_ids = [
+        mcp_context.repository.create_or_reuse_job(
+            ResearchRequest(original_keyword=f"任务分页-{index:02d}"),
+            now=NOW + timedelta(seconds=index),
+        ).job.job_id
+        for index in range(55)
+    ]
+
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    listed_ids: list[str] = []
+    page_count = 0
+    while True:
+        arguments: dict[str, JsonValue] = {"limit": 50}
+        if cursor is not None:
+            arguments["cursor"] = cursor
+        page = _success_payload(await mcp_context.server.call_tool("xianyu_list_research_jobs", arguments))
+        page_count += 1
+        listed_ids.extend(cast(str, item["job_id"]) for item in cast(list[dict[str, object]], page["items"]))
+        assert all(item["finished_at"] is None for item in cast(list[dict[str, object]], page["items"]))
+        if page["has_more"] is False:
+            assert page["next_cursor"] is None
+            break
+        next_cursor = cast(str, page["next_cursor"])
+        assert next_cursor
+        assert next_cursor not in seen_cursors
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    assert page_count == 2
+    assert len(listed_ids) == len(set(listed_ids)) == 55
+    assert set(listed_ids) == set(created_ids)
+    assert created_ids[0] in listed_ids[50:]
 
 
 @pytest.mark.asyncio
@@ -1625,6 +1668,8 @@ async def test_report_and_export_map_complete_local_snapshot(mcp_context: McpCon
     }
     persisted_job = mcp_context.repository.get_job(job.job_id)
     assert persisted_job is not None
+    assert persisted_job.finished_at is not None
+    assert _parse_time(cast(str, report["finished_at"])) == persisted_job.finished_at
     assert report["request_fingerprint"] == persisted_job.normalized_request_hash
     assert report["platform_navigation_counts"] == {"search": 0, "detail": 3, "seller": 0, "total": 3}
     assert report["detail_success_rate"] == 1.0

@@ -210,6 +210,10 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
 
     details = _request_schema(by_name["xianyu_get_candidate_details"])
     images = _request_schema(by_name["xianyu_get_candidate_images"])
+    details_summary = by_name["xianyu_get_candidate_details"]["summary"]
+    assert all(
+        fragment in details_summary for fragment in ("awaiting_shortlist", "completed", "partial", "analysis_not_ready")
+    )
     assert details["properties"]["candidate_ids"]["maxItems"] == 10
     assert images["properties"]["candidate_ids"]["maxItems"] == 10
     assert images["properties"]["max_images_per_candidate"]["maximum"] == 5
@@ -237,6 +241,12 @@ def test_task_states_and_error_envelope_are_stable() -> None:
     assert "relevant_items" in schemas["QueryProgress"]["required"]
     assert "revision" in schemas["ResearchProgress"]["required"]
     assert "shortlist" in schemas["ResearchProgress"]["required"]
+    assert "finished_at" in schemas["ResearchProgress"]["required"]
+    assert schemas["ResearchProgress"]["properties"]["finished_at"] == {
+        "type": ["string", "null"],
+        "format": "date-time",
+        "description": schemas["ResearchProgress"]["properties"]["finished_at"]["description"],
+    }
     assert {
         "research_request",
         "request_fingerprint",
@@ -303,6 +313,12 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert {"rank_position", "first_seen_at", "last_seen_at"} <= set(candidate["required"])
     assert {"scored_items", "images_attempted", "images_succeeded"} <= set(counts["required"])
     assert {"analysis_version", "image_success_rate"} <= set(report["required"])
+    assert "finished_at" in report["required"]
+    assert report["properties"]["finished_at"] == {
+        "type": "string",
+        "format": "date-time",
+        "description": report["properties"]["finished_at"]["description"],
+    }
     assert {
         "research_request",
         "request_fingerprint",

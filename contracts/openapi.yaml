@@ -350,7 +350,7 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_get_candidate_details
-      summary: 批量读取指定任务中已缓存的候选详情
+      summary: 仅在 awaiting_shortlist、completed 或 partial 且当前分析快照可用时批量读取缓存候选详情，否则返回 analysis_not_ready
       requestBody:
         required: true
         content:
@@ -863,6 +863,7 @@ components:
         - cache_reused
         - created_at
         - updated_at
+        - finished_at
         - research_request
         - request_fingerprint
         - platform_navigation_counts
@@ -883,6 +884,10 @@ components:
         updated_at:
           type: string
           format: date-time
+        finished_at:
+          type: [string, "null"]
+          format: date-time
+          description: 任务进入终态的持久完成时间；活动或暂停任务为 null
         resume_at:
           type: [string, "null"]
           format: date-time
@@ -1171,6 +1176,7 @@ components:
         - analysis_version
         - collected_from
         - collected_to
+        - finished_at
         - cache_reused
         - coverage_conclusion
         - research_request
@@ -1190,6 +1196,10 @@ components:
         analysis_version: {type: integer, minimum: 1}
         collected_from: {type: string, format: date-time}
         collected_to: {type: string, format: date-time}
+        finished_at:
+          type: string
+          format: date-time
+          description: 当前终态研究任务的持久完成时间
         cache_reused: {type: boolean}
         coverage_conclusion: {type: string}
         research_request:

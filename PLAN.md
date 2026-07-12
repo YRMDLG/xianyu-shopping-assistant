@@ -461,12 +461,26 @@
 | 完成时间 | 2026-07-12 16:44:48 |
 | 备注 | 本 Action 只做离线实现与验证，未打开浏览器或访问闲鱼。第一次正式 Quick-check 为 77 passed，Ruff、6 文件格式检查及定向严格 Pyright 0 错误；官方 Skill 校验通过，生成清单仍为 12 个只读白名单工具且无差异。完整请求回显使用持久缓存键的规范文本与排序词组，可原样重放并保持同一 SHA-256 指纹；原始关键词仍逐字保留。E2E 在研究终态后重建整个 MCP service，仅凭持久短名单与详情 `summary` 恢复 URL、价格百分位、评分组成、风险和证据，并证明相同请求复跑后 `job_id`、指纹及 search/detail/seller/total 导航计数均不变。平台导航计数不包含登录页和静态图片请求。 |
 
-### Action 4.11: 执行真实关键词在线验收 [⭕]
+### Action 4.11: 补齐任务发现分页与终态窗口契约 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.10 |
+| 描述 | 让新 Codex 任务遍历全部本地任务分页后再按完整请求恢复；在进度和报告中回显可信完成时间供 10 分钟缓存窗口验收；把缓存详情所需的当前分析状态前置条件写入 OpenAPI 唯一事实源 |
+| 涉及文件 | `PLAN.md` `README.md` `contracts/openapi.yaml` `generated/tool_manifest.json` `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `src/xianyu_shopping_assistant/service.py` 及对应 integration/contract/E2E 测试 |
+| 验证命令 | `.runtime\python.exe scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check src\xianyu_shopping_assistant\service.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check src\xianyu_shopping_assistant\service.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright src\xianyu_shopping_assistant\service.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py` |
+| 验证预期 | 未知 `job_id` 时以 50 条分页遍历到 `has_more=false`，拒绝缺失或重复游标且可发现第 51 条之后的精确任务；所有进度显式返回 `finished_at`，终态报告保证为有效时间；缓存复跑可证明发生在完成后 10 分钟内；详情工具清单明确 `awaiting_shortlist`、`completed`、`partial` 与当前分析快照前置条件；12 工具名和安全边界不变 |
+| 重试次数 | 0/10 |
+| 完成时间 | 2026-07-12 18:14:03 |
+| 备注 | 本 Action 只做离线实现与验证，未打开浏览器或访问闲鱼。第一次正式 Quick-check 为 79 passed，Ruff、6 文件格式检查及定向严格 Pyright 0 错误；官方 Skill 校验与 OpenAPI 生成一致性通过，工具名仍为 12 个。集成测试创建 55 个任务并以 50 条分页完整遍历两页，证明第 51 条后的任务可发现且无游标重复；Skill 对缺失/重复游标安全失败并在扫完全部页后才精确匹配。进度对非终态显式返回 `finished_at=null`，取消和报告终态返回持久完成时间；E2E 证明复跑发生在 `finished_at + 10 分钟` 内且复用响应保持同一时间。详情工具生成描述明确三个允许状态及 `analysis_not_ready`，任务分页只访问本地 SQLite，不消耗平台预算。 |
+
+### Action 4.12: 执行真实关键词在线验收 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.10 |
+| 依赖 | Action 4.11 |
 | 描述 | 用户扫码后以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号，完成首次研究和完成后 10 分钟内缓存复跑 |
 | 涉及文件 | 运行产物（禁止提交） |
 | 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 0–3 个基于真实证据且不凑数的推荐；立即重复相同查询并确认复用相同 `job_id` 且新增平台导航为 0 |
