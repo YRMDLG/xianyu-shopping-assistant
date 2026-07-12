@@ -27,6 +27,12 @@ COLLECTED_FROM = NOW - timedelta(hours=4)
 COLLECTED_TO = NOW - timedelta(minutes=30)
 
 
+def _assert_close(actual: float | None, expected: float) -> None:
+    assert actual is not None
+    tolerance = max(1e-12, abs(expected) * 1e-6)
+    assert abs(actual - expected) <= tolerance, f"{actual!r} 不接近 {expected!r}"
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateSeed:
     item_id: str
@@ -153,11 +159,11 @@ def test_finalize_computes_market_quartiles_and_persists_stable_ranking(
     assert report.collected_to == COLLECTED_TO
     assert report.cache_reused is False
     assert report.price_statistics.sample_size == 9
-    assert report.price_statistics.minimum == pytest.approx(100.0)
-    assert report.price_statistics.q1 == pytest.approx(1_000.0)
-    assert report.price_statistics.median == pytest.approx(1_200.0)
-    assert report.price_statistics.q3 == pytest.approx(1_400.0)
-    assert report.price_statistics.maximum == pytest.approx(1_600.0)
+    _assert_close(report.price_statistics.minimum, 100.0)
+    _assert_close(report.price_statistics.q1, 1_000.0)
+    _assert_close(report.price_statistics.median, 1_200.0)
+    _assert_close(report.price_statistics.q3, 1_400.0)
+    _assert_close(report.price_statistics.maximum, 1_600.0)
 
     persisted = context.connection.execute(
         """
@@ -191,19 +197,19 @@ def test_price_statistics_uses_deterministic_linear_quartiles_for_five_samples()
     statistics = calculate_price_statistics((10_000, 100_000, 110_000, 120_000, 130_000))
 
     assert statistics.sample_size == 5
-    assert statistics.minimum == pytest.approx(100.0)
-    assert statistics.q1 == pytest.approx(1_000.0)
-    assert statistics.median == pytest.approx(1_100.0)
-    assert statistics.q3 == pytest.approx(1_200.0)
-    assert statistics.maximum == pytest.approx(1_300.0)
+    _assert_close(statistics.minimum, 100.0)
+    _assert_close(statistics.q1, 1_000.0)
+    _assert_close(statistics.median, 1_100.0)
+    _assert_close(statistics.q3, 1_200.0)
+    _assert_close(statistics.maximum, 1_300.0)
 
 
 def test_price_statistics_type7_interpolates_non_integer_indexes() -> None:
     statistics = calculate_price_statistics((10_000, 20_000, 30_000, 100_000))
 
-    assert statistics.q1 == pytest.approx(175.0)
-    assert statistics.median == pytest.approx(250.0)
-    assert statistics.q3 == pytest.approx(475.0)
+    _assert_close(statistics.q1, 175.0)
+    _assert_close(statistics.median, 250.0)
+    _assert_close(statistics.q3, 475.0)
 
 
 def test_anomalously_low_price_is_labeled_and_never_becomes_best_automatically(
@@ -220,7 +226,7 @@ def test_anomalously_low_price_is_labeled_and_never_becomes_best_automatically(
     winner = report.top_candidates[0]
 
     assert "price_low_outlier" in low.risk_labels
-    assert low.price_percentile == pytest.approx(0.0)
+    _assert_close(low.price_percentile, 0.0)
     assert winner.item_id != low.item_id
     assert winner.score > low.score
     assert [candidate.item_id for candidate in report.top_candidates].index(low.item_id) > 0
@@ -261,8 +267,8 @@ def test_uncertain_candidate_is_ranked_against_relevant_price_pool_only(
     uncertain = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-low")
 
     assert report.price_statistics.sample_size == 8
-    assert report.price_statistics.minimum == pytest.approx(900.0)
-    assert uncertain.price_percentile == pytest.approx(0.0)
+    _assert_close(report.price_statistics.minimum, 900.0)
+    _assert_close(uncertain.price_percentile, 0.0)
     assert "price_low_outlier" in uncertain.risk_labels
     assert report.top_candidates[0].item_id != uncertain.item_id
 
@@ -324,7 +330,7 @@ def test_every_score_component_is_backed_by_named_evidence(
     assert balanced.description_completeness is not None
     assert balanced.seller_signal is not None
     assert balanced.score_components
-    assert sum(component.value for component in balanced.score_components) == pytest.approx(balanced.score)
+    _assert_close(sum(component.value for component in balanced.score_components), balanced.score)
     assert len({component.name for component in balanced.score_components}) == len(balanced.score_components)
 
     allowed_sources = {"list", "detail", "seller", "derived"}
@@ -359,7 +365,7 @@ def test_seller_and_image_failures_remain_visible_in_candidates_and_warnings(
     assert any("图片" in warning and "1" in warning for warning in report.warnings)
     assert report.counts.sellers_attempted == 2
     assert report.counts.sellers_succeeded == 1
-    assert report.seller_success_rate == pytest.approx(0.5)
+    _assert_close(report.seller_success_rate, 0.5)
     assert _value(report.state) == TaskState.COMPLETED.value
 
 
@@ -396,7 +402,7 @@ def test_image_success_rate_uses_each_requested_image_and_exposes_partial_failur
 
     assert report.counts.images_attempted == 6
     assert report.counts.images_succeeded == 1
-    assert report.image_success_rate == pytest.approx(1 / 6)
+    _assert_close(report.image_success_rate, 1 / 6)
     assert "image_enrichment_partial" in balanced.risk_labels
     assert any("图片" in warning and "5" in warning for warning in report.warnings)
 
@@ -468,7 +474,7 @@ def test_report_exposes_query_coverage_counts_and_detail_failures(tmp_path: Path
         assert report.counts.excluded_items == 1
         assert report.counts.details_attempted == 10
         assert report.counts.details_succeeded == 9
-        assert report.detail_success_rate == pytest.approx(9 / 10)
+        _assert_close(report.detail_success_rate, 9 / 10)
         assert report.price_statistics.sample_size == 9
         assert len(report.queries) == 2
         assert report.queries[0].keyword == "小米7sPRO12+256"

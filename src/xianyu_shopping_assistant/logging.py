@@ -44,9 +44,7 @@ _SENSITIVE_FIELD_NAMES: Final = (
 )
 _SENSITIVE_NORMALIZED_NAMES: Final = tuple(re.sub(r"[^a-z0-9]", "", name) for name in _SENSITIVE_FIELD_NAMES)
 _SENSITIVE_PATTERN = "|".join(re.escape(name) for name in sorted(_SENSITIVE_FIELD_NAMES, key=len, reverse=True))
-_HEADER_PATTERN = re.compile(
-    r"(?i)[\"']?(?:cookie|set-cookie|authorization|proxy-authorization)[\"']?\s*:\s*[^\r\n]*"
-)
+_HEADER_PATTERN = re.compile(r"(?i)[\"']?(?:cookie|set-cookie|authorization|proxy-authorization)[\"']?\s*:\s*[^\r\n]*")
 _QUOTED_ASSIGNMENT_PATTERN = re.compile(
     rf"(?i)[\"']?(?:{_SENSITIVE_PATTERN})[\"']?\s*[:=]\s*(?P<quote>[\"']).*?(?P=quote)"
 )

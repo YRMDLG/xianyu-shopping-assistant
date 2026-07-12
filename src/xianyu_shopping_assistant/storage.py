@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 from typing import Final
 
-LATEST_SCHEMA_VERSION: Final = 5
+LATEST_SCHEMA_VERSION: Final = 6
 
 
 class StorageError(RuntimeError):
@@ -1139,6 +1139,52 @@ _MIGRATIONS: Final = (
                     OR (analysis_version > 0 AND analysis_revision > 0)
                 )
             )
+            """,
+        ),
+    ),
+    Migration(
+        version=6,
+        name="add_retention_cleanup_indexes",
+        statements=(
+            """
+            CREATE INDEX research_job_retention
+            ON research_job(finished_at, job_id)
+            WHERE state IN ('completed', 'partial', 'failed', 'cancelled')
+              AND finished_at IS NOT NULL
+            """,
+            """
+            CREATE INDEX catalog_item_retention
+            ON catalog_item(last_seen_at, item_id)
+            """,
+            """
+            CREATE INDEX seller_retention
+            ON seller(last_seen_at, seller_id)
+            """,
+            """
+            CREATE INDEX export_record_relative_name
+            ON export_record(relative_name)
+            """,
+            """
+            CREATE INDEX item_image_cached_name
+            ON item_image(cached_name)
+            WHERE cached_name IS NOT NULL
+            """,
+            """
+            CREATE INDEX query_item_item_lookup
+            ON query_item(item_id)
+            """,
+            """
+            CREATE INDEX research_item_item_lookup
+            ON research_item(item_id)
+            """,
+            """
+            CREATE INDEX item_detail_seller_lookup
+            ON item_detail(seller_id)
+            WHERE seller_id IS NOT NULL
+            """,
+            """
+            CREATE INDEX seller_attempt_seller_lookup
+            ON seller_attempt(seller_id)
             """,
         ),
     ),

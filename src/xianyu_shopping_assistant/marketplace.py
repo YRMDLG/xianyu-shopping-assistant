@@ -125,9 +125,7 @@ def merge_personal_marketplace(*, transaction_id: str | None = None) -> Marketpl
     )
     payload = _encode_marketplace(marketplace)
     rollback_token = (
-        _prepare_journal(transaction_id, original=original, replacement=payload)
-        if transaction_id is not None
-        else None
+        _prepare_journal(transaction_id, original=original, replacement=payload) if transaction_id is not None else None
     )
     _publish(path, payload, expected=original)
     return MarketplaceResult(
@@ -174,9 +172,7 @@ def remove_personal_marketplace_entry(
     marketplace["plugins"] = [entry for entry in plugins if entry.get("name") != PLUGIN_NAME]
     payload = _encode_marketplace(marketplace)
     rollback_token = (
-        _prepare_journal(transaction_id, original=original, replacement=payload)
-        if transaction_id is not None
-        else None
+        _prepare_journal(transaction_id, original=original, replacement=payload) if transaction_id is not None else None
     )
     _publish(path, payload, expected=original)
     return MarketplaceResult(
@@ -308,7 +304,7 @@ def _parse_marketplace(payload: bytes) -> dict[str, Any]:
             json.loads(
                 payload.decode("utf-8-sig"),
                 parse_float=Decimal,
-                parse_constant=lambda value: (_raise_invalid_constant(value)),
+                parse_constant=lambda value: _raise_invalid_constant(value),
                 object_pairs_hook=_unique_object,
             ),
         )
@@ -740,7 +736,13 @@ def _assert_file_handle(path: Path, handle: int) -> None:
 def _read_file_handle(handle: int) -> bytes:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     read_file = kernel32.ReadFile
-    read_file.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+    read_file.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
     read_file.restype = ctypes.c_int
     chunks: list[bytes] = []
     while True:
@@ -803,8 +805,10 @@ def _read_journal(journal: Path) -> tuple[bool, str, bytes, bytes]:
         replacement_sha256 = replacement_hash_bytes.decode("ascii")
     except UnicodeError as error:
         raise MarketplaceError("marketplace 回滚日志目标哈希编码无效。") from error
-    if not hash_separator or len(replacement_sha256) != 64 or any(
-        character not in "0123456789abcdef" for character in replacement_sha256
+    if (
+        not hash_separator
+        or len(replacement_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in replacement_sha256)
     ):
         raise MarketplaceError("marketplace 回滚日志目标哈希无效。")
     original_length_bytes, length_separator, remainder = remainder.partition(b"\n")

@@ -159,6 +159,23 @@ class BlockingStepRunner:
             raise
 
 
+class BlockingStartupMaintenance:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.fence: WorkerFence | None = None
+
+    async def __call__(self, fence: WorkerFence) -> None:
+        self.fence = fence
+        self.started.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+
 class AuthorizedBlockingStepRunner:
     def __init__(
         self,
@@ -488,9 +505,7 @@ def test_takeover_fails_closed_when_gate_and_budget_owner_disagree(
         now=now,
     )
     connection.execute("DROP TRIGGER platform_gate_ledger_match_update")
-    connection.execute(
-        "UPDATE platform_gate SET active_worker_owner_id = 'wrong-worker' WHERE singleton_id = 1"
-    )
+    connection.execute("UPDATE platform_gate SET active_worker_owner_id = 'wrong-worker' WHERE singleton_id = 1")
 
     with pytest.raises(WorkerStorageError, match="不一致|不属于"):
         leases.acquire_or_takeover("worker-b", now=first.expires_at)
@@ -498,9 +513,7 @@ def test_takeover_fails_closed_when_gate_and_budget_owner_disagree(
     lease_row = connection.execute(
         "SELECT owner_id, fencing_token FROM worker_lease WHERE lease_name = 'platform'"
     ).fetchone()
-    event = connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'mismatched-owner'"
-    ).fetchone()
+    event = connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'mismatched-owner'").fetchone()
     assert lease_row is not None and event is not None
     assert (str(lease_row["owner_id"]), int(lease_row["fencing_token"])) == (
         "worker-a",
@@ -533,9 +546,7 @@ def test_worker_takeover_does_not_clear_unowned_login_operation(
         "SELECT active_operation_id, active_operation_kind FROM platform_gate WHERE singleton_id = 1"
     ).fetchone()
     assert second.took_over is True
-    assert second.recovery == RecoveryReport(
-        login_wait_until=now + WORKER_RECOVERY_QUARANTINE
-    )
+    assert second.recovery == RecoveryReport(login_wait_until=now + WORKER_RECOVERY_QUARANTINE)
     assert gate is not None
     assert (str(gate["active_operation_id"]), str(gate["active_operation_kind"])) == (
         "visible-login",
@@ -690,10 +701,13 @@ async def test_guarded_navigation_preserves_worker_fence_through_atomic_checkpoi
     assert completed_gate["active_operation_id"] is None
     assert completed_gate["active_worker_owner_id"] is None
     assert completed_gate["active_fencing_token"] is None
-    assert connection.execute(
-        "SELECT count(*) FROM search_page WHERE query_id = ?",
-        (query.query_id,),
-    ).fetchone()[0] == 1
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM search_page WHERE query_id = ?",
+            (query.query_id,),
+        ).fetchone()[0]
+        == 1
+    )
     assert connection.execute("SELECT count(*) FROM query_item").fetchone()[0] == 1
     assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 1
     assert connection.execute("SELECT count(*) FROM research_item").fetchone()[0] == 1
@@ -829,9 +843,7 @@ def test_expired_worker_cannot_authorize_reserved_call_before_takeover(
         "SELECT outcome, platform_called_at FROM budget_event WHERE reservation_id = ?",
         (operation_id,),
     ).fetchone()
-    gate = connection.execute(
-        "SELECT active_operation_id, active_operation_phase FROM platform_gate"
-    ).fetchone()
+    gate = connection.execute("SELECT active_operation_id, active_operation_phase FROM platform_gate").fetchone()
     assert event is not None and gate is not None
     assert (str(event["outcome"]), event["platform_called_at"]) == ("reserved", None)
     assert (str(gate["active_operation_id"]), str(gate["active_operation_phase"])) == (
@@ -961,14 +973,10 @@ async def test_atomic_checkpoint_restart_does_not_repeat_operation(
             "SELECT outcome FROM budget_event WHERE reservation_id = ?",
             (operation_id,),
         ).fetchone()
-        gate = restarted_connection.execute(
-            "SELECT active_operation_id FROM platform_gate"
-        ).fetchone()
+        gate = restarted_connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()
         assert event is not None and str(event["outcome"]) == "completed"
         assert gate is not None and gate["active_operation_id"] is None
-        assert restarted_connection.execute(
-            "SELECT count(*) FROM search_page"
-        ).fetchone()[0] == 1
+        assert restarted_connection.execute("SELECT count(*) FROM search_page").fetchone()[0] == 1
     finally:
         restarted_connection.close()
     assert operation_calls == 1
@@ -1059,9 +1067,7 @@ def test_expired_login_is_paused_and_quarantined_at_exact_240_second_boundary(
     second = leases.acquire_or_takeover("worker-b", now=first.expires_at)
     login_deadline = now + WORKER_RECOVERY_QUARANTINE
     assert second.recovery == RecoveryReport(login_wait_until=login_deadline)
-    waiting_gate = connection.execute(
-        "SELECT active_operation_id, login_paused FROM platform_gate"
-    ).fetchone()
+    waiting_gate = connection.execute("SELECT active_operation_id, login_paused FROM platform_gate").fetchone()
     assert waiting_gate is not None
     assert str(waiting_gate["active_operation_id"]) == "expired-visible-login"
     assert int(waiting_gate["login_paused"]) == 0
@@ -1078,9 +1084,7 @@ def test_expired_login_is_paused_and_quarantined_at_exact_240_second_boundary(
         FROM platform_gate WHERE singleton_id = 1
         """
     ).fetchone()
-    risk = connection.execute(
-        "SELECT paused, reason_code, detected_at, cleared_at FROM risk_state"
-    ).fetchone()
+    risk = connection.execute("SELECT paused, reason_code, detected_at, cleared_at FROM risk_state").fetchone()
     recovered_job = ResearchRepository(connection).get_job(job.job_id)
     assert gate is not None and risk is not None and recovered_job is not None
     assert (int(gate["login_paused"]), str(gate["reason_code"])) == (
@@ -1093,9 +1097,7 @@ def test_expired_login_is_paused_and_quarantined_at_exact_240_second_boundary(
     assert gate["active_operation_id"] is None
     assert gate["active_operation_kind"] is None
     assert gate["active_operation_phase"] is None
-    assert gate["quarantine_until"] == _format_time(
-        login_deadline + WORKER_RECOVERY_QUARANTINE
-    )
+    assert gate["quarantine_until"] == _format_time(login_deadline + WORKER_RECOVERY_QUARANTINE)
     assert gate["quarantine_reason"] == "login_operation_interrupted"
     assert (
         int(risk["paused"]),
@@ -1135,9 +1137,7 @@ def test_prepare_run_recovers_expired_active_login_even_when_login_already_pause
     )
     assert before.can_run is False
     assert before.next_wake_at == deadline
-    active_before = connection.execute(
-        "SELECT active_operation_id, login_paused FROM platform_gate"
-    ).fetchone()
+    active_before = connection.execute("SELECT active_operation_id, login_paused FROM platform_gate").fetchone()
     assert active_before is not None
     assert (str(active_before["active_operation_id"]), int(active_before["login_paused"])) == (
         "paused-active-login",
@@ -1162,9 +1162,7 @@ def test_prepare_run_recovers_expired_active_login_even_when_login_already_pause
         1,
         "login_operation_interrupted",
     )
-    assert gate["quarantine_until"] == _format_time(
-        deadline + WORKER_RECOVERY_QUARANTINE
-    )
+    assert gate["quarantine_until"] == _format_time(deadline + WORKER_RECOVERY_QUARANTINE)
     assert gate["quarantine_reason"] == "login_operation_interrupted"
     assert recovered_job.state is TaskState.PAUSED_LOGIN
     assert recovered_job.blocked_from_state is TaskState.COLLECTING_SEARCH
@@ -1385,9 +1383,7 @@ async def test_cancelling_run_once_stops_step_and_heartbeat_but_leaves_called_fo
     event = connection.execute(
         "SELECT outcome FROM budget_event WHERE reservation_id = 'cancelled-run-once-call'"
     ).fetchone()
-    gate = connection.execute(
-        "SELECT active_operation_id, active_operation_phase FROM platform_gate"
-    ).fetchone()
+    gate = connection.execute("SELECT active_operation_id, active_operation_phase FROM platform_gate").fetchone()
     assert event is not None and gate is not None
     assert str(event["outcome"]) == "platform_called"
     assert (
@@ -1399,6 +1395,40 @@ async def test_cancelling_run_once_stops_step_and_heartbeat_but_leaves_called_fo
     second = leases.acquire_or_takeover("worker-b", now=first.expires_at)
     assert second.recovery.platform_called_failed == 1
     assert runner.transport_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_worker_cancel_cancels_startup_maintenance_before_releasing_lease(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 11, 25, tzinfo=UTC)
+    maintenance = BlockingStartupMaintenance()
+    worker = ResearchWorker(
+        connection,
+        RecordingResumer(connection),
+        RecordingStepRunner(connection),
+        clock=lambda: now,
+        heartbeat_interval_seconds=0.01,
+        startup_maintenance=maintenance,
+    )
+    stop_event = asyncio.Event()
+    serve_task = asyncio.create_task(worker.run_until_stopped(stop_event, poll_interval_seconds=0.01))
+
+    await asyncio.wait_for(maintenance.started.wait(), timeout=1)
+    serve_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await serve_task
+
+    assert maintenance.cancelled.is_set()
+    assert maintenance.fence is not None
+    await asyncio.sleep(0)
+    assert all(task.done() or task.get_name() != "xianyu-startup-maintenance" for task in asyncio.all_tasks())
+    lease = connection.execute(
+        "SELECT heartbeat_at, expires_at FROM worker_lease WHERE lease_name = 'platform'"
+    ).fetchone()
+    assert lease is not None
+    assert str(lease["heartbeat_at"]) == str(lease["expires_at"])
 
 
 @pytest.mark.asyncio
@@ -1424,9 +1454,7 @@ async def test_stopping_run_until_stopped_cancels_authorized_step_without_orphan
         heartbeat_interval_seconds=0.01,
     )
 
-    serve_task = asyncio.create_task(
-        worker.run_until_stopped(stop_event, poll_interval_seconds=0.01)
-    )
+    serve_task = asyncio.create_task(worker.run_until_stopped(stop_event, poll_interval_seconds=0.01))
     await asyncio.wait_for(runner.authorized.wait(), timeout=1)
     stop_event.set()
     await asyncio.wait_for(serve_task, timeout=1)
@@ -1452,9 +1480,7 @@ async def test_stopping_run_until_stopped_cancels_authorized_step_without_orphan
     event = connection.execute(
         "SELECT outcome FROM budget_event WHERE reservation_id = 'stopped-run-until-call'"
     ).fetchone()
-    gate = connection.execute(
-        "SELECT active_operation_id, active_operation_phase FROM platform_gate"
-    ).fetchone()
+    gate = connection.execute("SELECT active_operation_id, active_operation_phase FROM platform_gate").fetchone()
     assert event is not None and gate is not None
     assert str(event["outcome"]) == "platform_called"
     assert (
@@ -1493,9 +1519,7 @@ async def test_run_until_stopped_waits_for_old_lease_and_takes_over_at_expiry(
         heartbeat_interval_seconds=0.01,
     )
 
-    serve_task = asyncio.create_task(
-        worker.run_until_stopped(stop_event, poll_interval_seconds=0.01)
-    )
+    serve_task = asyncio.create_task(worker.run_until_stopped(stop_event, poll_interval_seconds=0.01))
     await asyncio.sleep(0)
     assert serve_task.done() is False
     still_old = connection.execute(
@@ -1542,9 +1566,7 @@ async def test_run_until_stopped_stop_interrupts_wait_for_unexpired_lease(
         heartbeat_interval_seconds=0.01,
     )
 
-    serve_task = asyncio.create_task(
-        worker.run_until_stopped(stop_event, poll_interval_seconds=30)
-    )
+    serve_task = asyncio.create_task(worker.run_until_stopped(stop_event, poll_interval_seconds=30))
     await asyncio.sleep(0)
     assert serve_task.done() is False
     stop_event.set()
@@ -1688,12 +1710,11 @@ def test_stale_worker_mutations_cannot_touch_new_owner_slot_or_trip_latch(
         worker_fence=second.fence,
         now=takeover_at,
     )
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'new-owner-called'"
-    ).fetchone()[0] == "completed"
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'new-owner-called'").fetchone()[0]
+        == "completed"
+    )
+    assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
 
 
 @pytest.mark.asyncio
@@ -1755,9 +1776,7 @@ async def test_fenced_navigator_uses_advanced_clock_instead_of_stale_step_time(
     assert transport_calls == 0
     assert checkpoint_calls == 0
     assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
-    gate = connection.execute(
-        "SELECT active_operation_id, active_operation_kind FROM platform_gate"
-    ).fetchone()
+    gate = connection.execute("SELECT active_operation_id, active_operation_kind FROM platform_gate").fetchone()
     assert gate is not None
     assert gate["active_operation_id"] is None
     assert gate["active_operation_kind"] is None
@@ -1797,10 +1816,14 @@ async def test_run_once_uses_durable_state_as_single_step_checkpoint(
     connection, _ = database
     now = datetime(2026, 7, 11, 10, 10, tzinfo=UTC)
     lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-a", now=now)
-    created = ResearchRepository(connection).create_or_reuse_job(
-        ResearchRequest(original_keyword="小米7sPRO12+256"),
-        now=now,
-    ).job
+    created = (
+        ResearchRepository(connection)
+        .create_or_reuse_job(
+            ResearchRequest(original_keyword="小米7sPRO12+256"),
+            now=now,
+        )
+        .job
+    )
     resumer = RecordingResumer(connection)
     runner = RecordingStepRunner(connection, complete_step=True)
     worker = ResearchWorker(connection, resumer, runner)
@@ -1844,16 +1867,24 @@ async def test_run_once_ignores_paused_awaiting_terminal_and_cancelled_jobs(
         TaskState.CANCELLED,
     )
     for index, state in enumerate(states):
-        job = ResearchRepository(connection).create_or_reuse_job(
-            ResearchRequest(original_keyword=f"不可运行-{index}"),
-            now=now + timedelta(milliseconds=index),
-        ).job
+        job = (
+            ResearchRepository(connection)
+            .create_or_reuse_job(
+                ResearchRequest(original_keyword=f"不可运行-{index}"),
+                now=now + timedelta(milliseconds=index),
+            )
+            .job
+        )
         _force_non_runnable_state(connection, job.job_id, state=state, now=now)
 
-    cancelled = ResearchRepository(connection).create_or_reuse_job(
-        ResearchRequest(original_keyword="本地取消"),
-        now=now + timedelta(seconds=1),
-    ).job
+    cancelled = (
+        ResearchRepository(connection)
+        .create_or_reuse_job(
+            ResearchRequest(original_keyword="本地取消"),
+            now=now + timedelta(seconds=1),
+        )
+        .job
+    )
     ResearchRepository(connection).cancel_job(cancelled.job_id, now=now + timedelta(seconds=2))
     resumer = RecordingResumer(connection)
     runner = RecordingStepRunner(connection)
@@ -2049,18 +2080,14 @@ async def test_run_until_stopped_survives_login_race_after_prepare_run_and_conti
         heartbeat_interval_seconds=0.01,
     )
 
-    serve_task = asyncio.create_task(
-        worker.run_until_stopped(stop_event, poll_interval_seconds=0.01)
-    )
+    serve_task = asyncio.create_task(worker.run_until_stopped(stop_event, poll_interval_seconds=0.01))
     try:
         await asyncio.wait_for(runner.busy_observed.wait(), timeout=1)
         await asyncio.wait_for(runner.continued.wait(), timeout=1)
         assert serve_task.done() is False
         assert runner.calls == 2
         assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
-        gate = connection.execute(
-            "SELECT active_operation_id, active_operation_kind FROM platform_gate"
-        ).fetchone()
+        gate = connection.execute("SELECT active_operation_id, active_operation_kind FROM platform_gate").fetchone()
         assert gate is not None
         assert gate["active_operation_id"] is None
         assert gate["active_operation_kind"] is None
@@ -2239,13 +2266,8 @@ async def _wait_for_heartbeat(
 
     async def wait_until_visible() -> None:
         while True:
-            row = connection.execute(
-                "SELECT heartbeat_at FROM worker_lease WHERE lease_name = 'platform'"
-            ).fetchone()
-            if (
-                row is not None
-                and _parse_time(str(row["heartbeat_at"])) >= persisted_threshold
-            ):
+            row = connection.execute("SELECT heartbeat_at FROM worker_lease WHERE lease_name = 'platform'").fetchone()
+            if row is not None and _parse_time(str(row["heartbeat_at"])) >= persisted_threshold:
                 return
             await asyncio.sleep(0)
 

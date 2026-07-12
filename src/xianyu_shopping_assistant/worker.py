@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Coroutine, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 from uuid import uuid4
 
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
@@ -247,36 +247,47 @@ class WorkerLeaseRepository:
         now: datetime | None = None,
     ) -> LeaseSnapshot:
         """仅为仍有效且完全匹配的租约续期固定 45 秒。"""
+        with self._transaction():
+            return self.heartbeat_in_transaction(fence, now=now)
+
+    def heartbeat_in_transaction(
+        self,
+        fence: WorkerFence,
+        *,
+        now: datetime | None = None,
+    ) -> LeaseSnapshot:
+        """在调用方的立即事务内原子验证并续租，供受 fence 保护的维护写入使用。"""
+        if not self._connection.in_transaction:
+            raise WorkerStorageError("worker 事务内心跳要求已有写事务。")
         current_time = _ensure_utc(now)
         expires_at = current_time + WORKER_LEASE_TTL
-        with self._transaction():
-            row = self._assert_fence_in_transaction(fence, now=current_time)
-            cursor = self._connection.execute(
-                """
-                UPDATE worker_lease
-                SET heartbeat_at = ?, expires_at = ?
-                WHERE lease_name = ? AND owner_id = ? AND fencing_token = ?
-                  AND expires_at > ?
-                """,
-                (
-                    _format_time(current_time),
-                    _format_time(expires_at),
-                    _LEASE_NAME,
-                    fence.owner_id,
-                    fence.fencing_token,
-                    _format_time(current_time),
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise WorkerLeaseLostError("worker 心跳未能续租，当前执行器必须停止。")
-            return LeaseSnapshot(
-                fence=fence,
-                acquired_at=_parse_time(row["acquired_at"], "worker 租约取得时间"),
-                heartbeat_at=current_time,
-                expires_at=expires_at,
-                took_over=False,
-                recovery=RecoveryReport(),
-            )
+        row = self._assert_fence_in_transaction(fence, now=current_time)
+        cursor = self._connection.execute(
+            """
+            UPDATE worker_lease
+            SET heartbeat_at = ?, expires_at = ?
+            WHERE lease_name = ? AND owner_id = ? AND fencing_token = ?
+              AND expires_at > ?
+            """,
+            (
+                _format_time(current_time),
+                _format_time(expires_at),
+                _LEASE_NAME,
+                fence.owner_id,
+                fence.fencing_token,
+                _format_time(current_time),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise WorkerLeaseLostError("worker 心跳未能续租，当前执行器必须停止。")
+        return LeaseSnapshot(
+            fence=fence,
+            acquired_at=_parse_time(row["acquired_at"], "worker 租约取得时间"),
+            heartbeat_at=current_time,
+            expires_at=expires_at,
+            took_over=False,
+            recovery=RecoveryReport(),
+        )
 
     def release(self, fence: WorkerFence, *, now: datetime | None = None) -> None:
         """在没有本 worker 活动平台调用时提前到期租约，保留单调 token。"""
@@ -361,12 +372,8 @@ class WorkerLeaseRepository:
         current_time = _ensure_utc(now)
         with self._transaction():
             self._assert_fence_in_transaction(fence, now=current_time)
-            risk = self._connection.execute(
-                "SELECT paused FROM risk_state WHERE singleton_id = 1"
-            ).fetchone()
-            gate = self._connection.execute(
-                "SELECT * FROM platform_gate WHERE singleton_id = 1"
-            ).fetchone()
+            risk = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
+            gate = self._connection.execute("SELECT * FROM platform_gate WHERE singleton_id = 1").fetchone()
             if risk is None or gate is None:
                 raise WorkerStorageError("安全闸门缺失，worker 已停止调度。")
             if gate["active_operation_kind"] == "login":
@@ -405,9 +412,7 @@ class WorkerLeaseRepository:
         previous_fence: WorkerFence | None,
         now: datetime,
     ) -> RecoveryReport:
-        gate = self._connection.execute(
-            "SELECT * FROM platform_gate WHERE singleton_id = 1"
-        ).fetchone()
+        gate = self._connection.execute("SELECT * FROM platform_gate WHERE singleton_id = 1").fetchone()
         if gate is None:
             raise WorkerStorageError("平台单飞闸门缺失，不能安全接管 worker。")
         inflight = self._connection.execute(
@@ -453,8 +458,7 @@ class WorkerLeaseRepository:
         ):
             raise WorkerStorageError("平台闸门与预算事件不一致，已停止接管。")
         if previous_fence is not None and (
-            stored_owner != previous_fence.owner_id
-            or stored_token != previous_fence.fencing_token
+            stored_owner != previous_fence.owner_id or stored_token != previous_fence.fencing_token
         ):
             raise WorkerStorageError("活动平台操作不属于过期 worker，已停止接管。")
 
@@ -654,11 +658,7 @@ class WorkerLeaseRepository:
             return
         table = "detail_attempt" if operation_kind == "detail" else "seller_attempt"
         status = "permanent_failure" if called else "cancelled"
-        error_code = (
-            "worker_crash_after_platform_call"
-            if called
-            else "worker_crash_before_platform_call"
-        )
+        error_code = "worker_crash_after_platform_call" if called else "worker_crash_before_platform_call"
         self._connection.execute(
             f"""
             UPDATE {table}
@@ -782,6 +782,7 @@ class ResearchWorker:
         *,
         clock: Callable[[], datetime] | None = None,
         heartbeat_interval_seconds: float = WORKER_HEARTBEAT_INTERVAL.total_seconds(),
+        startup_maintenance: Callable[[WorkerFence], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         if not 0 < heartbeat_interval_seconds < WORKER_LEASE_TTL.total_seconds():
             raise WorkerInputError("worker 心跳间隔必须大于零且小于租约 TTL。")
@@ -792,6 +793,7 @@ class ResearchWorker:
         self._step_runner = step_runner
         self._clock = clock or (lambda: datetime.now(UTC))
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._startup_maintenance = startup_maintenance
         self._run_lock = asyncio.Lock()
 
     async def run_once(
@@ -894,6 +896,15 @@ class ResearchWorker:
             return
         fence = lease.fence
         try:
+            if self._startup_maintenance is not None:
+                self._leases.heartbeat(fence, now=_ensure_utc(self._clock()))
+                maintenance_completed = await self._run_startup_maintenance_or_stop(
+                    fence,
+                    stop_event,
+                )
+                if not maintenance_completed:
+                    return
+                self._leases.heartbeat(fence, now=_ensure_utc(self._clock()))
             while not stop_event.is_set():
                 loop_now = _ensure_utc(self._clock())
                 self._leases.heartbeat(fence, now=loop_now)
@@ -926,6 +937,36 @@ class ResearchWorker:
         finally:
             with suppress(WorkerActiveOperationError, WorkerLeaseLostError):
                 self._leases.release(fence, now=_ensure_utc(self._clock()))
+
+    async def _run_startup_maintenance_or_stop(
+        self,
+        fence: WorkerFence,
+        stop_event: asyncio.Event,
+    ) -> bool:
+        maintenance = self._startup_maintenance
+        if maintenance is None:
+            return True
+        maintenance_task = asyncio.create_task(
+            maintenance(fence),
+            name="xianyu-startup-maintenance",
+        )
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {maintenance_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if maintenance_task in done:
+                await maintenance_task
+                return not stop_event.is_set()
+            maintenance_task.cancel()
+            await asyncio.gather(maintenance_task, return_exceptions=True)
+            return False
+        finally:
+            for task in (maintenance_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(maintenance_task, stop_task, return_exceptions=True)
 
     async def _acquire_until_stopped(
         self,

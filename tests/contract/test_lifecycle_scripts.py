@@ -26,9 +26,7 @@ PLUGIN_SOURCE = ROOT / "plugin" / "xianyu-shopping-assistant"
 PLUGIN_NAME = "xianyu-shopping-assistant"
 MARKETPLACE_NAME = "private-catalog"
 PLUGIN_REFERENCE = f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"
-PLUGIN_CREATOR_SCRIPTS = (
-    Path.home() / ".codex" / "skills" / ".system" / "plugin-creator" / "scripts"
-)
+PLUGIN_CREATOR_SCRIPTS = Path.home() / ".codex" / "skills" / ".system" / "plugin-creator" / "scripts"
 CACHEBUSTER_HELPER = PLUGIN_CREATOR_SCRIPTS / "update_plugin_cachebuster.py"
 MARKETPLACE_NAME_HELPER = PLUGIN_CREATOR_SCRIPTS / "read_marketplace_name.py"
 VALIDATE_HELPER = PLUGIN_CREATOR_SCRIPTS / "validate_plugin.py"
@@ -199,48 +197,44 @@ def _prepare_sandbox(tmp_path: Path) -> LifecycleSandbox:
     (local_app_data / f"{APP_DIRECTORY_NAME}.lifecycle.lock").write_bytes(b"")
     (fake_bin / "codex.cmd").write_text(
         "@echo off\r\n"
-        ">>\"%FAKE_CODEX_LOG%\" echo %*\r\n"
-        "if /I \"%~1\"==\"--version\" goto version\r\n"
-        "if /I \"%~1\"==\"version\" goto version\r\n"
-        "if /I \"%~1\"==\"plugin\" if /I \"%~2\"==\"list\" goto list\r\n"
-        "if /I \"%~1\"==\"plugin\" if /I \"%~2\"==\"remove\" goto remove\r\n"
-        "if /I \"%~1\"==\"plugin\" if /I \"%~2\"==\"add\" goto add\r\n"
+        '>>"%FAKE_CODEX_LOG%" echo %*\r\n'
+        'if /I "%~1"=="--version" goto version\r\n'
+        'if /I "%~1"=="version" goto version\r\n'
+        'if /I "%~1"=="plugin" if /I "%~2"=="list" goto list\r\n'
+        'if /I "%~1"=="plugin" if /I "%~2"=="remove" goto remove\r\n'
+        'if /I "%~1"=="plugin" if /I "%~2"=="add" goto add\r\n'
         "exit /b 90\r\n"
         ":version\r\n"
         "echo codex-cli 0.0-test\r\n"
         "exit /b 0\r\n"
         ":list\r\n"
-        "if /I \"%FAKE_CODEX_MUTATE_MARKETPLACE_ON_LIST%\"==\"1\" "
-        "copy /Y \"%FAKE_MARKETPLACE_MUTATION%\" \"%FAKE_MARKETPLACE_PATH%\" >nul\r\n"
+        'if /I "%FAKE_CODEX_MUTATE_MARKETPLACE_ON_LIST%"=="1" '
+        'copy /Y "%FAKE_MARKETPLACE_MUTATION%" "%FAKE_MARKETPLACE_PATH%" >nul\r\n'
         "if defined FAKE_CODEX_LIST_JSON (echo %FAKE_CODEX_LIST_JSON%& exit /b 0)\r\n"
-        "set /p INSTALLED=<\"%FAKE_CODEX_STATE%\"\r\n"
-        f"if \"%INSTALLED%\"==\"1\" echo {{\"installed\":[{{\"pluginId\":\"{PLUGIN_REFERENCE}\","
-        "\"installed\":true,\"version\":\"%FAKE_PLUGIN_VERSION%\","
-        "\"source\":{\"source\":\"local\",\"path\":\"%FAKE_PLUGIN_SOURCE%\"}}]}\r\n"
-        "if not \"%INSTALLED%\"==\"1\" echo {\"installed\":[]}\r\n"
+        'set /p INSTALLED=<"%FAKE_CODEX_STATE%"\r\n'
+        f'if "%INSTALLED%"=="1" echo {{"installed":[{{"pluginId":"{PLUGIN_REFERENCE}",'
+        '"installed":true,"version":"%FAKE_PLUGIN_VERSION%",'
+        '"source":{"source":"local","path":"%FAKE_PLUGIN_SOURCE%"}}]}\r\n'
+        'if not "%INSTALLED%"=="1" echo {"installed":[]}\r\n'
         "exit /b 0\r\n"
         ":remove\r\n"
-        "if /I \"%FAKE_CODEX_FAIL_REMOVE%\"==\"1\" exit /b 91\r\n"
-        "if /I \"%FAKE_CODEX_FAIL_REMOVE_AFTER_COMMIT%\"==\"1\" (\r\n"
-        ">\"%FAKE_CODEX_STATE%\" echo 0\r\n"
+        'if /I "%FAKE_CODEX_FAIL_REMOVE%"=="1" exit /b 91\r\n'
+        'if /I "%FAKE_CODEX_FAIL_REMOVE_AFTER_COMMIT%"=="1" (\r\n'
+        '>"%FAKE_CODEX_STATE%" echo 0\r\n'
         "exit /b 91\r\n"
         ")\r\n"
-        ">\"%FAKE_CODEX_STATE%\" echo 0\r\n"
-        "echo {\"removed\":true}\r\n"
+        '>"%FAKE_CODEX_STATE%" echo 0\r\n'
+        'echo {"removed":true}\r\n'
         "exit /b 0\r\n"
         ":add\r\n"
-        "if /I \"%FAKE_CODEX_FAIL_ADD%\"==\"1\" exit /b 92\r\n"
-        ">\"%FAKE_CODEX_STATE%\" echo 1\r\n"
-        "if /I \"%FAKE_CODEX_FAIL_ADD_AFTER_COMMIT%\"==\"1\" exit /b 92\r\n"
-        "echo {\"installed\":true}\r\n"
+        'if /I "%FAKE_CODEX_FAIL_ADD%"=="1" exit /b 92\r\n'
+        '>"%FAKE_CODEX_STATE%" echo 1\r\n'
+        'if /I "%FAKE_CODEX_FAIL_ADD_AFTER_COMMIT%"=="1" exit /b 92\r\n'
+        'echo {"installed":true}\r\n'
         "exit /b 0\r\n",
         encoding="ascii",
     )
-    trap = (
-        "@echo off\r\n"
-        ">>\"%FAKE_SYSTEM_PYTHON_LOG%\" echo %~nx0 %*\r\n"
-        "exit /b 93\r\n"
-    )
+    trap = '@echo off\r\n>>"%FAKE_SYSTEM_PYTHON_LOG%" echo %~nx0 %*\r\nexit /b 93\r\n'
     for executable in ("python.cmd", "python3.cmd", "py.cmd", "pip.cmd"):
         (fake_bin / executable).write_text(trap, encoding="ascii")
 
@@ -342,11 +336,7 @@ def _expected_marketplace_after_uninstall(original: dict[str, Any]) -> dict[str,
     typed = cast(dict[str, Any], expected)
     plugins = typed["plugins"]
     assert isinstance(plugins, list)
-    typed["plugins"] = [
-        plugin
-        for plugin in cast(list[dict[str, Any]], plugins)
-        if plugin["name"] != PLUGIN_NAME
-    ]
+    typed["plugins"] = [plugin for plugin in cast(list[dict[str, Any]], plugins) if plugin["name"] != PLUGIN_NAME]
     return typed
 
 
@@ -358,10 +348,7 @@ def _assert_preserved_runtime_data(sandbox: LifecycleSandbox, before: dict[str, 
         actual = _tree_snapshot(sandbox.runtime_root / directory)
         if directory == "data":
             actual.pop("uninstall-receipt.v1", None)
-        normalized_actual = {
-            f"{directory}/{key}" if key else directory: value
-            for key, value in actual.items()
-        }
+        normalized_actual = {f"{directory}/{key}" if key else directory: value for key, value in actual.items()}
         assert normalized_actual == {key: value for key, value in expected.items() if key != directory}
 
 

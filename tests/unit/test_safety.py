@@ -245,9 +245,7 @@ def test_passive_http_risk_keeps_pause_when_failure_checkpoint_raises(
             RiskKind.LOGIN_REQUIRED,
         ),
         (
-            ResponseEvidence(
-                business_codes=(BusinessCode.SESSION_EXPIRED, BusinessCode.USER_VALIDATE)
-            ),
+            ResponseEvidence(business_codes=(BusinessCode.SESSION_EXPIRED, BusinessCode.USER_VALIDATE)),
             RiskKind.BUSINESS_RISK,
         ),
         (
@@ -272,18 +270,16 @@ def test_classifier_uses_fixed_priority_and_typed_evidence(
 
 def test_classifier_ignores_subresource_errors_unknown_codes_and_similar_hosts() -> None:
     assert classify_risk(ResponseEvidence()) is None
-    assert (
-        classify_risk(
-            ResponseEvidence(response_scope=ResponseScope.SUBRESOURCE, http_status=403)
-        )
-        is None
-    )
+    assert classify_risk(ResponseEvidence(response_scope=ResponseScope.SUBRESOURCE, http_status=403)) is None
     sentinel = "SECRET_RESPONSE_MESSAGE"
     assert extract_known_business_codes([f"UNKNOWN_FAIL_SYS::{sentinel}", 403, None]) == ()
     assert extract_known_business_codes(
         [f"FAIL_SYS_USER_VALIDATE::{sentinel}", "FAIL_SYS_USER_VALIDATE::duplicate"]
     ) == (BusinessCode.USER_VALIDATE,)
-    assert login_route_from_url(f"https://passport.goofish.com/mini_login.htm?secret={sentinel}") is LoginRouteSignal.PASSPORT_HOST
+    assert (
+        login_route_from_url(f"https://passport.goofish.com/mini_login.htm?secret={sentinel}")
+        is LoginRouteSignal.PASSPORT_HOST
+    )
     assert login_route_from_url("https://passport.goofish.com.evil.invalid/mini_login.htm") is None
     assert login_route_from_url("not a url") is None
     with pytest.raises(SafetyInputError, match="状态码"):
@@ -302,9 +298,7 @@ def test_classifier_ignores_subresource_errors_unknown_codes_and_similar_hosts()
         lambda: ResponseEvidence(http_status=True),
         lambda: ResponseEvidence(visible_challenge=cast(ChallengeMarker, "challenge")),
         lambda: ResponseEvidence(login_route=cast(LoginRouteSignal, "passport")),
-        lambda: ResponseEvidence(
-            business_codes=cast(tuple[BusinessCode, ...], ("FAIL_SYS_USER_VALIDATE",))
-        ),
+        lambda: ResponseEvidence(business_codes=cast(tuple[BusinessCode, ...], ("FAIL_SYS_USER_VALIDATE",))),
     ],
 )
 def test_response_evidence_rejects_runtime_type_forgery(
@@ -332,9 +326,7 @@ async def test_invalid_evidence_from_transport_fails_all_repository_instances_cl
     async def forged_evidence() -> NavigationResponse[str]:
         return NavigationResponse(
             value="不应成功",
-            evidence=ForgedEvidence(
-                response_scope=cast(ResponseScope, "target"), http_status=429
-            ),
+            evidence=ForgedEvidence(response_scope=cast(ResponseScope, "target"), http_status=429),
         )
 
     with pytest.raises(SafetyStorageError, match="传输证据无效"):
@@ -346,9 +338,10 @@ async def test_invalid_evidence_from_transport_fails_all_repository_instances_cl
             operation=forged_evidence,
             now=now,
         )
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'forged-evidence'"
-    ).fetchone()[0] == ReservationOutcome.FAILED.value
+    assert (
+        connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'forged-evidence'").fetchone()[0]
+        == ReservationOutcome.FAILED.value
+    )
     with pytest.raises(SafetyStorageError, match="当前进程"):
         second.reserve(
             job.job_id,
@@ -398,9 +391,9 @@ def test_sqlite_safety_write_failure_closes_other_repository_instances(
         )
     assert second.get_pause_snapshot().process_failed_closed is True
     assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
 
 
 def test_reservation_lifecycle_distinguishes_used_budget_from_actual_calls(
@@ -491,9 +484,12 @@ def test_cancelled_changed_or_expired_reservations_release_global_inflight(
     repository.cancel_job(cancelled_job.job_id, now=now)
     with pytest.raises(ReservationUsedError):
         safety.authorize_platform_call("cancel-before-authorize", now=now)
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'cancel-before-authorize'"
-    ).fetchone()[0] == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+    assert (
+        connection.execute(
+            "SELECT outcome FROM budget_event WHERE reservation_id = 'cancel-before-authorize'"
+        ).fetchone()[0]
+        == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+    )
 
     changed_job = _create_active_job(connection, "阶段变化", now=now)
     safety.reserve(
@@ -512,9 +508,10 @@ def test_cancelled_changed_or_expired_reservations_release_global_inflight(
     )
     with pytest.raises(ReservationUsedError, match="阶段已变化"):
         safety.authorize_platform_call("revision-changed", now=now)
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'revision-changed'"
-    ).fetchone()[0] == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+    assert (
+        connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'revision-changed'").fetchone()[0]
+        == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+    )
 
     expired_job = _create_active_job(connection, "预留过期", now=now)
     safety.reserve(
@@ -529,9 +526,12 @@ def test_cancelled_changed_or_expired_reservations_release_global_inflight(
             "expired-reservation",
             now=now + timedelta(minutes=5, milliseconds=1),
         )
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'expired-reservation'"
-    ).fetchone()[0] == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+    assert (
+        connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'expired-reservation'").fetchone()[
+            0
+        ]
+        == ReservationOutcome.CANCELLED_WITHOUT_CALL.value
+    )
 
     next_job = _create_active_job(connection, "后续任务", now=now)
     next_decision = safety.reserve(
@@ -582,9 +582,12 @@ def test_rolling_windows_enter_waiting_and_resume_at_exact_boundary(
     expected_resume = now + timedelta(hours=21)
     assert waiting.status is ReservationStatus.WAITING
     assert waiting.resume_at == expected_resume
-    assert connection.execute(
-        "SELECT count(*) FROM budget_event WHERE reservation_id = 'search-window-blocked'"
-    ).fetchone()[0] == 0
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM budget_event WHERE reservation_id = 'search-window-blocked'"
+        ).fetchone()[0]
+        == 0
+    )
     waiting_job = ResearchRepository(connection).get_job(job.job_id)
     assert waiting_job is not None
     assert waiting_job.state is TaskState.WAITING_BUDGET
@@ -1104,9 +1107,7 @@ async def test_login_and_research_calls_share_one_persistent_platform_slot(
     assert await login_task == "saved-state"
     assert operation_calls == 1
     assert persisted == ["saved-state"]
-    gate = connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()
+    gate = connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()
     assert gate is not None and gate["active_operation_id"] is None
     assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 1
 
@@ -1144,18 +1145,16 @@ async def test_login_target_risk_pauses_globally_without_consuming_navigation_bu
     assert operation_calls == 1
     assert persisted == []
     assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
-    event = connection.execute(
-        "SELECT job_id, event_kind, safe_details_json FROM risk_event"
-    ).fetchone()
+    event = connection.execute("SELECT job_id, event_kind, safe_details_json FROM risk_event").fetchone()
     assert event is not None
     assert event["job_id"] is None
     assert str(event["event_kind"]) == f"http_{status}"
     assert json.loads(str(event["safe_details_json"]))["navigation_kind"] == "login"
     paused_job = ResearchRepository(connection).get_job(queued_job.job_id)
     assert paused_job is not None and paused_job.state is TaskState.PAUSED_RISK
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
 
     async def must_not_run() -> NavigationResponse[str]:
         nonlocal operation_calls
@@ -1211,9 +1210,9 @@ async def test_login_persistence_failure_releases_slot_without_clearing_login_pa
             now=now + timedelta(minutes=1),
         )
     assert safety.get_pause_snapshot().login_paused is True
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
     paused_job = ResearchRepository(connection).get_job(job.job_id)
     assert paused_job is not None and paused_job.state is TaskState.PAUSED_LOGIN
 
@@ -1259,9 +1258,10 @@ async def test_guarded_navigator_persists_risk_and_prevents_all_later_calls_afte
     assert event is not None
     assert str(event["event_kind"]) == RiskKind.HTTP_429.value
     assert sentinel not in str(event["safe_details_json"])
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'risk-trigger'"
-    ).fetchone()[0] == ReservationOutcome.FAILED.value
+    assert (
+        connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'risk-trigger'").fetchone()[0]
+        == ReservationOutcome.FAILED.value
+    )
     paused_states = {
         str(row["state"])
         for row in connection.execute(
@@ -1284,7 +1284,7 @@ async def test_guarded_navigator_persists_risk_and_prevents_all_later_calls_afte
             operation_key="after-risk-same-process",
             operation=must_not_run,
             now=now + timedelta(minutes=1),
-    )
+        )
     assert call_count == 1
     with pytest.raises(RiskPausedError):
         await GuardedLoginNavigator(safety).execute(
@@ -1443,9 +1443,7 @@ async def test_login_pause_only_clears_after_explicit_success_and_never_clears_r
         return NavigationResponse(
             value=None,
             evidence=ResponseEvidence(
-                login_route=login_route_from_url(
-                    f"https://passport.goofish.com/mini_login.htm?secret={sentinel}"
-                )
+                login_route=login_route_from_url(f"https://passport.goofish.com/mini_login.htm?secret={sentinel}")
             ),
         )
 
@@ -1508,9 +1506,7 @@ async def test_login_pause_only_clears_after_explicit_success_and_never_clears_r
     async def successful_login() -> NavigationResponse[str]:
         return NavigationResponse(value="encrypted-state", evidence=ResponseEvidence())
 
-    budget_count_before_login = int(
-        connection.execute("SELECT count(*) FROM budget_event").fetchone()[0]
-    )
+    budget_count_before_login = int(connection.execute("SELECT count(*) FROM budget_event").fetchone()[0])
     saved_state = await GuardedLoginNavigator(safety).execute(
         operation_key="explicit-login-success",
         operation=successful_login,
@@ -1520,9 +1516,7 @@ async def test_login_pause_only_clears_after_explicit_success_and_never_clears_r
     restored_job = ResearchRepository(connection).get_job(job.job_id)
     assert saved_state == "encrypted-state"
     assert persisted_states == ["encrypted-state"]
-    assert int(connection.execute("SELECT count(*) FROM budget_event").fetchone()[0]) == (
-        budget_count_before_login
-    )
+    assert int(connection.execute("SELECT count(*) FROM budget_event").fetchone()[0]) == (budget_count_before_login)
     assert restored_job is not None
     assert restored_job.state is TaskState.COLLECTING_SEARCH
     assert restored_job.blocked_from_state is None
@@ -1588,12 +1582,15 @@ async def test_login_recovery_from_another_connection_preserves_nested_budget_wa
         async def successful_relogin() -> NavigationResponse[str]:
             return NavigationResponse(value="saved", evidence=ResponseEvidence())
 
-        assert await GuardedLoginNavigator(restarted_safety).execute(
-            operation_key="nested-wait-login-success",
-            operation=successful_relogin,
-            persist_success=lambda _value: None,
-            now=trigger_time,
-        ) == "saved"
+        assert (
+            await GuardedLoginNavigator(restarted_safety).execute(
+                operation_key="nested-wait-login-success",
+                operation=successful_relogin,
+                persist_success=lambda _value: None,
+                now=trigger_time,
+            )
+            == "saved"
+        )
         restored_waiting = ResearchRepository(reopened).get_job(waiting_job.job_id)
         assert restored_waiting is not None
         assert restored_waiting.state is TaskState.WAITING_BUDGET
@@ -1748,13 +1745,14 @@ def test_prepare_call_failure_rolls_back_reservation_and_trips_process_latch(
             now=now,
         )
 
-    assert connection.execute(
-        "SELECT count(*) FROM budget_event WHERE reservation_id = 'prepare-rollback'"
-    ).fetchone()[0] == 0
+    assert (
+        connection.execute("SELECT count(*) FROM budget_event WHERE reservation_id = 'prepare-rollback'").fetchone()[0]
+        == 0
+    )
     assert connection.execute("SELECT count(*) FROM domain_hook_audit").fetchone()[0] == 0
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
     assert process_latch.failed is True
 
 
@@ -1823,13 +1821,16 @@ async def test_known_operation_failure_commits_domain_checkpoint_with_failed_led
     budget_event_id = int(event["budget_event_id"])
     assert event["outcome"] == ReservationOutcome.FAILED.value
     assert observed_phases == [("prepared", budget_event_id), ("failed", budget_event_id)]
-    assert connection.execute(
-        "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
-        (budget_event_id,),
-    ).fetchone()[0] == "failed"
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute(
+            "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()[0]
+        == "failed"
+    )
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
 
     def must_not_repeat(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
         pytest.fail("已经结束的失败事件不应重复执行领域检查点")
@@ -1896,13 +1897,17 @@ def test_failure_checkpoint_error_rolls_back_both_domain_and_ledger(
     ).fetchone()
     assert event is not None
     assert event["outcome"] == ReservationOutcome.PLATFORM_CALLED.value
-    assert connection.execute(
-        "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
-        (event["budget_event_id"],),
-    ).fetchone()[0] == "reserved"
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] == "failure-checkpoint-rollback"
+    assert (
+        connection.execute(
+            "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
+            (event["budget_event_id"],),
+        ).fetchone()[0]
+        == "reserved"
+    )
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0]
+        == "failure-checkpoint-rollback"
+    )
     assert process_latch.failed is True
 
 
@@ -1950,15 +1955,18 @@ async def test_risk_pause_survives_domain_checkpoint_failure(
     ).fetchone()
     paused_job = ResearchRepository(connection).get_job(job.job_id)
     assert event is not None and event["outcome"] == ReservationOutcome.FAILED.value
-    assert connection.execute(
-        "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
-        (event["budget_event_id"],),
-    ).fetchone()[0] == "reserved"
+    assert (
+        connection.execute(
+            "SELECT phase FROM domain_hook_audit WHERE budget_event_id = ?",
+            (event["budget_event_id"],),
+        ).fetchone()[0]
+        == "reserved"
+    )
     assert connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()[0] == 1
     assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 1
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
     assert paused_job is not None and paused_job.state is TaskState.PAUSED_RISK
     assert process_latch.failed is True
 
@@ -2007,12 +2015,16 @@ async def test_fenced_timeout_keeps_unknown_call_for_takeover_without_failure_ch
         )
 
     assert failure_event_ids == []
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'fenced-timeout-unknown'"
-    ).fetchone()[0] == ReservationOutcome.PLATFORM_CALLED.value
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] == "fenced-timeout-unknown"
+    assert (
+        connection.execute(
+            "SELECT outcome FROM budget_event WHERE reservation_id = 'fenced-timeout-unknown'"
+        ).fetchone()[0]
+        == ReservationOutcome.PLATFORM_CALLED.value
+    )
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0]
+        == "fenced-timeout-unknown"
+    )
 
 
 @pytest.mark.asyncio
@@ -2077,12 +2089,15 @@ async def test_malformed_transport_result_releases_inflight_and_fails_process_cl
             now=now,
         )
 
-    assert connection.execute(
-        "SELECT outcome FROM budget_event WHERE reservation_id = 'malformed-transport'"
-    ).fetchone()[0] == ReservationOutcome.FAILED.value
-    assert connection.execute(
-        "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()[0] is None
+    assert (
+        connection.execute("SELECT outcome FROM budget_event WHERE reservation_id = 'malformed-transport'").fetchone()[
+            0
+        ]
+        == ReservationOutcome.FAILED.value
+    )
+    assert (
+        connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()[0] is None
+    )
     next_job = _create_active_job(connection, "畸形后续任务", now=now)
     with pytest.raises(SafetyStorageError, match="当前进程"):
         SafetyRepository(connection, process_latch=process_latch).reserve(

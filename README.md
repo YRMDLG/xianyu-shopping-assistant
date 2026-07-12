@@ -1,0 +1,242 @@
+# 闲鱼 Codex 全量选品助手
+
+`xianyu-shopping-assistant` 是一个仅供个人使用的 Codex 插件。你可以在一次 Codex 对话中描述想买的二手商品，插件会通过专用的可见 Chrome 只读采集当前账号可发现的闲鱼网页结果，再由 Codex 比较完整候选集并给出最多 3 个购买建议。
+
+这里的“全量”不是闲鱼平台数据库全量，而是当前账号在采集时能够连续翻到、且没有触发结构错误或安全停止的全部网页结果。采集频率保守，但仍不能保证账号零风险。详细边界见 [安全与覆盖边界](docs/SAFETY.md)。
+
+## 系统要求
+
+- Windows x64；项目面向 Windows 10、Windows PowerShell 5.1 和当前 Windows 用户的 DPAPI。
+- 已安装 Codex CLI，且 `codex --version` 可在 PowerShell 中正常执行。
+- 已安装正式版 Google Chrome。插件不会读取日常 Chrome Profile。
+- 安装时可访问 Python 官方下载地址和 Python 包源；使用时可访问闲鱼网页版。
+- 当前用户可写入 `%LOCALAPPDATA%` 和 `%USERPROFILE%`。
+
+不需要预先安装系统 Python。安装脚本会验证 Python 官方安装器和固定组件的签名与 SHA-256，在 `%LOCALAPPDATA%\XianyuShoppingAssistant` 中构建无注册的独立 Python 3.12.10 和虚拟环境，不修改系统 `PATH`、`py` 或其他项目环境。
+
+## 安装
+
+在项目根目录打开 PowerShell。先执行只读检查，再正式安装：
+
+```powershell
+Set-Location F:\MyCode\xianyu-ai-monitor
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CheckOnly
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+```
+
+`-CheckOnly` 会检查 Codex CLI、Chrome、Python 官方下载端点、依赖锁和个人 marketplace 结构，不会下载文件、创建目录或安装插件。正式安装会验证 Python 安装器及 `core`、`exe`、`lib` 组件的 Authenticode 签名和固定摘要，以无注册行政映像构建独立解释器，再按哈希锁安装依赖并让 Codex 注册插件。
+
+安装完成后，主要文件位于：
+
+| 内容 | 路径 |
+|---|---|
+| 隔离运行时和本地数据 | `%LOCALAPPDATA%\XianyuShoppingAssistant` |
+| 插件源码副本 | `%USERPROFILE%\plugins\xianyu-shopping-assistant` |
+| 个人 marketplace | `%USERPROFILE%\.agents\plugins\marketplace.json` |
+
+安装器已经校验 Codex 中的插件记录。也可以自行查看：
+
+```powershell
+codex plugin list --json
+```
+
+插件列表只证明安装记录存在，`codex mcp list` 也不是插件 companion MCP 可发现性的充分验证。安装后必须新建 Codex 任务，让 Codex“查询闲鱼选品助手状态”；只有新任务实际调用只读 `xianyu_get_status` 并返回登录、风控和预算摘要，才算完成 MCP 发现性检查。
+
+安装、更新或卸载后必须新建 Codex 任务，已有任务不会自动加载新的 Skill 或 MCP。
+
+## 首次扫码与研究
+
+1. 新建一个 Codex 任务。
+2. 发送明确的购买需求。首次测试可直接使用下面的提示词：
+
+   ```text
+   请用原始关键词“小米7sPRO12+256”搜索闲鱼，排除配件、求购、维修、租赁和明显错型号。遍历当前账号可发现的完整候选集，比较后最多推荐 3 个，并列出覆盖范围、失败项、价格位置、卖家公开证据和仍需人工核实的问题。
+   ```
+
+3. 若尚未保存登录态，Codex 会先请求你确认打开专用 Chrome。明确回复“确认打开专用 Chrome 登录窗口”后，插件才会打开可见窗口。
+4. 使用手机扫码并完成手机端确认。登录窗口有固定等待时间；超时后重新在对话中确认登录即可，不要向 Codex 提供任何 Cookie 或登录凭据。
+5. 登录成功后，插件保存经当前 Windows 用户 DPAPI 加密的专用登录态并开始任务。第一个搜索词会逐字保留为 `小米7sPRO12+256`；Codex 只有在扩大召回确有必要时才会增加一个别名。
+6. 等待 Codex 按状态推进。大数据集受固定间隔和滚动预算约束，可能需要数小时或跨天完成。
+
+插件只在当前 Codex 任务的 MCP 运行时活动期间执行，不注册 Windows 服务、不托盘运行、不开机自启。关闭任务或 Codex 不会丢失已经落盘的检查点，但采集不会在后台继续；新建任务后可以要求“继续已有的闲鱼研究任务”。
+
+最终答复应包含采集时间、关键词分别对应的页数和停止原因、原始数和去重数、相关性分类、详情与卖家成功率、缓存状态、覆盖结论，以及 0 至 3 个有真实证据的建议。证据不足时，合理结果可能是少于 3 个或本轮不建议购买。
+
+## 任务状态
+
+| 状态 | 含义与操作 |
+|---|---|
+| `queued` | 已创建并等待唯一 worker 接管；保持同一任务即可。 |
+| `collecting_search` | 正在串行采集搜索分页；此时还不能形成短名单。 |
+| `collecting_details` | 正在读取相关或不确定候选的详情；个别详情可能失败。 |
+| `waiting_budget` | 已达到滚动预算，等待 `resume_at`；不要重复建任务或提高频率。MCP 仍活动时会到期恢复。 |
+| `awaiting_shortlist` | 列表和详情阶段已冻结，Codex 正在遍历全部本地候选并提交一次调查短名单。 |
+| `enriching` | 正在为受限短名单补充卖家首屏公开画像和净化图片。 |
+| `completed` | 工作流结束且覆盖判定完整；仍应查看各类成功率和警告。 |
+| `partial` | 工作流结束但覆盖不完整；只有报告和证据足够时才能给出有限建议。 |
+| `paused_login` | 登录失效或需要重新登录；取得你的明确确认后再打开登录窗口，不输出购买建议。 |
+| `paused_risk` | 检测到挑战、403、429 或业务风控并持久暂停；停止使用插件，先运行诊断。 |
+| `failed` | 任务因不可恢复错误失败；保留已有计数，但不推荐商品。 |
+| `cancelled` | 用户明确取消；不会自动创建替代任务。 |
+
+`partial` 不等于“差不多完整”，`completed` 也不代表每个详情、卖家或图片都采集成功。始终以报告中的 `coverage_conclusion`、停止原因和成功率为准。
+
+## 缓存复用
+
+相同原始关键词、别名、价格、地区、词组和需求摘要组成的同一规范化请求，在任务创建后的 10 分钟内会复用原 `job_id`。重复发送相同需求时，结果会标记 `cache_reused=true`，不会新增平台导航。
+
+缓存复用不表示商品仍在售，也不表示每一页都来自缓存。失败或已取消的同条件任务也可能在 10 分钟窗口内被复用；不要通过反复改词绕过该窗口或安全预算。
+
+## 诊断与风险恢复
+
+默认诊断是只读操作。先关闭所有正在使用本插件的 Codex 任务，再运行：
+
+```powershell
+Set-Location F:\MyCode\xianyu-ai-monitor
+powershell -NoProfile -ExecutionPolicy Bypass -File .\doctor.ps1
+```
+
+诊断会显示脱敏的风险闸门、登录闸门、未收敛操作、worker 租约和隔离截止时间。它不会输出登录秘密，也不会自动解除暂停。
+
+只有在你已经人工确认平台页面正常、所有 Codex/MCP worker 均已停止、租约已到期且隔离窗口已结束后，才可显式恢复全局风险闸门：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\doctor.ps1 -ResumeRisk -Confirm
+```
+
+该命令不是验证码或风控绕过工具。诊断拒绝恢复时，应保留暂停并处理它报告的本地状态，不要换号、换 IP 或连续重试。
+
+## 更新
+
+关闭所有使用本插件的 Codex 任务，在新版源码根目录先检查再更新：
+
+```powershell
+Set-Location F:\MyCode\xianyu-ai-monitor
+powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -CheckOnly
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+```
+
+更新会替换隔离虚拟环境和插件副本，安全合并个人 marketplace，并保留 SQLite、加密登录态、图片、日志和导出。更新完成后新建 Codex 任务。
+
+## 卸载
+
+关闭使用本插件的 Codex 任务。普通卸载移除 Codex 插件、插件副本和运行代码，但保留本地研究数据，便于以后重新安装复用：
+
+```powershell
+Set-Location F:\MyCode\xianyu-ai-monitor
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
+
+只有下面的双确认命令会删除固定运行目录中的加密登录态、SQLite、图片、日志和导出；此操作不可恢复：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -PurgeData -Confirm
+```
+
+## 导出数据
+
+只有明确要求时，Codex 才会调用导出工具。格式仅支持 UTF-8 `jsonl` 或带公式注入防护的 `csv`，文件只能写入 `%LOCALAPPDATA%\XianyuShoppingAssistant\exports`。工具会返回记录数和 SHA-256；导出文件不是加密文件，应按包含公开商品与卖家数据的普通数据集保管。
+
+## 开发与验证
+
+准备项目隔离开发环境：
+
+```powershell
+Set-Location F:\MyCode\xianyu-ai-monitor
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-dev.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-dev.ps1 -Check
+```
+
+运行发布 Gate：
+
+```powershell
+.\.runtime\python.exe -m pytest -q
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+.\.runtime\python.exe -m ruff check .
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+.\.runtime\python.exe -m ruff format --check .
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+.\.runtime\python.exe -m pyright
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+.\.runtime\python.exe -m build --no-isolation
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$env:PYTHONUTF8 = "1"
+.\.runtime\python.exe "$env:USERPROFILE\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py" .\plugin\xianyu-shopping-assistant
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+.\.runtime\python.exe "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" .\plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+git diff --check
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$tracked = @(git ls-files)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$forbiddenRuntimeFiles = @(
+    $tracked | Where-Object {
+        $_ -match '(^|/)(data|logs|exports|images|state|\.runtime)(/|$)' -or
+        $_ -match '\.(dpapi|sqlite3?|db(?:-shm|-wal)?|log)$' -or
+        $_ -match '(^|/)storage_state.*\.json$' -or
+        ($_ -match '(^|/)\.env(?:\.|$)' -and $_ -notmatch '\.env\.example$')
+    }
+)
+if ($forbiddenRuntimeFiles.Count -ne 0) {
+    throw "发现被 Git 跟踪的运行态或敏感文件：$($forbiddenRuntimeFiles -join ', ')"
+}
+
+$secretPattern = @(
+    'AKIA' + '[0-9A-Z]{16}',
+    'gh[pousr]_' + '[A-Za-z0-9]{36,}',
+    'sk-proj-' + '[A-Za-z0-9_-]{40,}',
+    'sk-' + '[A-Za-z0-9]{20,}',
+    '-----BEGIN ' + '(?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+) -join '|'
+$secretHits = @(rg -n --hidden -g '!.git/**' -g '!.runtime/**' -g '!dist/**' -g '!sbom/**' $secretPattern .)
+$secretScanExit = $LASTEXITCODE
+if ($secretScanExit -gt 1) { exit $secretScanExit }
+if ($secretHits.Count -ne 0) {
+    $secretHits
+    throw '敏感信息扫描发现疑似凭据。'
+}
+```
+
+生成忽略提交的 CycloneDX SBOM：
+
+```powershell
+New-Item -ItemType Directory -Force .\sbom | Out-Null
+$env:PYTHONIOENCODING = "utf-8"
+.\.runtime\python.exe -m cyclonedx_py environment --PEP-639 --pyproject .\pyproject.toml --spec-version 1.6 --output-reproducible --output-format JSON --output-file .\sbom\cyclonedx.json --validate .\.runtime\python.exe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$bom = Get-Content -Raw -Encoding utf8 .\sbom\cyclonedx.json | ConvertFrom-Json
+if ($bom.bomFormat -ne "CycloneDX" -or $bom.specVersion -ne "1.6") {
+    throw "SBOM 格式或规范版本不正确。"
+}
+if ($bom.metadata.component.name -ne "xianyu-shopping-assistant" -or $bom.metadata.component.version -ne "0.1.0") {
+    throw "SBOM 项目根组件名称或版本不正确。"
+}
+$lockedComponentCount = @(
+    Get-Content -Encoding utf8 .\requirements.lock |
+        Where-Object { $_ -match "^[A-Za-z0-9][A-Za-z0-9._-]*==[^\s]+\s*\\$" }
+).Count
+if ($lockedComponentCount -eq 0 -or @($bom.components).Count -ne $lockedComponentCount) {
+    throw "SBOM 组件数与哈希锁条目数不一致。"
+}
+$rootReference = $bom.metadata.component."bom-ref"
+$rootDependency = @($bom.dependencies | Where-Object { $_.ref -eq $rootReference })
+if ($rootDependency.Count -ne 1 -or @($rootDependency[0].dependsOn).Count -eq 0) {
+    throw "SBOM 根组件没有唯一且非空的依赖图。"
+}
+Get-FileHash -LiteralPath .\sbom\cyclonedx.json -Algorithm SHA256
+```
+
+开发测试全部是离线测试；真实平台验收必须由用户扫码，并严格遵守 [安全与覆盖边界](docs/SAFETY.md) 中的暂停规则。

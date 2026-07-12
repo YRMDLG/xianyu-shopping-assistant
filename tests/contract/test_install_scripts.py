@@ -31,9 +31,7 @@ PLUGIN_MCP_PATH = PLUGIN_ROOT / ".mcp.json"
 TOOL_MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
 PLUGIN_NAME = "xianyu-shopping-assistant"
 PYTHON_VERSION = "3.12.10"
-PYTHON_INSTALLER_URL = (
-    "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe"
-)
+PYTHON_INSTALLER_URL = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe"
 POWERSHELL = shutil.which("powershell.exe")
 
 
@@ -140,17 +138,13 @@ def _prepare_isolated_profile(tmp_path: Path) -> IsolatedProfile:
     system_python_log.write_text("", encoding="utf-8")
     (fake_bin / "codex.cmd").write_text(
         "@echo off\r\n"
-        ">>\"%FAKE_CODEX_LOG%\" echo %*\r\n"
-        "if /I \"%~1\"==\"--version\" (echo codex-cli 0.0-test& exit /b 0)\r\n"
-        "if /I \"%~1\"==\"version\" (echo codex-cli 0.0-test& exit /b 0)\r\n"
+        '>>"%FAKE_CODEX_LOG%" echo %*\r\n'
+        'if /I "%~1"=="--version" (echo codex-cli 0.0-test& exit /b 0)\r\n'
+        'if /I "%~1"=="version" (echo codex-cli 0.0-test& exit /b 0)\r\n'
         "exit /b 91\r\n",
         encoding="ascii",
     )
-    trap = (
-        "@echo off\r\n"
-        ">>\"%FAKE_SYSTEM_PYTHON_LOG%\" echo %~nx0 %*\r\n"
-        "exit /b 92\r\n"
-    )
+    trap = '@echo off\r\n>>"%FAKE_SYSTEM_PYTHON_LOG%" echo %~nx0 %*\r\nexit /b 92\r\n'
     for executable in ("python.cmd", "python3.cmd", "py.cmd", "pip.cmd"):
         (fake_bin / executable).write_text(trap, encoding="ascii")
 
@@ -305,8 +299,7 @@ def test_scripts_parse_and_expose_checkonly_and_explicit_doctor_confirmation() -
     risk_action_switches = {
         name
         for name in doctor_switches
-        if "risk" in name.casefold()
-        and any(action in name.casefold() for action in ("resume", "reset", "clear"))
+        if "risk" in name.casefold() and any(action in name.casefold() for action in ("resume", "reset", "clear"))
     }
     assert confirmation_switches, "doctor 风控恢复必须要求独立 Confirm switch"
     assert risk_action_switches, "doctor 必须用显式 Resume/Reset/ClearRisk switch 触发恢复"
@@ -372,6 +365,19 @@ def test_install_checks_codex_chrome_network_and_signed_official_python() -> Non
     assert re.search(r"(?i)\.Status\s+-ne\s+[\"']Valid[\"']", compact)
     assert "SignerCertificate.Subject" in install
     assert "Python Software Foundation" in install
+    for component, digest in {
+        "core": "0075FE3C252B2AF487443A7FBF666C8055E2D111CE7A75DE7DF0A5D45EFB8794",
+        "exe": "64BEF9BFC893CCE8C697020FD4564A4E62C7F06E8F4B8AC3C5DFEC37BDC56458",
+        "lib": "699B862A3A0330114F8DDAE9B92E394B4EE93341BA90E19710982CAE62CD4079",
+    }.items():
+        assert f'"{component}" = "{digest}"' in install
+    assert "$PythonComponentBaseUrl/$componentName.msi" in install
+    assert "Get-FileHash" in install and "SHA256" in install
+    assert "$InstallerPath.download-" in install
+    assert re.search(
+        r"(?is)Invoke-WebRequest.+?\$temporaryInstaller.+?Assert-PythonInstallerSignature.+?Move-Item.+?\$InstallerPath",
+        install,
+    )
 
 
 def test_install_uses_fixed_user_paths_without_mutating_path_launcher_or_system_python() -> None:
@@ -383,21 +389,27 @@ def test_install_uses_fixed_user_paths_without_mutating_path_launcher_or_system_
         install,
     )
     assert "$env:USERPROFILE" in install
-    assert "plugins\\xianyu-shopping-assistant" in install or (
-        '"plugins"' in install and PLUGIN_NAME in install
-    )
+    assert "plugins\\xianyu-shopping-assistant" in install or ('"plugins"' in install and PLUGIN_NAME in install)
     assert ".agents\\plugins\\marketplace.json" in install or (
         '".agents"' in install and '"marketplace.json"' in install
     )
-    for isolated_installer_argument in (
-        "InstallAllUsers=0",
-        "Include_launcher=0",
-        "AssociateFiles=0",
-        "Shortcuts=0",
-        "PrependPath=0",
+    for administrative_install_marker in (
+        "msiexec.exe",
+        '"/a"',
+        '"TARGETDIR=',
+        '"/qn"',
+        '"/norestart"',
+        "python.install-",
     ):
-        assert isolated_installer_argument in install
-    for unsafe_argument in ("InstallAllUsers=1", "Include_launcher=1", "PrependPath=1"):
+        assert administrative_install_marker in install
+    for unsafe_argument in (
+        "InstallAllUsers=1",
+        "Include_launcher=1",
+        "PrependPath=1",
+        "Save-PythonRegistration",
+        "Restore-PythonRegistration",
+        "Remove-OwnedPythonRegistration",
+    ):
         assert unsafe_argument not in install
 
     assert "setx " not in lower
@@ -410,10 +422,8 @@ def test_install_uses_fixed_user_paths_without_mutating_path_launcher_or_system_
             rf"(?i)Assert-SafeFixedPath\s+-Candidate\s+{re.escape(fixed_child)}\b",
             install,
         )
-    assert "HKCU:\\Software\\Python\\PythonCore\\3.12" in install
-    assert "Save-PythonRegistration" in install
-    assert "Restore-PythonRegistration" in install
-    assert "Remove-OwnedPythonRegistration" in install
+    assert "HKCU:\\Software\\Python\\PythonCore\\3.12" not in install
+    assert "reg.exe export" not in lower and "reg.exe import" not in lower
 
 
 def test_install_requires_hash_locked_dependencies_and_no_deps_project_install() -> None:
@@ -426,9 +436,7 @@ def test_install_requires_hash_locked_dependencies_and_no_deps_project_install()
     assert "requirements.lock" in "\n".join(lock.splitlines()[:8])
 
     package_starts = [
-        index
-        for index, line in enumerate(lock.splitlines())
-        if re.match(r"^[A-Za-z0-9_.-]+==[^\s\\]+", line)
+        index for index, line in enumerate(lock.splitlines()) if re.match(r"^[A-Za-z0-9_.-]+==[^\s\\]+", line)
     ]
     assert len(package_starts) >= 20
     lines = lock.splitlines()
@@ -498,7 +506,9 @@ def test_real_install_uses_personal_marketplace_name_without_marketplace_add_and
     assert re.search(r"(?i)\$PluginName@\$MarketplaceName|xianyu-shopping-assistant@\$MarketplaceName", install)
     assert not re.search(r"(?i)plugin\s+[\"']?marketplace[\"']?\s+[\"']?add", compact)
 
-    validator_names = re.findall(r"(?im)^function\s+([A-Za-z]+-(?:Assert|Test|Validate)[A-Za-z0-9-]*Plugin[A-Za-z0-9-]*)", install)
+    validator_names = re.findall(
+        r"(?im)^function\s+([A-Za-z]+-(?:Assert|Test|Validate)[A-Za-z0-9-]*Plugin[A-Za-z0-9-]*)", install
+    )
     if not validator_names:
         validator_names = re.findall(
             r"(?im)^function\s+((?:Assert|Test|Validate)-[A-Za-z0-9-]*Plugin[A-Za-z0-9-]*)",
@@ -536,9 +546,7 @@ def test_doctor_can_only_clear_fixed_sqlite_gates_and_is_not_exposed_through_mcp
         rf"(?i)Join-Path\s+\$env:LOCALAPPDATA\s+[\"']{APP_DIRECTORY_NAME}[\"']",
         doctor,
     )
-    assert "data\\research.sqlite3" in doctor or (
-        '"data"' in doctor and '"research.sqlite3"' in doctor
-    )
+    assert "data\\research.sqlite3" in doctor or ('"data"' in doctor and '"research.sqlite3"' in doctor)
     assert '"-m", "xianyu_shopping_assistant.doctor"' in doctor
     assert re.search(r"(?i)&\s*\$PythonExe\s+@arguments", doctor)
     assert not re.search(r"(?i)\$PythonExe\s+-c\b", doctor)
@@ -563,10 +571,7 @@ def test_doctor_can_only_clear_fixed_sqlite_gates_and_is_not_exposed_through_mcp
     assert not re.search(r"(?i)\b(?:unlink|rmtree|remove)\s*\(", doctor_module)
 
     mcp_text = json.dumps(mcp, ensure_ascii=False).casefold()
-    tool_names = {
-        str(tool["name"])
-        for tool in cast(list[dict[str, Any]], tool_manifest["tools"])
-    }
+    tool_names = {str(tool["name"]) for tool in cast(list[dict[str, Any]], tool_manifest["tools"])}
     assert "doctor" not in mcp_text
     assert all("doctor" not in name.casefold() and "risk_resume" not in name.casefold() for name in tool_names)
     assert "mcp_server" not in doctor_module

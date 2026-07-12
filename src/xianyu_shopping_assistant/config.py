@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -118,7 +119,8 @@ class RuntimePaths:
         base = Path(local_app_data).expanduser()
         if not base.is_absolute():
             raise ConfigurationError("LOCALAPPDATA 必须是绝对路径。")
-        root = (base / APP_DIRECTORY_NAME).resolve(strict=False)
+        base = Path(os.path.abspath(base))
+        root = base / APP_DIRECTORY_NAME
         data_dir = _fixed_child(root, "data")
         logs_dir = _fixed_child(root, "logs")
         exports_dir = _fixed_child(root, "exports")
@@ -132,13 +134,24 @@ class RuntimePaths:
             database_path=data_dir / "research.sqlite3",
             encrypted_session_path=data_dir / "storage-state.dpapi",
             log_file=logs_dir / "assistant.log",
-            lifecycle_lock_path=base.resolve(strict=False) / f"{APP_DIRECTORY_NAME}.lifecycle.lock",
+            lifecycle_lock_path=base / f"{APP_DIRECTORY_NAME}.lifecycle.lock",
         )
 
     def ensure_directories(self) -> None:
-        """创建固定运行目录，不创建任何用户指定路径。"""
+        """逐级创建固定运行目录，并拒绝路径链中的重解析点。"""
         for directory in (self.root, self.data_dir, self.logs_dir, self.exports_dir, self.images_dir):
-            directory.mkdir(parents=True, exist_ok=True)
+            _assert_safe_runtime_path(directory)
+            try:
+                directory.mkdir(exist_ok=True)
+            except OSError:
+                raise ConfigurationError("固定运行目录无法安全创建。") from None
+            _assert_safe_runtime_path(directory)
+            try:
+                resolved = directory.resolve(strict=True)
+            except OSError:
+                raise ConfigurationError("固定运行目录无法安全解析。") from None
+            if not directory.is_dir() or not _same_lexical_path(directory, resolved):
+                raise ConfigurationError("固定运行目录越过词法路径或不是目录。")
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,10 +184,27 @@ def is_allowed_image_host(host: str) -> bool:
 
 
 def _fixed_child(root: Path, name: str) -> Path:
-    candidate = (root / name).resolve(strict=False)
-    if not candidate.is_relative_to(root):
+    candidate = root / name
+    if candidate.parent != root or candidate.name != name:
         raise ConfigurationError("固定运行路径越过了应用目录。")
     return candidate
+
+
+def _assert_safe_runtime_path(path: Path) -> None:
+    for candidate in (path, *path.parents):
+        try:
+            metadata = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise ConfigurationError("固定运行路径无法安全检查。") from None
+        attributes = int(getattr(metadata, "st_file_attributes", 0))
+        if stat.S_ISLNK(metadata.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ConfigurationError("固定运行路径包含重解析点，已拒绝启动。")
+
+
+def _same_lexical_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
 
 def _normalize_host(host: str) -> str:

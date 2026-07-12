@@ -405,19 +405,19 @@
 | 完成时间 | 2026-07-12 05:57:24 |
 | 备注 | 离线 fixture 不包含真实 Cookie 或账号数据。首次正式 Quick-check 为 5 passed/4 failed，原因是 E2E 风险断言误用了不存在的 `risk_state.reason` 列，已按真实 schema 改为 `reason_code`；第二次审计强化后的 Quick-check 为 10 passed/1 failed，发现 MCP `score_desc` 未遵循分析器持久 `rank_position` 的同分顺序，已统一分页排序。最终正式 Quick-check 11 passed，全量 536 passed，Ruff、格式、Action 文件严格 Pyright、fixture 契约、diff 与敏感扫描均通过。真实双连接工作流覆盖 5 个搜索页、跨词去重、DOM 降级、详情失败、固定评分/短名单/卖家/图片 oracle、报告及 JSONL/CSV；完整列表后重建平台与 worker 不重放，中途重启安全标记 partial 并继续别名；登录失效、挑战、403、429、取消及卖家风控后待处理图片在轮询和重启后均零外呼。两轮最终只读复核未发现剩余 P1/P2 |
 
-### Action 4.7: 运行发布 Gate 并安装个人插件 [⭕]
+### Action 4.7: 运行发布 Gate 并安装个人插件 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.6 |
 | 描述 | 运行全量 pytest、Ruff、Pyright、wheel、SBOM、插件校验和敏感扫描，然后执行实际个人安装与新任务发现性检查 |
-| 涉及文件 | `README.md` `docs/SAFETY.md` |
-| 验证命令 | `.runtime\python.exe -m pytest -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1` |
-| 验证预期 | 所有 Gate 通过，个人 marketplace 中插件已安装，Codex CLI 可列出插件和 MCP |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 构建产物和 SBOM 放入忽略目录，不提交 |
+| 涉及文件 | `README.md` `docs/SAFETY.md` `src/xianyu_shopping_assistant/{config,maintenance,repository,runtime,storage,worker}.py` `tests/unit/{test_maintenance,test_storage_migrations}.py` `tests/integration/test_worker.py` 及发布 Gate 触及文件 |
+| 验证命令 | `.runtime\python.exe -m pytest -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1` |
+| 验证预期 | 所有 Gate 通过，个人 marketplace 中插件安装记录唯一且启用；随后由用户新建 Codex 任务实际调用 `xianyu_get_status` 验证 companion MCP，`codex mcp list` 不作为充分证据 |
+| 重试次数 | 3/10 |
+| 完成时间 | 2026-07-12 07:59:57 |
+| 备注 | 构建产物和 SBOM 放入忽略目录，不提交。第 1 次正式 Gate：545 passed，Ruff、全仓格式、Pyright 0、wheel/sdist 均通过；实际安装因机器已有同版本 Python bundle 而未生成新目录，已改为固定哈希和 PSF 签名的 MSI 行政映像。第 2 次正式命令全部通过且完成幂等安装，随后供应链审计发现聚合 EXE 的中断下载缓存不能自愈，已统一改为临时下载、验证后原子提交。第 3 次正式命令仍为 545 passed 且安装成功，但发布审计发现启动维护会同步阻塞 MCP 事件循环；后续修复复核又发现陈旧文件引用、父任务取消孤儿线程及 fence 绑定边界，故保留为失败并继续修复。第 4 次正式 Gate 最终为 549 passed，Ruff、47 文件格式、全项目 Pyright 0、wheel/sdist、实际幂等安装、官方插件/Skill 校验、pip check、doctor、敏感扫描均通过；SBOM 为 81 个锁定组件、82 个依赖节点、17 个根直接依赖，SHA-256 `93ACD0D9DF0B8B392293D93A631E36EB33788D435BB657A54F80F9E538BF793D`。个人插件记录唯一且启用，已安装 companion MCP 实际握手得到 12 个工具并成功调用 `xianyu_get_status`；schema v6、平台调用 0、任务 0。维护改用线程内专用连接、单任务事务、事务内 fence 续租、协作取消和引用复检；两路最终只读审计均未发现 P1/P2。新 Codex 任务中的 UI 发现与扫码留给 Action 4.8 人工验收。 |
 
 ### Action 4.8: 执行真实关键词在线验收 [⭕]
 

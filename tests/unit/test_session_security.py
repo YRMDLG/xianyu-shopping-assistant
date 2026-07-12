@@ -1268,9 +1268,11 @@ class _RuntimePageSession:
         raise AssertionError("运行时关闭回归不允许访问平台页面。")
 
     async def aclose(self) -> None:
-        gate = self._connections.connections[0].execute(
-            "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
-        ).fetchone()
+        gate = (
+            self._connections.connections[0]
+            .execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1")
+            .fetchone()
+        )
         assert gate is not None and gate["active_operation_id"] is None
         self._timeline.append("platform_closed")
         self.closed = True
@@ -1295,9 +1297,7 @@ async def test_runtime_stop_closes_admission_then_waits_login_gate_before_databa
         ),
     )
     await runtime.start()
-    login_task = asyncio.create_task(
-        runtime.service.registry.invoke("xianyu_open_login", {"confirm": True})
-    )
+    login_task = asyncio.create_task(runtime.service.registry.invoke("xianyu_open_login", {"confirm": True}))
     await login.started.wait()
 
     stop_task = asyncio.create_task(runtime.stop())
@@ -1313,9 +1313,11 @@ async def test_runtime_stop_closes_admission_then_waits_login_gate_before_databa
     assert stopping.value.error.retryable is True
     assert stop_task.done() is False
     assert page_session.closed is False
-    gate = connections.connections[0].execute(
-        "SELECT active_operation_id, active_operation_kind FROM platform_gate WHERE singleton_id = 1"
-    ).fetchone()
+    gate = (
+        connections.connections[0]
+        .execute("SELECT active_operation_id, active_operation_kind FROM platform_gate WHERE singleton_id = 1")
+        .fetchone()
+    )
     assert gate is not None
     assert (gate["active_operation_id"], gate["active_operation_kind"]) == (
         "runtime-blocking-login",

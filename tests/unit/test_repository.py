@@ -492,10 +492,14 @@ def test_two_connections_cannot_commit_the_same_revision(tmp_path: Path) -> None
     config.paths.ensure_directories()
     initial_connection = initialize_database(config.paths.database_path)
     try:
-        job = ResearchRepository(initial_connection).create_or_reuse_job(
-            ResearchRequest(original_keyword="CAS 并发"),
-            now=datetime(2026, 7, 11, 6, 0, tzinfo=UTC),
-        ).job
+        job = (
+            ResearchRepository(initial_connection)
+            .create_or_reuse_job(
+                ResearchRequest(original_keyword="CAS 并发"),
+                now=datetime(2026, 7, 11, 6, 0, tzinfo=UTC),
+            )
+            .job
+        )
     finally:
         initial_connection.close()
     barrier = Barrier(2)
@@ -652,9 +656,7 @@ def test_cleanup_removes_only_expired_terminal_data_and_never_marks_sold(
         if state is TaskState.CANCELLED:
             return repo.cancel_job(job.job_id, now=old_time).job_id
         if state in {TaskState.WAITING_BUDGET, TaskState.PAUSED_LOGIN, TaskState.PAUSED_RISK}:
-            blocked_from_state = (
-                "collecting_search" if state is TaskState.WAITING_BUDGET else "queued"
-            )
+            blocked_from_state = "collecting_search" if state is TaskState.WAITING_BUDGET else "queued"
             resume_at = (
                 (old_time + timedelta(hours=1)).isoformat(timespec="milliseconds")
                 if state is TaskState.WAITING_BUDGET
@@ -758,8 +760,13 @@ def test_cleanup_removes_only_expired_terminal_data_and_never_marks_sold(
         (old_timestamp, old_timestamp),
     )
     risk_columns = (
-        "singleton_id", "paused", "reason_code", "detected_at",
-        "cleared_at", "clear_confirmation", "updated_at",
+        "singleton_id",
+        "paused",
+        "reason_code",
+        "detected_at",
+        "cleared_at",
+        "clear_confirmation",
+        "updated_at",
     )
     risk_before_row = connection.execute(
         f"SELECT {', '.join(risk_columns)} FROM risk_state WHERE singleton_id = 1"

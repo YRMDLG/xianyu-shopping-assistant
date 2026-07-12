@@ -102,8 +102,7 @@ def resume_risk(database_path: Path, *, now: datetime | None = None) -> bool:
             "SELECT paused, reason_code, detected_at FROM risk_state WHERE singleton_id = 1"
         ).fetchone()
         gate = connection.execute(
-            f"SELECT {', '.join(_ACTIVE_OPERATION_COLUMNS)}, quarantine_until "
-            "FROM platform_gate WHERE singleton_id = 1"
+            f"SELECT {', '.join(_ACTIVE_OPERATION_COLUMNS)}, quarantine_until FROM platform_gate WHERE singleton_id = 1"
         ).fetchone()
         if risk is None or gate is None:
             raise DoctorError("安全闸门表不完整，已拒绝恢复。")
@@ -204,9 +203,7 @@ def _validate_database(connection: sqlite3.Connection) -> None:
     user_version_row = connection.execute("PRAGMA user_version").fetchone()
     if user_version_row is None or int(user_version_row[0]) != LATEST_SCHEMA_VERSION:
         raise DoctorError("数据库 schema 版本不匹配，禁止自动迁移或恢复。")
-    versions = tuple(
-        int(row[0]) for row in connection.execute("SELECT version FROM schema_migration ORDER BY version")
-    )
+    versions = tuple(int(row[0]) for row in connection.execute("SELECT version FROM schema_migration ORDER BY version"))
     if versions != tuple(range(1, LATEST_SCHEMA_VERSION + 1)):
         raise DoctorError("数据库迁移记录不完整，禁止恢复。")
     quick_check = tuple(str(row[0]) for row in connection.execute("PRAGMA quick_check"))
@@ -217,9 +214,7 @@ def _validate_database(connection: sqlite3.Connection) -> None:
 
 
 def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
-    risk = connection.execute(
-        "SELECT paused, reason_code FROM risk_state WHERE singleton_id = 1"
-    ).fetchone()
+    risk = connection.execute("SELECT paused, reason_code FROM risk_state WHERE singleton_id = 1").fetchone()
     gate = connection.execute(
         f"SELECT login_paused, reason_code, {', '.join(_ACTIVE_OPERATION_COLUMNS)}, quarantine_until "
         "FROM platform_gate WHERE singleton_id = 1"
@@ -244,9 +239,7 @@ def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
         "SELECT count(*) FROM candidate_enrichment WHERE seller_status = 'collecting'",
     )
     risk_event_count = _count(connection, "SELECT count(*) FROM risk_event")
-    lease = connection.execute(
-        "SELECT expires_at FROM worker_lease WHERE lease_name = 'platform'"
-    ).fetchone()
+    lease = connection.execute("SELECT expires_at FROM worker_lease WHERE lease_name = 'platform'").fetchone()
     return Diagnosis(
         risk_paused=bool(int(risk["paused"])),
         risk_reason=_optional_text(risk["reason_code"]),

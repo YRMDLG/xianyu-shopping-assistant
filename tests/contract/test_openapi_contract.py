@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -66,15 +66,19 @@ FORBIDDEN_SAFETY_OVERRIDE = {
 
 
 def _load_yaml() -> dict[str, Any]:
-    payload = yaml.safe_load(OPENAPI_PATH.read_text(encoding="utf-8"))
+    payload: object = yaml.safe_load(OPENAPI_PATH.read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
-    return payload
+    mapping = cast(dict[object, object], payload)
+    assert all(isinstance(key, str) for key in mapping)
+    return cast(dict[str, Any], mapping)
 
 
 def _load_manifest() -> dict[str, Any]:
-    payload = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    payload: object = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     assert isinstance(payload, dict)
-    return payload
+    mapping = cast(dict[object, object], payload)
+    assert all(isinstance(key, str) for key in mapping)
+    return cast(dict[str, Any], mapping)
 
 
 def _operations(spec: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -90,25 +94,27 @@ def _request_schema(operation: dict[str, Any]) -> dict[str, Any]:
     return request_body["content"]["application/json"]["schema"]
 
 
-def _assert_concrete_schema(node: Any) -> None:
+def _assert_concrete_schema(node: object) -> None:
     if isinstance(node, dict):
+        mapping = cast(dict[object, object], node)
         assert "$ref" not in node, "输入 schema 不能包含生成器无法解析的 $ref"
-        for value in node.values():
+        for value in mapping.values():
             _assert_concrete_schema(value)
     elif isinstance(node, list):
-        for value in node:
+        for value in cast(list[object], node):
             _assert_concrete_schema(value)
 
 
-def _refs(node: Any) -> Iterator[str]:
+def _refs(node: object) -> Iterator[str]:
     if isinstance(node, dict):
-        ref = node.get("$ref")
+        mapping = cast(dict[object, object], node)
+        ref = mapping.get("$ref")
         if isinstance(ref, str):
             yield ref
-        for value in node.values():
+        for value in mapping.values():
             yield from _refs(value)
     elif isinstance(node, list):
-        for value in node:
+        for value in cast(list[object], node):
             yield from _refs(value)
 
 

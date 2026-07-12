@@ -341,7 +341,8 @@ async def test_all_detail_failures_enter_empty_evidence_analysis_without_shortli
     await _run_until_state(context, TaskState.ENRICHING)
 
     detail_ids = [call.item_id for call in context.port.calls if call.kind == "detail"]
-    assert sorted(detail_ids) == ["item-a", "item-c", "item-e"]
+    assert all(isinstance(item_id, str) for item_id in detail_ids)
+    assert sorted(item_id for item_id in detail_ids if isinstance(item_id, str)) == ["item-a", "item-c", "item-e"]
     assert (
         context.connection.execute(
             "SELECT count(*) FROM item_detail WHERE job_id = ?",

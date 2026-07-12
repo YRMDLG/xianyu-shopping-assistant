@@ -11,6 +11,12 @@ $ProgressPreference = "SilentlyContinue"
 $PluginName = "xianyu-shopping-assistant"
 $PythonVersion = "3.12.10"
 $PythonInstallerUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-amd64.exe"
+$PythonComponentBaseUrl = "https://www.python.org/ftp/python/$PythonVersion/amd64"
+$PythonComponents = [ordered]@{
+    "core" = "0075FE3C252B2AF487443A7FBF666C8055E2D111CE7A75DE7DF0A5D45EFB8794"
+    "exe" = "64BEF9BFC893CCE8C697020FD4564A4E62C7F06E8F4B8AC3C5DFEC37BDC56458"
+    "lib" = "699B862A3A0330114F8DDAE9B92E394B4EE93341BA90E19710982CAE62CD4079"
+}
 $ProjectRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $PluginSource = Join-Path $ProjectRoot "plugin\xianyu-shopping-assistant"
 $LockFile = Join-Path $ProjectRoot "requirements.lock"
@@ -164,9 +170,15 @@ function Get-ChromeExecutable {
 
 function Test-PythonDownloadEndpoint {
     try {
-        $response = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $PythonInstallerUrl -TimeoutSec 20
-        if ([int]$response.StatusCode -lt 200 -or [int]$response.StatusCode -ge 400) {
-            throw "HTTP $([int]$response.StatusCode)"
+        $downloadUrls = @($PythonInstallerUrl)
+        foreach ($componentName in $PythonComponents.Keys) {
+            $downloadUrls += "$PythonComponentBaseUrl/$componentName.msi"
+        }
+        foreach ($downloadUrl in $downloadUrls) {
+            $response = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $downloadUrl -TimeoutSec 20
+            if ([int]$response.StatusCode -lt 200 -or [int]$response.StatusCode -ge 400) {
+                throw "HTTP $([int]$response.StatusCode)：$downloadUrl"
+            }
         }
     }
     catch {
@@ -323,15 +335,24 @@ function Recover-MarketplaceTransaction {
 function Assert-PythonInstallerSignature {
     param([Parameter(Mandatory = $true)][string]$InstallerPath)
 
-    $signature = Get-AuthenticodeSignature -LiteralPath $InstallerPath
+    Assert-PythonFoundationSignature -ArtifactPath $InstallerPath -ArtifactLabel "Python 安装器"
+    Write-Check "Python 安装器签名有效且签名者正确。"
+}
+
+function Assert-PythonFoundationSignature {
+    param(
+        [Parameter(Mandatory = $true)][string]$ArtifactPath,
+        [Parameter(Mandatory = $true)][string]$ArtifactLabel
+    )
+
+    $signature = Get-AuthenticodeSignature -LiteralPath $ArtifactPath
     if ($signature.Status -ne "Valid") {
-        throw "Python 安装器 Authenticode 签名无效：$($signature.Status)"
+        throw "$ArtifactLabel Authenticode 签名无效：$($signature.Status)"
     }
     if (-not $signature.SignerCertificate -or
         $signature.SignerCertificate.Subject -notmatch "Python Software Foundation") {
-        throw "Python 安装器签名者不是 Python Software Foundation。"
+        throw "$ArtifactLabel 签名者不是 Python Software Foundation。"
     }
-    Write-Check "Python 安装器签名有效且签名者正确。"
 }
 
 function Invoke-CheckedCommand {
@@ -356,59 +377,99 @@ function Assert-PythonVersion {
     }
 }
 
-function Save-PythonRegistration {
-    param([Parameter(Mandatory = $true)][string]$BackupPath)
-
-    $versionKey = "HKCU:\Software\Python\PythonCore\3.12"
-    if (-not (Test-Path -LiteralPath $versionKey)) {
-        return $false
-    }
-    & reg.exe export "HKCU\Software\Python\PythonCore\3.12" $BackupPath /y | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
-        throw "无法备份现有 Python 3.12 用户注册，已拒绝安装。"
-    }
-    return $true
-}
-
-function Remove-OwnedPythonRegistration {
-    $versionKey = "HKCU:\Software\Python\PythonCore\3.12"
-    $installKey = Join-Path $versionKey "InstallPath"
-    if (-not (Test-Path -LiteralPath $installKey)) {
-        return
-    }
-    $registeredPath = (Get-Item -LiteralPath $installKey).GetValue("")
-    if (-not $registeredPath) {
-        return
-    }
-    $registeredFullPath = [System.IO.Path]::GetFullPath([string]$registeredPath).TrimEnd("\")
-    $pythonHomeFullPath = [System.IO.Path]::GetFullPath($PythonHome).TrimEnd("\")
-    if ($registeredFullPath.Equals($pythonHomeFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Remove-Item -LiteralPath $versionKey -Recurse -Force
-        Write-Check "已移除本应用 Python 的 py launcher 注册。"
-    }
-}
-
-function Restore-PythonRegistration {
+function Install-IsolatedPython {
     param(
-        [Parameter(Mandatory = $true)][bool]$Existed,
-        [Parameter(Mandatory = $true)][string]$BackupPath
+        [Parameter(Mandatory = $true)][string]$DownloadDirectory,
+        [Parameter(Mandatory = $true)][string]$TargetDirectory
     )
 
-    $versionKey = "HKCU:\Software\Python\PythonCore\3.12"
-    if ($Existed) {
-        if (Test-Path -LiteralPath $versionKey) {
-            Remove-Item -LiteralPath $versionKey -Recurse -Force
+    $componentDirectory = Join-Path $DownloadDirectory "python-$PythonVersion-components"
+    Assert-SafeFixedPath -Candidate $componentDirectory -Root $env:LOCALAPPDATA -Label "Python 组件目录"
+    New-Item -ItemType Directory -Path $componentDirectory -Force | Out-Null
+    foreach ($component in $PythonComponents.GetEnumerator()) {
+        $componentName = [string]$component.Key
+        $expectedHash = [string]$component.Value
+        $componentPath = Join-Path $componentDirectory "$componentName.msi"
+        Assert-SafeFixedPath -Candidate $componentPath -Root $env:LOCALAPPDATA -Label "Python 组件"
+        if (-not (Test-Path -LiteralPath $componentPath -PathType Leaf)) {
+            $temporaryDownload = "$componentPath.download-$([guid]::NewGuid().ToString("N")).tmp"
+            Assert-SafeFixedPath -Candidate $temporaryDownload -Root $env:LOCALAPPDATA -Label "Python 组件下载"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$PythonComponentBaseUrl/$componentName.msi" `
+                    -OutFile $temporaryDownload -TimeoutSec 180
+                Assert-PythonFoundationSignature -ArtifactPath $temporaryDownload `
+                    -ArtifactLabel "Python $componentName 组件"
+                $temporaryHash = (Get-FileHash -LiteralPath $temporaryDownload -Algorithm SHA256).Hash
+                if (-not $temporaryHash.Equals($expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Python $componentName 组件 SHA-256 不匹配。"
+                }
+                Move-Item -LiteralPath $temporaryDownload -Destination $componentPath
+            }
+            finally {
+                if (Test-Path -LiteralPath $temporaryDownload -PathType Leaf) {
+                    [System.IO.File]::Delete($temporaryDownload)
+                }
+            }
         }
-        & reg.exe import $BackupPath | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "恢复原有 Python 3.12 用户注册失败；备份保留在 $BackupPath。"
+        Assert-PythonFoundationSignature -ArtifactPath $componentPath `
+            -ArtifactLabel "Python $componentName 组件"
+        $actualHash = (Get-FileHash -LiteralPath $componentPath -Algorithm SHA256).Hash
+        if (-not $actualHash.Equals($expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Python $componentName 组件 SHA-256 不匹配。"
         }
     }
-    else {
-        Remove-OwnedPythonRegistration
+
+    $pythonStage = Join-Path $RuntimeRoot ("python.install-{0}" -f [guid]::NewGuid().ToString("N"))
+    Assert-SafeFixedPath -Candidate $pythonStage -Root $env:LOCALAPPDATA -Label "Python 暂存目录"
+    New-Item -ItemType Directory -Path $pythonStage | Out-Null
+    try {
+        foreach ($componentName in $PythonComponents.Keys) {
+            $componentPath = Join-Path $componentDirectory "$componentName.msi"
+            $msiArguments = @(
+                "/a",
+                "`"$componentPath`"",
+                "TARGETDIR=`"$pythonStage`"",
+                "/qn",
+                "/norestart"
+            )
+            $msiProcess = Start-Process -FilePath "$env:WINDIR\System32\msiexec.exe" `
+                -ArgumentList $msiArguments -Wait -PassThru -WindowStyle Hidden
+            if ($msiProcess.ExitCode -ne 0) {
+                throw "Python $componentName 组件展开失败，退出码：$($msiProcess.ExitCode)"
+            }
+        }
+        foreach ($componentName in $PythonComponents.Keys) {
+            $administrativePackage = Join-Path $pythonStage "$componentName.msi"
+            if (Test-Path -LiteralPath $administrativePackage -PathType Leaf) {
+                [System.IO.File]::Delete($administrativePackage)
+            }
+        }
+        $stagePython = Join-Path $pythonStage "python.exe"
+        foreach ($requiredPath in @(
+            $stagePython,
+            (Join-Path $pythonStage "python312.dll"),
+            (Join-Path $pythonStage "Lib\venv"),
+            (Join-Path $pythonStage "Lib\ensurepip")
+        )) {
+            if (-not (Test-Path -LiteralPath $requiredPath)) {
+                throw "Python 行政映像缺少必需文件：$requiredPath"
+            }
+        }
+        Assert-PythonVersion -Executable $stagePython
+        if (Test-Path -LiteralPath $TargetDirectory) {
+            if (-not (Test-Path -LiteralPath $TargetDirectory -PathType Container) -or
+                @(Get-ChildItem -Force -LiteralPath $TargetDirectory).Count -ne 0) {
+                throw "Python 目录已存在但不完整，请先运行 doctor.ps1 检查本地安装。"
+            }
+            [System.IO.Directory]::Delete($TargetDirectory, $false)
+        }
+        Move-Item -LiteralPath $pythonStage -Destination $TargetDirectory
     }
-    if (Test-Path -LiteralPath $BackupPath -PathType Leaf) {
-        [System.IO.File]::Delete($BackupPath)
+    finally {
+        if (Test-Path -LiteralPath $pythonStage -PathType Container) {
+            Assert-SafeFixedPath -Candidate $pythonStage -Root $RuntimeRoot -Label "Python 暂存清理目录"
+            [System.IO.Directory]::Delete($pythonStage, $true)
+        }
     }
 }
 
@@ -584,44 +645,40 @@ $InstallerPath = Join-Path $DownloadDirectory "python-$PythonVersion-amd64.exe"
 Assert-SafeFixedPath -Candidate $InstallerPath -Root $env:LOCALAPPDATA -Label "Python 安装器"
 
 if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
-    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
-        Write-Host "[安装] 正在下载 Python $PythonVersion 官方安装器。"
-        Invoke-WebRequest -UseBasicParsing -Uri $PythonInstallerUrl -OutFile $InstallerPath -TimeoutSec 180
-    }
-    Assert-PythonInstallerSignature -InstallerPath $InstallerPath
-    New-Item -ItemType Directory -Path $PythonHome -Force | Out-Null
-    $installerArguments = @(
-        "/quiet",
-        "InstallAllUsers=0",
-        "TargetDir=`"$PythonHome`"",
-        "Include_launcher=0",
-        "InstallLauncherAllUsers=0",
-        "AssociateFiles=0",
-        "Shortcuts=0",
-        "Include_test=0",
-        "Include_doc=0",
-        "PrependPath=0",
-        "AppendPath=0",
-        "CompileAll=0"
-    )
-    $registrationBackupPath = Join-Path $DownloadDirectory (
-        "python-registration-{0}.reg" -f [guid]::NewGuid().ToString("N")
-    )
-    Assert-SafeFixedPath -Candidate $registrationBackupPath -Root $env:LOCALAPPDATA -Label "Python 注册备份"
-    $registrationExisted = Save-PythonRegistration -BackupPath $registrationBackupPath
-    try {
-        $installerProcess = Start-Process -FilePath $InstallerPath -ArgumentList $installerArguments -Wait -PassThru -WindowStyle Hidden
-        if ($installerProcess.ExitCode -ne 0) {
-            throw "Python 安装失败，退出码：$($installerProcess.ExitCode)"
+    $installerVerified = $false
+    if (Test-Path -LiteralPath $InstallerPath -PathType Leaf) {
+        try {
+            Assert-PythonInstallerSignature -InstallerPath $InstallerPath
+            $installerVerified = $true
         }
-        Assert-PythonVersion -Executable $PythonExe
+        catch {
+            Write-Host "[安装] Python 安装器缓存无效，将重新下载并验证。"
+        }
     }
-    finally {
-        Restore-PythonRegistration -Existed $registrationExisted -BackupPath $registrationBackupPath
+    if (-not $installerVerified) {
+        $temporaryInstaller = "$InstallerPath.download-$([guid]::NewGuid().ToString("N")).tmp"
+        Assert-SafeFixedPath -Candidate $temporaryInstaller -Root $env:LOCALAPPDATA -Label "Python 安装器下载"
+        Write-Host "[安装] 正在下载 Python $PythonVersion 官方安装器。"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $PythonInstallerUrl -OutFile $temporaryInstaller -TimeoutSec 180
+            Assert-PythonInstallerSignature -InstallerPath $temporaryInstaller
+            if (Test-Path -LiteralPath $InstallerPath) {
+                if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+                    throw "Python 安装器缓存路径不是普通文件。"
+                }
+                [System.IO.File]::Delete($InstallerPath)
+            }
+            Move-Item -LiteralPath $temporaryInstaller -Destination $InstallerPath
+        }
+        finally {
+            if (Test-Path -LiteralPath $temporaryInstaller -PathType Leaf) {
+                [System.IO.File]::Delete($temporaryInstaller)
+            }
+        }
     }
+    Install-IsolatedPython -DownloadDirectory $DownloadDirectory -TargetDirectory $PythonHome
 }
 Assert-PythonVersion -Executable $PythonExe
-Remove-OwnedPythonRegistration
 
 if (-not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
     if (Test-Path -LiteralPath $VenvRoot) {

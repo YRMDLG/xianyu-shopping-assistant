@@ -515,17 +515,16 @@ class GoofishPagePlatform:
             if _is_target_document_risk(response, page=page):
                 document_risks.append(response)
                 page_risk_seen.set()
-            elif _is_target_api_response(response, page=page, api_path=api_path) and id(
-                response.request
-            ) in operation_requests:
+            elif (
+                _is_target_api_response(response, page=page, api_path=api_path)
+                and id(response.request) in operation_requests
+            ):
                 responses.append(response)
                 response_seen.set()
 
         page.on("request", observe_request)
         page.on("response", observe)
-        challenge_task = asyncio.create_task(
-            _monitor_visible_challenge(page, page_risk_seen, visible_challenges)
-        )
+        challenge_task = asyncio.create_task(_monitor_visible_challenge(page, page_risk_seen, visible_challenges))
         try:
             action_started = True
             document = await page.goto(target_url, wait_until="domcontentloaded")
@@ -597,19 +596,20 @@ class GoofishPagePlatform:
             if _is_target_document_risk(response, page=page):
                 document_risks.append(response)
                 page_risk_seen.set()
-            elif _is_target_api_response(
-                response,
-                page=page,
-                api_path=_SEARCH_API_PATH,
-            ) and id(response.request) in operation_requests:
+            elif (
+                _is_target_api_response(
+                    response,
+                    page=page,
+                    api_path=_SEARCH_API_PATH,
+                )
+                and id(response.request) in operation_requests
+            ):
                 responses.append(response)
                 response_seen.set()
 
         page.on("request", observe_request)
         page.on("response", observe)
-        challenge_task = asyncio.create_task(
-            _monitor_visible_challenge(page, page_risk_seen, visible_challenges)
-        )
+        challenge_task = asyncio.create_task(_monitor_visible_challenge(page, page_risk_seen, visible_challenges))
         try:
             next_buttons = page.locator(_NEXT_PAGE_SELECTOR)
             if await next_buttons.count() != 1:

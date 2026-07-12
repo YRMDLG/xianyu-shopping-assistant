@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 from typing import Protocol, cast
 
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
@@ -19,6 +22,12 @@ from xianyu_shopping_assistant.enrichment import (
     ResearchPipeline,
     SellerProfilePlatform,
 )
+from xianyu_shopping_assistant.logging import log_event
+from xianyu_shopping_assistant.maintenance import (
+    RetentionCleanupCancelled,
+    RetentionCleanupResult,
+    run_retention_cleanup,
+)
 from xianyu_shopping_assistant.platform import GoofishPagePlatform, PageSession
 from xianyu_shopping_assistant.safety import SafetyRepository
 from xianyu_shopping_assistant.service import AssistantService, LoginSession
@@ -27,8 +36,13 @@ from xianyu_shopping_assistant.session import (
     create_authenticated_page_session,
     create_chrome_login_session,
 )
-from xianyu_shopping_assistant.storage import initialize_database
-from xianyu_shopping_assistant.worker import ResearchWorker
+from xianyu_shopping_assistant.storage import initialize_database, open_database
+from xianyu_shopping_assistant.worker import (
+    WORKER_HEARTBEAT_INTERVAL,
+    ResearchWorker,
+    WorkerFence,
+    WorkerLeaseRepository,
+)
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -215,6 +229,9 @@ def create_runtime(
         if service_connection is worker_connection:
             raise RuntimeStateError("连接工厂返回了同一个 SQLite 连接。")
 
+        clock = resolved.clock or (lambda: datetime.now(UTC))
+        logger = logging.getLogger("xianyu_shopping_assistant")
+
         login_session, page_session = _create_sessions(
             runtime_config,
             service_connection,
@@ -226,7 +243,6 @@ def create_runtime(
         else:
             platform = cast(RuntimePlatform, GoofishPagePlatform(page_session))
         image_fetcher = resolved.image_fetcher or HttpxImageFetcher()
-        clock = resolved.clock or (lambda: datetime.now(UTC))
 
         def login_available() -> bool:
             return login_session.status() is LoginState.SAVED
@@ -263,11 +279,79 @@ def create_runtime(
         )
         analyzer = ResearchAnalyzer(worker_connection)
         pipeline = ResearchPipeline(collector, enricher, finalizer=analyzer)
+
+        async def run_startup_maintenance(fence: WorkerFence) -> None:
+            stop_requested = Event()
+
+            def cleanup_in_thread() -> RetentionCleanupResult:
+                maintenance_connection = open_database(runtime_config.paths.database_path)
+                try:
+                    leases = WorkerLeaseRepository(maintenance_connection)
+                    last_heartbeat: datetime | None = None
+
+                    def keep_lease_alive() -> None:
+                        nonlocal last_heartbeat
+                        current_time = clock()
+                        if last_heartbeat is not None and current_time - last_heartbeat < WORKER_HEARTBEAT_INTERVAL:
+                            return
+                        leases.heartbeat(fence, now=current_time)
+                        last_heartbeat = current_time
+
+                    def guard_transaction(connection: sqlite3.Connection) -> None:
+                        nonlocal last_heartbeat
+                        if connection is not maintenance_connection:
+                            raise RuntimeStateError("维护事务 guard 收到未知数据库连接。")
+                        current_time = clock()
+                        leases.heartbeat_in_transaction(fence, now=current_time)
+                        last_heartbeat = current_time
+
+                    return run_retention_cleanup(
+                        maintenance_connection,
+                        exports_dir=runtime_config.paths.exports_dir,
+                        images_dir=runtime_config.paths.images_dir,
+                        keep_lease_alive=keep_lease_alive,
+                        transaction_guard=guard_transaction,
+                        should_stop=stop_requested.is_set,
+                        now=clock(),
+                    )
+                finally:
+                    maintenance_connection.close()
+
+            cleanup_task = asyncio.create_task(
+                asyncio.to_thread(cleanup_in_thread),
+                name="xianyu-retention-cleanup-thread",
+            )
+            try:
+                cleanup = await _wait_for_maintenance_thread(cleanup_task)
+            except BaseException:
+                stop_requested.set()
+                await _finish_cancelled_maintenance(cleanup_task)
+                raise
+            if cleanup.changed:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "已完成本地三十天保留维护。",
+                    jobs_deleted=cleanup.database.jobs_deleted,
+                    catalog_items_deleted=cleanup.database.catalog_items_deleted,
+                    sellers_deleted=cleanup.database.sellers_deleted,
+                    exports_deleted=cleanup.exports_deleted,
+                    images_deleted=cleanup.images_deleted,
+                )
+            if cleanup.file_failures:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "部分过期生成文件无法安全清理，后续仍满足条件时重试。",
+                    failure_count=cleanup.file_failures,
+                )
+
         worker = ResearchWorker(
             worker_connection,
             SafetyRepository(worker_connection),
             pipeline,
             clock=clock,
+            startup_maintenance=run_startup_maintenance,
         )
         return AssistantRuntime(
             service,
@@ -283,6 +367,24 @@ def create_runtime(
         if service_connection is not None:
             service_connection.close()
         raise
+
+
+async def _wait_for_maintenance_thread(
+    cleanup_task: asyncio.Task[RetentionCleanupResult],
+) -> RetentionCleanupResult:
+    return await asyncio.shield(cleanup_task)
+
+
+async def _finish_cancelled_maintenance(
+    cleanup_task: asyncio.Task[RetentionCleanupResult],
+) -> None:
+    while not cleanup_task.done():
+        try:
+            await asyncio.wait({cleanup_task}, timeout=1.0)
+        except asyncio.CancelledError:
+            continue
+    with suppress(RetentionCleanupCancelled):
+        await cleanup_task
 
 
 def _create_sessions(

@@ -338,9 +338,7 @@ def _validate_response_evidence_fields(
 ) -> None:
     if not isinstance(response_scope, ResponseScope):
         raise SafetyInputError("响应作用域不是受支持的枚举值。")
-    if http_status is not None and (
-        type(http_status) is not int or not 100 <= http_status <= 599
-    ):
+    if http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599):
         raise SafetyInputError("HTTP 状态码超出有效范围。")
     if visible_challenge is not None and not isinstance(visible_challenge, ChallengeMarker):
         raise SafetyInputError("挑战标志不是受支持的枚举值。")
@@ -423,6 +421,8 @@ def extract_known_business_codes(ret_values: object) -> tuple[BusinessCode, ...]
         if code is not None and code not in found:
             found.append(code)
     return tuple(found)
+
+
 class SafetyRepository:
     """以 SQLite 立即事务管理预算、授权、暂停和专用恢复。"""
 
@@ -480,12 +480,8 @@ class SafetyRepository:
         self._process_login_paused = True
         with self._transaction():
             self._assert_worker_lease(worker_fence, current_time)
-            risk = self._connection.execute(
-                "SELECT paused FROM risk_state WHERE singleton_id = 1"
-            ).fetchone()
-            gate = self._connection.execute(
-                "SELECT * FROM platform_gate WHERE singleton_id = 1"
-            ).fetchone()
+            risk = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
+            gate = self._connection.execute("SELECT * FROM platform_gate WHERE singleton_id = 1").fetchone()
             job = self._connection.execute(
                 "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
                 (job_id,),
@@ -526,9 +522,7 @@ class SafetyRepository:
                     (job_id, timestamp),
                 )
             placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
-            pausable_values = tuple(
-                state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str)
-            )
+            pausable_values = tuple(state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str))
             self._connection.execute(
                 f"""
                 UPDATE research_job
@@ -773,9 +767,7 @@ class SafetyRepository:
                     expected_phase=ReservationOutcome.RESERVED.value,
                     worker_fence=worker_fence,
                 )
-                authorization_error = ReservationUsedError(
-                    "平台调用预留已过期或任务阶段已变化，预留已安全取消。"
-                )
+                authorization_error = ReservationUsedError("平台调用预留已过期或任务阶段已变化，预留已安全取消。")
             else:
                 cursor = self._connection.execute(
                     """
@@ -1135,9 +1127,7 @@ class SafetyRepository:
             )
         if checkpoint_failed:
             self._process_latch.trip()
-            raise SafetyStorageError(
-                "风险暂停已持久化，但领域失败检查点未能同步，当前进程已停止平台外呼。"
-            )
+            raise SafetyStorageError("风险暂停已持久化，但领域失败检查点未能同步，当前进程已停止平台外呼。")
 
     def trip_passive_http_risk(
         self,
@@ -1253,9 +1243,7 @@ class SafetyRepository:
             quarantine_until = self._quarantine_until()
             if quarantine_until is not None and current_time < quarantine_until:
                 raise PlatformRecoveryWaitingError(quarantine_until)
-            risk_row = self._connection.execute(
-                "SELECT paused FROM risk_state WHERE singleton_id = 1"
-            ).fetchone()
+            risk_row = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
             if risk_row is None:
                 raise SafetyStorageError("风险安全闸门缺失，当前进程已停止平台外呼。")
             if bool(risk_row["paused"]):
@@ -1305,9 +1293,7 @@ class SafetyRepository:
                 ReservationOutcome.PLATFORM_CALLED.value,
                 job_id=None,
             )
-            risk_row = self._connection.execute(
-                "SELECT paused FROM risk_state WHERE singleton_id = 1"
-            ).fetchone()
+            risk_row = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
             if risk_row is None:
                 raise SafetyStorageError("风险安全闸门缺失，当前进程已停止平台外呼。")
             risk_paused = bool(risk_row["paused"])
@@ -1317,9 +1303,7 @@ class SafetyRepository:
                     operation_id,
                     expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
                 )
-                completion_error = RiskPausedError(
-                    "扫码期间检测到平台风控，登录暂停未被清除。"
-                )
+                completion_error = RiskPausedError("扫码期间检测到平台风控，登录暂停未被清除。")
             else:
                 self._connection.execute(
                     """
@@ -1415,9 +1399,7 @@ class SafetyRepository:
                 expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
             )
             placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
-            pausable_values = tuple(
-                state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str)
-            )
+            pausable_values = tuple(state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str))
             self._connection.execute(
                 f"""
                 UPDATE research_job
@@ -1770,16 +1752,12 @@ class SafetyRepository:
             raise WorkerLeaseLostError("worker 租约已过期或被接管，禁止继续平台操作。")
 
     def _assert_unfenced_research_allowed(self) -> None:
-        row = self._connection.execute(
-            "SELECT 1 FROM worker_lease WHERE lease_name = 'platform'"
-        ).fetchone()
+        row = self._connection.execute("SELECT 1 FROM worker_lease WHERE lease_name = 'platform'").fetchone()
         if row is not None:
             raise WorkerLeaseLostError("worker 租约体系已启用，禁止无 fencing 的研究操作。")
 
     def _quarantine_until(self) -> datetime | None:
-        row = self._connection.execute(
-            "SELECT quarantine_until FROM platform_gate WHERE singleton_id = 1"
-        ).fetchone()
+        row = self._connection.execute("SELECT quarantine_until FROM platform_gate WHERE singleton_id = 1").fetchone()
         if row is None:
             raise SafetyStorageError("平台单飞闸门缺失，当前进程已停止平台外呼。")
         return _parse_optional_time(row["quarantine_until"])
@@ -1929,9 +1907,7 @@ class SafetyRepository:
         if self._process_risk_paused:
             raise RiskPausedError("平台风险已暂停，doctor 确认前禁止平台外呼。")
         if self._process_login_paused:
-            row = self._connection.execute(
-                "SELECT login_paused FROM platform_gate WHERE singleton_id = 1"
-            ).fetchone()
+            row = self._connection.execute("SELECT login_paused FROM platform_gate WHERE singleton_id = 1").fetchone()
             if row is None:
                 self._process_latch.trip()
                 raise SafetyStorageError("登录安全闸门缺失，当前进程已停止平台外呼。")
@@ -1940,12 +1916,8 @@ class SafetyRepository:
             self._process_login_paused = False
 
     def _raise_if_database_paused(self) -> None:
-        risk_row = self._connection.execute(
-            "SELECT paused FROM risk_state WHERE singleton_id = 1"
-        ).fetchone()
-        login_row = self._connection.execute(
-            "SELECT login_paused FROM platform_gate WHERE singleton_id = 1"
-        ).fetchone()
+        risk_row = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
+        login_row = self._connection.execute("SELECT login_paused FROM platform_gate WHERE singleton_id = 1").fetchone()
         if risk_row is None or login_row is None:
             self._process_latch.trip()
             raise SafetyStorageError("安全闸门记录缺失，当前进程已停止平台外呼。")
@@ -2069,9 +2041,7 @@ class GuardedPlatformNavigator:
                         failure_checkpoint=failure_checkpoint,
                         now=self._stage_time(now),
                     )
-                raise PlatformNavigationError(
-                    "平台导航超过固定超时，调用结果未知且禁止自动重试。"
-                ) from None
+                raise PlatformNavigationError("平台导航超过固定超时，调用结果未知且禁止自动重试。") from None
             except SafetyInputError:
                 self._repository.fail_closed_authorized_call(
                     operation_key,

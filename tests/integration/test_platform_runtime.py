@@ -1106,9 +1106,7 @@ async def test_search_detail_and_seller_use_structured_dom_fallback_without_matc
 async def test_detail_and_seller_dom_fallback_require_independent_identity_sources() -> None:
     detail_page = ScriptedPage(final_url=DETAIL_PAGE_URL, dom_payload=None)
     seller_page = ScriptedPage(final_url=SELLER_PAGE_URL, dom_payload=None)
-    platform = GoofishPagePlatform(
-        cast(PageSession, ScriptedPageSession((detail_page, seller_page)))
-    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((detail_page, seller_page))))
 
     detail = await platform.fetch_item_detail(item_id="item-a")
     seller = await platform.fetch_seller_profile("seller-a")

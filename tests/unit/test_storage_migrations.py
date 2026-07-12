@@ -72,10 +72,11 @@ def v3_connection(
             migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 3)
             apply_migrations(database)
         assert get_schema_version(database) == 3
-        assert [
-            int(row[0])
-            for row in database.execute("SELECT version FROM schema_migration ORDER BY version")
-        ] == [1, 2, 3]
+        assert [int(row[0]) for row in database.execute("SELECT version FROM schema_migration ORDER BY version")] == [
+            1,
+            2,
+            3,
+        ]
         yield database
     finally:
         database.close()
@@ -97,10 +98,12 @@ def v4_connection(
             migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 4)
             apply_migrations(database)
         assert get_schema_version(database) == 4
-        assert [
-            int(row[0])
-            for row in database.execute("SELECT version FROM schema_migration ORDER BY version")
-        ] == [1, 2, 3, 4]
+        assert [int(row[0]) for row in database.execute("SELECT version FROM schema_migration ORDER BY version")] == [
+            1,
+            2,
+            3,
+            4,
+        ]
         yield database
     finally:
         database.close()
@@ -266,12 +269,12 @@ def _seed_v3_research_operation(
 def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection: sqlite3.Connection) -> None:
     tables = {
         str(row[0])
-        for row in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        for row in connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
     }
     table_list = {
-        str(row[1]): int(row[5])
-        for row in connection.execute("PRAGMA table_list")
-        if str(row[1]) in EXPECTED_TABLES
+        str(row[1]): int(row[5]) for row in connection.execute("PRAGMA table_list") if str(row[1]) in EXPECTED_TABLES
     }
 
     assert tables == EXPECTED_TABLES
@@ -282,12 +285,10 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 5
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 6
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
-        for row in connection.execute(
-            "SELECT version, name, length(checksum) AS checksum_length FROM schema_migration"
-        )
+        for row in connection.execute("SELECT version, name, length(checksum) AS checksum_length FROM schema_migration")
     ]
     assert migration_rows == [
         (1, "initial_research_schema", 64),
@@ -295,6 +296,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         (3, "add_persistent_safety_gates", 64),
         (4, "add_worker_fencing_and_recovery_quarantine", 64),
         (5, "add_analysis_revision_marker", 64),
+        (6, "add_retention_cleanup_indexes", 64),
     ]
     job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
     query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
@@ -351,6 +353,15 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         "budget_event_single_inflight",
         "risk_event_time",
         "worker_lease_expiry",
+        "research_job_retention",
+        "catalog_item_retention",
+        "seller_retention",
+        "export_record_relative_name",
+        "item_image_cached_name",
+        "query_item_item_lookup",
+        "research_item_item_lookup",
+        "item_detail_seller_lookup",
+        "seller_attempt_seller_lookup",
     } <= indexes
 
 
@@ -370,7 +381,7 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
 
 
@@ -397,16 +408,12 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
             7,
         ),
     )
-    columns_before = {
-        str(row["name"]) for row in v4_connection.execute("PRAGMA table_info(research_job)")
-    }
+    columns_before = {str(row["name"]) for row in v4_connection.execute("PRAGMA table_info(research_job)")}
     assert {"analysis_version", "analysis_revision"}.isdisjoint(columns_before)
 
     apply_migrations(v4_connection)
 
-    columns_after = {
-        str(row["name"]): row for row in v4_connection.execute("PRAGMA table_info(research_job)")
-    }
+    columns_after = {str(row["name"]): row for row in v4_connection.execute("PRAGMA table_info(research_job)")}
     for column_name in ("analysis_version", "analysis_revision"):
         column = columns_after[column_name]
         assert str(column["type"]) == "INTEGER"
@@ -433,13 +440,11 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         0,
         0,
     )
-    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 5
+    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 6
     assert [
         (int(row["version"]), str(row["name"]))
-        for row in v4_connection.execute(
-            "SELECT version, name FROM schema_migration ORDER BY version"
-        )
-    ][-1] == (5, "add_analysis_revision_marker")
+        for row in v4_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
+    ][-1] == (6, "add_retention_cleanup_indexes")
     assert tuple(v4_connection.execute("PRAGMA foreign_key_check")) == ()
     assert v4_connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
@@ -462,18 +467,24 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         ).fetchone()
     )
     apply_migrations(v4_connection)
-    assert tuple(
-        v4_connection.execute(
-            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+    assert (
+        tuple(
+            v4_connection.execute(
+                "SELECT type, name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+            )
         )
-    ) == schema_before_repeat
-    assert tuple(
-        v4_connection.execute(
-            "SELECT * FROM research_job WHERE job_id = ?",
-            (job_id,),
-        ).fetchone()
-    ) == job_before_repeat
-    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
+        == schema_before_repeat
+    )
+    assert (
+        tuple(
+            v4_connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        )
+        == job_before_repeat
+    )
+    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
 
 
 def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
@@ -558,9 +569,7 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
         login_gate = database.execute(
             "SELECT login_paused, reason_code FROM platform_gate WHERE singleton_id = 1"
         ).fetchone()
-        risk_gate = database.execute(
-            "SELECT paused, reason_code FROM risk_state WHERE singleton_id = 1"
-        ).fetchone()
+        risk_gate = database.execute("SELECT paused, reason_code FROM risk_state WHERE singleton_id = 1").fetchone()
         assert login_gate is not None
         assert (int(login_gate["login_paused"]), str(login_gate["reason_code"])) == (
             1,
@@ -579,7 +588,7 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
             "legacy-reserved": "cancelled_without_call",
             "legacy-called": "failed",
         }
-        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 5
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 6
         assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
     finally:
         database.close()
@@ -588,15 +597,9 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
 def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
     v3_connection: sqlite3.Connection,
 ) -> None:
-    budget_columns_before = {
-        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(budget_event)")
-    }
-    gate_columns_before = {
-        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")
-    }
-    job_columns_before = {
-        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(research_job)")
-    }
+    budget_columns_before = {str(row[1]) for row in v3_connection.execute("PRAGMA table_info(budget_event)")}
+    gate_columns_before = {str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")}
+    job_columns_before = {str(row[1]) for row in v3_connection.execute("PRAGMA table_info(research_job)")}
     assert {"worker_owner_id", "worker_fencing_token"}.isdisjoint(budget_columns_before)
     assert {
         "active_worker_owner_id",
@@ -608,15 +611,9 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
 
     apply_migrations(v3_connection)
 
-    budget_columns_after = {
-        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(budget_event)")
-    }
-    gate_columns_after = {
-        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")
-    }
-    job_columns_after = {
-        str(row[1]) for row in v3_connection.execute("PRAGMA table_info(research_job)")
-    }
+    budget_columns_after = {str(row[1]) for row in v3_connection.execute("PRAGMA table_info(budget_event)")}
+    gate_columns_after = {str(row[1]) for row in v3_connection.execute("PRAGMA table_info(platform_gate)")}
+    job_columns_after = {str(row[1]) for row in v3_connection.execute("PRAGMA table_info(research_job)")}
     assert {"worker_owner_id", "worker_fencing_token"} <= budget_columns_after
     assert {
         "active_worker_owner_id",
@@ -625,21 +622,20 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         "quarantine_reason",
     } <= gate_columns_after
     assert {"analysis_version", "analysis_revision"} <= job_columns_after
-    assert get_schema_version(v3_connection) == 5
+    assert get_schema_version(v3_connection) == 6
     assert [
         (int(row["version"]), str(row["name"]))
-        for row in v3_connection.execute(
-            "SELECT version, name FROM schema_migration ORDER BY version"
-        )
+        for row in v3_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
     ] == [
         (1, "initial_research_schema"),
         (2, "add_job_revision"),
         (3, "add_persistent_safety_gates"),
         (4, "add_worker_fencing_and_recovery_quarantine"),
         (5, "add_analysis_revision_marker"),
+        (6, "add_retention_cleanup_indexes"),
     ]
     apply_migrations(v3_connection)
-    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
+    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
 
 
 @pytest.mark.parametrize("kind", ["search", "detail", "seller"])
@@ -757,15 +753,11 @@ def test_v3_research_inflight_is_conservatively_settled(
             (budget_event_id,),
         ).fetchone()
         assert attempt_row is not None
-        assert str(attempt_row["status"]) == (
-            "permanent_failure" if phase == "platform_called" else "cancelled"
-        )
+        assert str(attempt_row["status"]) == ("permanent_failure" if phase == "platform_called" else "cancelled")
         assert attempt_row["started_at"] is not None
         assert attempt_row["finished_at"] is not None
         assert str(attempt_row["error_code"]) == (
-            "worker_crash_after_platform_call"
-            if phase == "platform_called"
-            else "worker_crash_before_platform_call"
+            "worker_crash_after_platform_call" if phase == "platform_called" else "worker_crash_before_platform_call"
         )
     else:
         attempt_row = v3_connection.execute(
@@ -776,15 +768,11 @@ def test_v3_research_inflight_is_conservatively_settled(
             (budget_event_id,),
         ).fetchone()
         assert attempt_row is not None
-        assert str(attempt_row["status"]) == (
-            "permanent_failure" if phase == "platform_called" else "cancelled"
-        )
+        assert str(attempt_row["status"]) == ("permanent_failure" if phase == "platform_called" else "cancelled")
         assert attempt_row["started_at"] is not None
         assert attempt_row["finished_at"] is not None
         assert str(attempt_row["error_code"]) == (
-            "worker_crash_after_platform_call"
-            if phase == "platform_called"
-            else "worker_crash_before_platform_call"
+            "worker_crash_after_platform_call" if phase == "platform_called" else "worker_crash_before_platform_call"
         )
     assert tuple(v3_connection.execute("PRAGMA foreign_key_check")) == ()
 
@@ -1053,10 +1041,13 @@ def test_v3_committed_success_checkpoint_wins_over_stale_platform_called_ledger(
             None,
         )
         assert str(parent_row["detail_status"]) == "succeeded"
-        assert v3_connection.execute(
-            "SELECT count(*) FROM item_detail WHERE attempt_id = ?",
-            (active_attempt_id,),
-        ).fetchone()[0] == 1
+        assert (
+            v3_connection.execute(
+                "SELECT count(*) FROM item_detail WHERE attempt_id = ?",
+                (active_attempt_id,),
+            ).fetchone()[0]
+            == 1
+        )
     else:
         attempt_row = v3_connection.execute(
             "SELECT status, error_code FROM seller_attempt WHERE seller_attempt_id = ?",
@@ -1073,10 +1064,13 @@ def test_v3_committed_success_checkpoint_wins_over_stale_platform_called_ledger(
             None,
         )
         assert str(parent_row["seller_status"]) == "succeeded"
-        assert v3_connection.execute(
-            "SELECT count(*) FROM seller_snapshot WHERE seller_attempt_id = ?",
-            (active_attempt_id,),
-        ).fetchone()[0] == 1
+        assert (
+            v3_connection.execute(
+                "SELECT count(*) FROM seller_snapshot WHERE seller_attempt_id = ?",
+                (active_attempt_id,),
+            ).fetchone()[0]
+            == 1
+        )
 
 
 def test_v3_search_page_is_preserved_but_unknown_platform_call_stays_partial(
@@ -1382,13 +1376,9 @@ def test_worker_owner_and_fencing_token_are_coupled(connection: sqlite3.Connecti
         (job_id, _LEGACY_NOW),
     )
     with pytest.raises(sqlite3.IntegrityError):
-        connection.execute(
-            "UPDATE platform_gate SET active_worker_owner_id = NULL WHERE singleton_id = 1"
-        )
+        connection.execute("UPDATE platform_gate SET active_worker_owner_id = NULL WHERE singleton_id = 1")
     with pytest.raises(sqlite3.IntegrityError):
-        connection.execute(
-            "UPDATE platform_gate SET active_fencing_token = NULL WHERE singleton_id = 1"
-        )
+        connection.execute("UPDATE platform_gate SET active_fencing_token = NULL WHERE singleton_id = 1")
     row = connection.execute(
         """
         SELECT active_worker_owner_id, active_fencing_token
@@ -1425,13 +1415,9 @@ def test_quarantine_time_and_reason_are_coupled(connection: sqlite3.Connection) 
         (_LEGACY_NOW,),
     )
     with pytest.raises(sqlite3.IntegrityError):
-        connection.execute(
-            "UPDATE platform_gate SET quarantine_until = NULL WHERE singleton_id = 1"
-        )
+        connection.execute("UPDATE platform_gate SET quarantine_until = NULL WHERE singleton_id = 1")
     with pytest.raises(sqlite3.IntegrityError):
-        connection.execute(
-            "UPDATE platform_gate SET quarantine_reason = NULL WHERE singleton_id = 1"
-        )
+        connection.execute("UPDATE platform_gate SET quarantine_reason = NULL WHERE singleton_id = 1")
     connection.execute(
         """
         UPDATE platform_gate SET quarantine_until = NULL, quarantine_reason = NULL
@@ -1534,9 +1520,7 @@ def test_platform_gate_requires_one_complete_cross_process_operation(
         (job_id, "6" * 64, now, now),
     )
     with pytest.raises(sqlite3.IntegrityError):
-        connection.execute(
-            "UPDATE platform_gate SET active_operation_id = 'incomplete' WHERE singleton_id = 1"
-        )
+        connection.execute("UPDATE platform_gate SET active_operation_id = 'incomplete' WHERE singleton_id = 1")
     with pytest.raises(sqlite3.IntegrityError):
         connection.execute(
             """
@@ -1580,9 +1564,7 @@ def test_platform_gate_requires_one_complete_cross_process_operation(
         """,
         (now, now),
     )
-    row = connection.execute(
-        "SELECT active_operation_kind, active_operation_phase FROM platform_gate"
-    ).fetchone()
+    row = connection.execute("SELECT active_operation_kind, active_operation_phase FROM platform_gate").fetchone()
     assert row is not None
     assert (str(row["active_operation_kind"]), str(row["active_operation_phase"])) == (
         "login",
@@ -1841,9 +1823,12 @@ def test_newer_or_conflicting_migration_is_rejected(tmp_path: Path) -> None:
         with pytest.raises(StorageError, match="高于"):
             apply_migrations(connection)
         assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 1
-        assert connection.execute(
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'research_job'"
-        ).fetchone()[0] == 0
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'research_job'"
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         connection.close()
 
@@ -1855,9 +1840,12 @@ def test_future_user_version_without_record_is_rejected(tmp_path: Path) -> None:
     try:
         with pytest.raises(StorageError, match="高于"):
             apply_migrations(connection)
-        assert connection.execute(
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'research_job'"
-        ).fetchone()[0] == 0
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'research_job'"
+            ).fetchone()[0]
+            == 0
+        )
     finally:
         connection.close()
 
@@ -1871,9 +1859,7 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         apply_migrations(connection)
     connection.execute(
         "UPDATE schema_migration SET checksum = ? WHERE version = 1",
-        (
-            cast(Any, storage)._migration_checksum(cast(Any, storage)._MIGRATIONS[0]),
-        ),
+        (cast(Any, storage)._migration_checksum(cast(Any, storage)._MIGRATIONS[0]),),
     )
 
     migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
@@ -1892,11 +1878,14 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
     with pytest.raises(StorageError, match="已回滚"):
         apply_migrations(connection)
     assert connection.in_transaction is False
-    assert connection.execute(
-        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'must_rollback'"
-    ).fetchone()[0] == 0
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 5
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'must_rollback'"
+        ).fetchone()[0]
+        == 0
+    )
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 6
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -1916,12 +1905,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [5, 5]
+    assert versions == [6, 6]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 5
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

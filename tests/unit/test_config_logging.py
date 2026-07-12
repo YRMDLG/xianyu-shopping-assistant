@@ -129,11 +129,7 @@ def test_safety_defaults_and_host_allowlists_match_plan(tmp_path: Path) -> None:
     assert not is_allowed_image_host("evil.alicdn.com")
 
     manifest = json.loads(Path("generated/tool_manifest.json").read_text(encoding="utf-8"))
-    input_names = {
-        name
-        for tool in manifest["tools"]
-        for name in tool["inputSchema"]["properties"]
-    }
+    input_names = {name for tool in manifest["tools"] for name in tool["inputSchema"]["properties"]}
     assert input_names.isdisjoint(
         {
             "min_interval_seconds",

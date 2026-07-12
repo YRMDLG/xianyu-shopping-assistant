@@ -322,9 +322,7 @@ def test_skill_polls_after_enrichment_and_reads_report_only_in_reportable_termin
     ), "必须明确报告只允许在 completed/partial 读取"
 
     evidence_section = body.split("## 5. 读取最终证据", 1)[1].split("## 6. 处理工具错误", 1)[0]
-    assert evidence_section.index("xianyu_get_research_report") < evidence_section.index(
-        "xianyu_get_candidate_details"
-    )
+    assert evidence_section.index("xianyu_get_research_report") < evidence_section.index("xianyu_get_candidate_details")
     assert "report_not_ready" in evidence_section
     assert "不输出购买推荐" in evidence_section
     assert "不得传空 `candidate_ids`" in evidence_section

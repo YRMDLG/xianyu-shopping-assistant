@@ -4,7 +4,7 @@ import base64
 import json
 import sqlite3
 import unicodedata
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -849,37 +849,99 @@ class ResearchRepository:
             total=total,
         )
 
-    def cleanup_expired_data(self, *, now: datetime | None = None) -> CleanupResult:
-        """删除超过固定 30 天的终态任务，不触碰预算、风险或登录态文件。"""
+    def cleanup_expired_data(
+        self,
+        *,
+        now: datetime | None = None,
+        batch_size: int | None = None,
+        transaction_guard: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> CleanupResult:
+        """删除超过固定 30 天的终态任务，可限制单次级联规模。"""
+        if batch_size is not None and (type(batch_size) is not int or not 1 <= batch_size <= 1000):
+            raise RepositoryError("保留清理批次必须是 1 到 1000 的整数。")
         cutoff = _format_time(_ensure_utc(now) - timedelta(days=DEFAULT_SAFETY_POLICY.snapshot_retention_days))
         with self._transaction():
-            job_cursor = self._connection.execute(
-                """
-                DELETE FROM research_job
-                WHERE state IN ('completed', 'partial', 'failed', 'cancelled')
-                  AND finished_at IS NOT NULL
-                  AND finished_at < ?
-                """,
-                (cutoff,),
-            )
-            item_cursor = self._connection.execute(
-                """
-                DELETE FROM catalog_item
-                WHERE last_seen_at < ?
-                  AND NOT EXISTS (SELECT 1 FROM research_item ri WHERE ri.item_id = catalog_item.item_id)
-                  AND NOT EXISTS (SELECT 1 FROM item_snapshot s WHERE s.item_id = catalog_item.item_id)
-                """,
-                (cutoff,),
-            )
-            seller_cursor = self._connection.execute(
-                """
-                DELETE FROM seller
-                WHERE last_seen_at < ?
-                  AND NOT EXISTS (SELECT 1 FROM item_detail d WHERE d.seller_id = seller.seller_id)
-                  AND NOT EXISTS (SELECT 1 FROM seller_attempt a WHERE a.seller_id = seller.seller_id)
-                """,
-                (cutoff,),
-            )
+            if transaction_guard is not None:
+                transaction_guard(self._connection)
+            if batch_size is None:
+                job_cursor = self._connection.execute(
+                    """
+                    DELETE FROM research_job
+                    WHERE state IN ('completed', 'partial', 'failed', 'cancelled')
+                      AND finished_at IS NOT NULL
+                      AND finished_at < ?
+                    """,
+                    (cutoff,),
+                )
+                item_cursor = self._connection.execute(
+                    """
+                    DELETE FROM catalog_item
+                    WHERE last_seen_at < ?
+                      AND NOT EXISTS (SELECT 1 FROM research_item ri WHERE ri.item_id = catalog_item.item_id)
+                      AND NOT EXISTS (SELECT 1 FROM item_snapshot s WHERE s.item_id = catalog_item.item_id)
+                    """,
+                    (cutoff,),
+                )
+                seller_cursor = self._connection.execute(
+                    """
+                    DELETE FROM seller
+                    WHERE last_seen_at < ?
+                      AND NOT EXISTS (SELECT 1 FROM item_detail d WHERE d.seller_id = seller.seller_id)
+                      AND NOT EXISTS (SELECT 1 FROM seller_attempt a WHERE a.seller_id = seller.seller_id)
+                    """,
+                    (cutoff,),
+                )
+            else:
+                job_cursor = self._connection.execute(
+                    """
+                    DELETE FROM research_job
+                    WHERE job_id IN (
+                        SELECT job_id FROM research_job
+                        WHERE state IN ('completed', 'partial', 'failed', 'cancelled')
+                          AND finished_at IS NOT NULL
+                          AND finished_at < ?
+                        ORDER BY finished_at, job_id
+                        LIMIT ?
+                    )
+                    """,
+                    (cutoff, batch_size),
+                )
+                item_cursor = self._connection.execute(
+                    """
+                    DELETE FROM catalog_item
+                    WHERE item_id IN (
+                        SELECT candidate.item_id FROM catalog_item AS candidate
+                        WHERE candidate.last_seen_at < ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM research_item ri WHERE ri.item_id = candidate.item_id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM item_snapshot snapshot WHERE snapshot.item_id = candidate.item_id
+                          )
+                        ORDER BY candidate.last_seen_at, candidate.item_id
+                        LIMIT ?
+                    )
+                    """,
+                    (cutoff, batch_size),
+                )
+                seller_cursor = self._connection.execute(
+                    """
+                    DELETE FROM seller
+                    WHERE seller_id IN (
+                        SELECT candidate.seller_id FROM seller AS candidate
+                        WHERE candidate.last_seen_at < ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM item_detail detail WHERE detail.seller_id = candidate.seller_id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM seller_attempt attempt WHERE attempt.seller_id = candidate.seller_id
+                          )
+                        ORDER BY candidate.last_seen_at, candidate.seller_id
+                        LIMIT ?
+                    )
+                    """,
+                    (cutoff, batch_size),
+                )
             return CleanupResult(
                 jobs_deleted=job_cursor.rowcount,
                 catalog_items_deleted=item_cursor.rowcount,
