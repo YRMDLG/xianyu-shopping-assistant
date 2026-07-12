@@ -27,7 +27,7 @@ from xianyu_shopping_assistant.analysis import (
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
 from xianyu_shopping_assistant.enrichment import EnrichmentError
 from xianyu_shopping_assistant.export import DatasetExporter, ExportError, ExportFormat
-from xianyu_shopping_assistant.models import ErrorEnvelope, TaskState, ToolError
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, ErrorEnvelope, TaskState, ToolError
 from xianyu_shopping_assistant.registry import (
     MAX_TOOL_ATTACHMENT_BYTES,
     BinaryAttachment,
@@ -45,6 +45,7 @@ from xianyu_shopping_assistant.repository import (
 )
 from xianyu_shopping_assistant.safety import (
     NavigationKind,
+    RiskPausedError,
     SafetyError,
     SafetyRepository,
 )
@@ -64,6 +65,15 @@ _MAX_SQLITE_INTEGER: Final = 9_223_372_036_854_775_807
 _TERMINAL_STATES: Final = frozenset(
     {TaskState.COMPLETED.value, TaskState.PARTIAL.value, TaskState.FAILED.value, TaskState.CANCELLED.value}
 )
+_PROGRESS_WAITABLE_STATES: Final = frozenset(
+    {
+        TaskState.QUEUED,
+        TaskState.COLLECTING_SEARCH,
+        TaskState.COLLECTING_DETAILS,
+        TaskState.WAITING_BUDGET,
+        TaskState.ENRICHING,
+    }
+)
 _RISK_EVENT_LABELS: Final = {
     "challenge": "检测到平台挑战页",
     "http_403": "目标页面返回 403",
@@ -74,6 +84,7 @@ _RISK_EVENT_LABELS: Final = {
 _DOMAIN_ERROR_MESSAGES: Final = {
     "safety_state_unavailable": "无法读取本地安全状态，请运行诊断后重试。",
     "login_failed": "扫码登录未完成，请根据可见浏览器状态人工处理。",
+    "risk_paused": "平台风险已持久暂停；请运行 doctor 并人工确认，不能自动重试。",
     "invalid_research_request": "研究条件不符合本地只读规则。",
     "research_start_failed": "研究任务无法安全创建或复用。",
     "jobs_page_invalid": "研究任务分页参数或游标无效。",
@@ -100,6 +111,17 @@ _SUMMARY_EVIDENCE_KEYS: Final = frozenset(
         "detail_image_count",
         "price_percentile",
         "price_low_outlier_threshold_cents",
+        "user_requirement",
+        "requirement_detail_summary",
+        "preference_price_range_cents",
+        "preference_price_match",
+        "preference_region",
+        "preference_region_match",
+        "preference_condition_terms",
+        "preference_condition_matches",
+        "preference_include_terms",
+        "preference_include_matches",
+        "preference_match_ratio",
     }
 )
 
@@ -163,6 +185,11 @@ class ConfirmRequest(_RequestModel):
 
 class JobRequest(_RequestModel):
     job_id: str = Field(pattern=_JOB_ID_PATTERN)
+
+
+class ProgressRequest(JobRequest):
+    after_revision: int | None = Field(default=None, ge=0)
+    wait_seconds: int | float = Field(default=0, ge=0, le=60)
 
 
 class StartResearchRequest(_RequestModel):
@@ -245,7 +272,7 @@ class EnrichCandidatesRequest(JobRequest):
 class CandidateIdsRequest(JobRequest):
     candidate_ids: list[Annotated[str, Field(pattern=_CANDIDATE_ID_PATTERN)]] = Field(
         min_length=1,
-        max_length=50,
+        max_length=10,
     )
 
     @field_validator("candidate_ids")
@@ -335,6 +362,7 @@ class ResearchCountsOutput(_OutputModel):
 class ResearchProgressOutput(_OutputModel):
     job_id: str = Field(pattern=_JOB_ID_PATTERN)
     state: TaskStateValue
+    revision: int = Field(ge=0)
     cache_reused: bool
     created_at: datetime
     updated_at: datetime
@@ -500,6 +528,7 @@ class AssistantService:
         exports_dir: Path,
         images_dir: Path,
         enrichment_submitter: EnrichmentSubmitter | None = None,
+        progress_poll_interval_seconds: float = 1.0,
     ) -> None:
         if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
             raise ValueError("MCP 服务数据库连接必须启用外键约束。")
@@ -512,8 +541,12 @@ class AssistantService:
         self._enrichment_submitter = enrichment_submitter
         self._configured_images_root = images_dir
         self._images_root = _validate_images_root(images_dir)
+        if not 0 < progress_poll_interval_seconds <= 60:
+            raise ValueError("进度轮询间隔必须在 0 到 60 秒之间。")
+        self._progress_poll_interval_seconds = float(progress_poll_interval_seconds)
         self._operation_lock = asyncio.Lock()
         self._admission_lock = asyncio.Lock()
+        self._shutdown_event = asyncio.Event()
         self._accepting = True
         self._active_tool_calls = 0
         self._idle_event = asyncio.Event()
@@ -552,6 +585,7 @@ class AssistantService:
         """原子停止接单并等待已经获准的工具调用全部完成。"""
         async with self._admission_lock:
             self._accepting = False
+            self._shutdown_event.set()
             idle = self._active_tool_calls == 0
         if not idle:
             await self._idle_event.wait()
@@ -591,6 +625,10 @@ class AssistantService:
         async with self._operation_lock:
             try:
                 result = await self._login_session.open_login(confirm=request.confirm)
+            except RiskPausedError as error:
+                raise _domain_error("risk_paused", error, retryable=False) from None
+            except SafetyError as error:
+                raise _domain_error("safety_state_unavailable", error, retryable=False) from None
             except SessionError as error:
                 raise _domain_error(
                     "login_failed",
@@ -624,31 +662,57 @@ class AssistantService:
         async with self._operation_lock:
             try:
                 created = self._jobs.create_or_reuse_job(research_request)
-                return _model_payload(self._progress(created.job))
+                _, progress = self._progress_snapshot(created.job.job_id)
+                return _model_payload(progress)
             except RepositoryError as error:
                 raise _domain_error("research_start_failed", error, retryable=False) from None
 
     async def _handle_get_research_progress(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
-        request = _parse_request(JobRequest, arguments, "xianyu_get_research_progress")
-        async with self._operation_lock:
-            job = self._require_job(request.job_id)
-            return _model_payload(self._progress(job))
+        request = _parse_request(ProgressRequest, arguments, "xianyu_get_research_progress")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(request.wait_seconds)
+        baseline_revision = request.after_revision
+        while True:
+            async with self._operation_lock:
+                job, progress_output = self._progress_snapshot(request.job_id)
+                progress = _model_payload(progress_output)
+            revision_changed = baseline_revision is not None and job.revision != baseline_revision
+            if baseline_revision is None:
+                baseline_revision = job.revision
+            if (
+                revision_changed
+                or request.wait_seconds == 0
+                or job.state not in _PROGRESS_WAITABLE_STATES
+                or self._shutdown_event.is_set()
+            ):
+                return progress
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return progress
+            try:
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=min(self._progress_poll_interval_seconds, remaining),
+                )
+            except TimeoutError:
+                continue
 
     async def _handle_list_research_jobs(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(ListJobsRequest, arguments, "xianyu_list_research_jobs")
         async with self._operation_lock:
             try:
-                page = self._jobs.list_jobs(
-                    cursor=request.cursor,
-                    limit=request.limit,
-                    states=tuple(TaskState(state) for state in request.states),
-                )
-                output = ResearchJobPageOutput(
-                    items=[self._progress(job) for job in page.items],
-                    next_cursor=page.next_cursor,
-                    has_more=page.has_more,
-                )
-                return _model_payload(output)
+                with _read_snapshot(self._connection):
+                    page = self._jobs.list_jobs(
+                        cursor=request.cursor,
+                        limit=request.limit,
+                        states=tuple(TaskState(state) for state in request.states),
+                    )
+                    output = ResearchJobPageOutput(
+                        items=[self._progress(job) for job in page.items],
+                        next_cursor=page.next_cursor,
+                        has_more=page.has_more,
+                    )
+                    return _model_payload(output)
             except RepositoryError as error:
                 raise _domain_error("jobs_page_invalid", error, retryable=False) from None
 
@@ -656,6 +720,7 @@ class AssistantService:
         request = _parse_request(ListCandidatesRequest, arguments, "xianyu_list_candidates")
         async with self._operation_lock:
             try:
+                self._ensure_terminal_analysis_current(self._require_job(request.job_id))
                 with _read_snapshot(self._connection):
                     snapshot_job = self._require_job(request.job_id)
                     page = self._jobs.list_candidates(
@@ -703,7 +768,8 @@ class AssistantService:
                     seller_candidate_ids=tuple(request.seller_candidate_ids),
                     image_candidate_ids=tuple(request.image_candidate_ids or ()),
                 )
-                return _model_payload(self._progress(job))
+                _, progress = self._progress_snapshot(job.job_id)
+                return _model_payload(progress)
             except (EnrichmentError, RepositoryError) as error:
                 raise _domain_error("shortlist_rejected", error, retryable=False) from None
 
@@ -728,8 +794,8 @@ class AssistantService:
     async def _handle_get_research_report(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(ReportRequest, arguments, "xianyu_get_research_report")
         async with self._operation_lock:
-            self._require_job(request.job_id)
             try:
+                self._ensure_terminal_analysis_current(self._require_job(request.job_id))
                 report = self._analyzer.get_report(request.job_id)
             except AnalysisError as error:
                 raise _domain_error("report_unavailable", error, retryable=False) from None
@@ -746,6 +812,7 @@ class AssistantService:
         request = _parse_request(ExportRequest, arguments, "xianyu_export_dataset")
         async with self._operation_lock:
             try:
+                self._ensure_terminal_analysis_current(self._require_job(request.job_id))
                 result = self._exporter.export(
                     request.job_id,
                     ExportFormat(request.format),
@@ -760,7 +827,7 @@ class AssistantService:
                         sha256=result.sha256,
                     )
                 )
-            except ExportError as error:
+            except (AnalysisError, ExportError) as error:
                 raise _domain_error("export_failed", error, retryable=False) from None
 
     async def _handle_cancel_research(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
@@ -768,7 +835,8 @@ class AssistantService:
         async with self._operation_lock:
             try:
                 job = self._jobs.cancel_job(request.job_id)
-                return _model_payload(self._progress(job))
+                _, progress = self._progress_snapshot(job.job_id)
+                return _model_payload(progress)
             except RepositoryError as error:
                 raise _domain_error("cancel_failed", error, retryable=False) from None
 
@@ -899,6 +967,23 @@ class AssistantService:
             )
         return job
 
+    def _ensure_terminal_analysis_current(self, job: JobRecord) -> JobRecord:
+        if job.state not in {TaskState.COMPLETED, TaskState.PARTIAL}:
+            return job
+        if (
+            job.finished_at is not None
+            and job.analysis_version == CURRENT_ANALYSIS_VERSION
+            and job.analysis_revision == job.revision
+        ):
+            return job
+        return self._analyzer.ensure_scored(job.job_id)
+
+    def _progress_snapshot(self, job_id: str) -> tuple[JobRecord, ResearchProgressOutput]:
+        with _read_snapshot(self._connection):
+            job = self._require_job(job_id)
+            progress = self._progress(job)
+        return job, progress
+
     def _progress(self, job: JobRecord) -> ResearchProgressOutput:
         queries = self._jobs.get_query_checkpoints(job.job_id)
         if not queries:
@@ -906,6 +991,7 @@ class AssistantService:
         return ResearchProgressOutput(
             job_id=job.job_id,
             state=job.state.value,
+            revision=job.revision,
             cache_reused=job.cache_reused,
             created_at=job.created_at,
             updated_at=job.updated_at,
@@ -1555,6 +1641,9 @@ def _summary_evidence_value(key: str, value: object) -> JsonValue:
             "region": 200,
             "condition_text": 500,
             "published_at": 200,
+            "user_requirement": 1000,
+            "requirement_detail_summary": 1000,
+            "preference_region": 200,
         }.get(key)
         if maximum is not None:
             value = _bounded_text(value, maximum)

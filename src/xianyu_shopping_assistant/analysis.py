@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
+import unicodedata
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -12,13 +14,28 @@ from typing import Final, cast
 
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
-from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
+from xianyu_shopping_assistant.repository import (
+    JobRecord,
+    RepositoryError,
+    ResearchRepository,
+    ResearchRequest,
+)
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
 MINIMUM_PRICE_SAMPLE_SIZE: Final = 8
 LOW_PRICE_SCORE_CAP: Final = 55.0
 REPORT_TOP_CANDIDATE_LIMIT: Final = 20
+REQUIREMENT_MATCH_SCORE_MAX: Final = 12.0
+REQUIREMENT_DETAIL_SUMMARY_LIMIT: Final = 1000
 _TERMINAL_EVIDENCE_STATES: Final = frozenset({"not_requested", "succeeded", "failed", "skipped"})
+_MATCH_CLAUSE_SEPARATORS: Final = frozenset(",，。；;！!？?\r\n")
+_TERM_PREFIX_NEGATION_PATTERN: Final = re.compile(
+    r"(?:没有(?:附带|达到|提供|保留)?|不含|不带|无|缺少|未配|不提供|不附|(?:已经|已)?(?:丢失|遗失))"
+    r"(?:任何|原装|随附|对应|相关|完整|配套|可用)?$"
+)
+_TERM_SUFFIX_NEGATION_PATTERN: Final = re.compile(
+    r"^(?:(?:已经|已|被|也)?(?:丢失|遗失|缺失|丢了|没了|找不到|不存在)|(?:没有|不含|不带|不在))"
+)
 
 
 class AnalysisError(RuntimeError):
@@ -160,6 +177,17 @@ class _PriceDistribution:
     q1_cents: float | None
     q3_cents: float | None
     low_outlier_threshold_cents: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PreferenceEvaluation:
+    """结构化购买偏好的确定性命中结果。"""
+
+    points: float
+    evidence: dict[str, EvidenceValue]
+    evidence_keys: tuple[str, ...]
+    risk_labels: tuple[str, ...]
+    active_dimension_count: int
 
 
 def calculate_price_statistics(prices_cents: Sequence[int]) -> PriceStatistics:
@@ -555,13 +583,17 @@ def _calculate_ranked_candidates(
     )
     if len(rows) != expected:
         raise AnalysisPersistenceError("详情成功标记与详情证据或成功尝试不一致。")
+    try:
+        request = ResearchRepository(connection).get_research_request(job_id)
+    except RepositoryError:
+        raise AnalysisPersistenceError("研究条件无法通过完整性校验，禁止生成候选评分。") from None
     prices = tuple(
         int(row["detail_price_cents"])
         for row in rows
         if str(row["relevance"]) == "relevant" and int(row["detail_price_cents"]) > 0
     )
     distribution = _price_distribution(prices)
-    candidates = tuple(_analyze_candidate(row, distribution) for row in rows)
+    candidates = tuple(_analyze_candidate(row, distribution, request) for row in rows)
     if use_persisted_rank:
         expected = sorted(candidates, key=_candidate_sort_key)
         rows_by_item = {str(row["item_id"]): row for row in rows}
@@ -582,7 +614,11 @@ def _calculate_ranked_candidates(
     return tuple(replace(candidate, rank_position=rank) for rank, candidate in enumerate(ordered, start=1))
 
 
-def _analyze_candidate(row: sqlite3.Row, distribution: _PriceDistribution) -> CandidateAnalysis:
+def _analyze_candidate(
+    row: sqlite3.Row,
+    distribution: _PriceDistribution,
+    request: ResearchRequest,
+) -> CandidateAnalysis:
     item_id = str(row["item_id"])
     title = str(row["detail_title"])
     price_cents = int(row["detail_price_cents"])
@@ -650,6 +686,29 @@ def _analyze_candidate(row: sqlite3.Row, distribution: _PriceDistribution) -> Ca
             _canonical_json(profile_metrics),
             EvidenceSource.SELLER,
         )
+    requirement = request.requirement.strip()
+    if requirement:
+        evidence["user_requirement"] = EvidenceValue(requirement, EvidenceSource.DERIVED)
+        evidence["requirement_detail_summary"] = EvidenceValue(
+            _requirement_detail_summary(
+                title=title,
+                price_cents=price_cents,
+                region=region,
+                condition=condition,
+                description=description,
+            ),
+            EvidenceSource.DERIVED,
+        )
+    preference = _evaluate_preferences(
+        request,
+        title=title,
+        price_cents=price_cents,
+        region=region,
+        condition=condition,
+        description=description,
+    )
+    if preference is not None:
+        evidence.update(preference.evidence)
 
     match_points = 30.0 if relevance == "relevant" else 18.0
     evidence_points = round(
@@ -682,7 +741,57 @@ def _analyze_candidate(row: sqlite3.Row, distribution: _PriceDistribution) -> Ca
         4,
     )
 
-    raw_values = (match_points, evidence_points, price_points, seller_points)
+    component_specs: list[tuple[str, float, tuple[str, ...], str]] = [
+        ("match", match_points, ("relevance",), "依据列表阶段的相关或不确定分类。"),
+        (
+            "evidence",
+            evidence_points,
+            (
+                "description_completeness",
+                "condition_text_present",
+                "interaction_metric_count",
+                "published_at_present",
+                "detail_image_count",
+                "original_price_present",
+            ),
+            "依据所有详情成功候选同等可得的描述、成色、互动、时间和图片 URL 元数据。",
+        ),
+        (
+            "price_position",
+            price_points,
+            (
+                "price_cents",
+                "price_percentile",
+                "price_sample_size",
+                "price_low_outlier_threshold_cents",
+            ),
+            price_reason,
+        ),
+        (
+            "seller_evidence",
+            seller_points,
+            (
+                "detail_seller_id_present",
+                "detail_seller_display_name_present",
+                "detail_seller_public_metric_count",
+            ),
+            "只使用详情页随商品返回的最小卖家公开字段。",
+        ),
+    ]
+    if preference is not None:
+        component_specs.append(
+            (
+                "requirement_match",
+                preference.points,
+                preference.evidence_keys,
+                (
+                    f"按 {preference.active_dimension_count} 个已结构化购买偏好等权计算；"
+                    "自由文本要求仅作为证据，不参与自动语义加分。"
+                ),
+            )
+        )
+
+    raw_values = tuple(spec[1] for spec in component_specs)
     final_values = raw_values
     cap_applied = (is_low_outlier or price_cents <= 0) and sum(raw_values) > LOW_PRICE_SCORE_CAP
     if cap_applied:
@@ -690,53 +799,22 @@ def _analyze_candidate(row: sqlite3.Row, distribution: _PriceDistribution) -> Ca
         scale = LOW_PRICE_SCORE_CAP / sum(raw_values)
         scaled = [round(value * scale, 4) for value in raw_values]
         scaled[-1] = round(LOW_PRICE_SCORE_CAP - sum(scaled[:-1]), 4)
-        final_values = cast(tuple[float, float, float, float], tuple(scaled))
+        final_values = tuple(scaled)
 
-    component_keys = (
-        ("relevance",),
-        (
-            "description_completeness",
-            "condition_text_present",
-            "interaction_metric_count",
-            "published_at_present",
-            "detail_image_count",
-            "original_price_present",
-        ),
-        (
-            "price_cents",
-            "price_percentile",
-            "price_sample_size",
-            "price_low_outlier_threshold_cents",
-        ),
-        (
-            "detail_seller_id_present",
-            "detail_seller_display_name_present",
-            "detail_seller_public_metric_count",
-        ),
-    )
-    names = ("match", "evidence", "price_position", "seller_evidence")
-    reasons = (
-        "依据列表阶段的相关或不确定分类。",
-        "依据所有详情成功候选同等可得的描述、成色、互动、时间和图片 URL 元数据。",
-        price_reason,
-        "只使用详情页随商品返回的最小卖家公开字段。",
-    )
     components = tuple(
         ScoreComponent(
-            name=name,
+            name=spec[0],
             value=final,
-            evidence_keys=keys + (("score_cap",) if cap_applied else ()),
+            evidence_keys=spec[2] + (("score_cap",) if cap_applied else ()),
             raw_value=raw,
             reason=(
-                f"{reason} 价格不可比较或异常低价触发 {LOW_PRICE_SCORE_CAP:.0f} 分上限。" if cap_applied else reason
+                f"{spec[3]} 价格不可比较或异常低价触发 {LOW_PRICE_SCORE_CAP:.0f} 分上限。" if cap_applied else spec[3]
             ),
         )
-        for name, final, raw, keys, reason in zip(
-            names,
+        for spec, final, raw in zip(
+            component_specs,
             final_values,
             raw_values,
-            component_keys,
-            reasons,
             strict=True,
         )
     )
@@ -752,6 +830,8 @@ def _analyze_candidate(row: sqlite3.Row, distribution: _PriceDistribution) -> Ca
         risks.append("description_sparse")
     if condition is None:
         risks.append("condition_missing")
+    if preference is not None:
+        risks.extend(preference.risk_labels)
     if detail_snapshot.get("is_partial") is True:
         risks.append("detail_partial")
     if str(row["seller_status"] or "") == "failed":
@@ -1108,6 +1188,144 @@ def _price_percentile(sorted_prices: tuple[int, ...], price_cents: int) -> float
     upper_price = sorted_prices[upper_index]
     fraction = (price_cents - lower_price) / (upper_price - lower_price)
     return (lower_index + fraction) / (len(sorted_prices) - 1)
+
+
+def _evaluate_preferences(
+    request: ResearchRequest,
+    *,
+    title: str,
+    price_cents: int,
+    region: str | None,
+    condition: str | None,
+    description: str,
+) -> _PreferenceEvaluation | None:
+    """将结构化偏好转换为等权、可解释且有上限的命中分。"""
+    dimension_ratios: list[float] = []
+    evidence: dict[str, EvidenceValue] = {}
+    evidence_keys: list[str] = []
+    mismatch_labels: list[str] = []
+
+    if request.min_price_cents is not None or request.max_price_cents is not None:
+        price_match = bool(
+            price_cents > 0
+            and (request.min_price_cents is None or price_cents >= request.min_price_cents)
+            and (request.max_price_cents is None or price_cents <= request.max_price_cents)
+        )
+        evidence["preference_price_range_cents"] = EvidenceValue(
+            {"minimum": request.min_price_cents, "maximum": request.max_price_cents},
+            EvidenceSource.DERIVED,
+        )
+        evidence["preference_price_match"] = EvidenceValue(price_match, EvidenceSource.DERIVED)
+        evidence_keys.extend(("preference_price_range_cents", "preference_price_match"))
+        dimension_ratios.append(1.0 if price_match else 0.0)
+        if not price_match:
+            mismatch_labels.append("price_preference_mismatch")
+
+    if request.region is not None:
+        region_match = _normalized_contains(region, request.region)
+        evidence["preference_region"] = EvidenceValue(request.region, EvidenceSource.DERIVED)
+        evidence["preference_region_match"] = EvidenceValue(region_match, EvidenceSource.DERIVED)
+        evidence_keys.extend(("preference_region", "preference_region_match"))
+        dimension_ratios.append(1.0 if region_match else 0.0)
+        if not region_match:
+            mismatch_labels.append("region_preference_mismatch")
+
+    searchable_detail = (title, condition or "", description)
+    if request.condition_terms:
+        condition_matches = _matching_terms(request.condition_terms, searchable_detail)
+        condition_ratio = len(condition_matches) / len(request.condition_terms)
+        evidence["preference_condition_terms"] = EvidenceValue(list(request.condition_terms), EvidenceSource.DERIVED)
+        evidence["preference_condition_matches"] = EvidenceValue(list(condition_matches), EvidenceSource.DERIVED)
+        evidence_keys.extend(("preference_condition_terms", "preference_condition_matches"))
+        dimension_ratios.append(condition_ratio)
+        if condition_ratio < 1:
+            mismatch_labels.append("condition_preference_mismatch")
+
+    if request.include_terms:
+        include_matches = _matching_terms(request.include_terms, searchable_detail)
+        include_ratio = len(include_matches) / len(request.include_terms)
+        evidence["preference_include_terms"] = EvidenceValue(list(request.include_terms), EvidenceSource.DERIVED)
+        evidence["preference_include_matches"] = EvidenceValue(list(include_matches), EvidenceSource.DERIVED)
+        evidence_keys.extend(("preference_include_terms", "preference_include_matches"))
+        dimension_ratios.append(include_ratio)
+        if include_ratio < 1:
+            mismatch_labels.append("include_preference_mismatch")
+
+    if not dimension_ratios:
+        return None
+    ratio = round(sum(dimension_ratios) / len(dimension_ratios), 6)
+    evidence["preference_match_ratio"] = EvidenceValue(ratio, EvidenceSource.DERIVED)
+    evidence_keys.append("preference_match_ratio")
+    risk_labels = tuple(mismatch_labels)
+    if ratio < 1:
+        risk_labels = ("preference_mismatch", *risk_labels)
+    return _PreferenceEvaluation(
+        points=round(REQUIREMENT_MATCH_SCORE_MAX * ratio, 4),
+        evidence=evidence,
+        evidence_keys=tuple(evidence_keys),
+        risk_labels=risk_labels,
+        active_dimension_count=len(dimension_ratios),
+    )
+
+
+def _matching_terms(terms: Sequence[str], fields: Sequence[str]) -> tuple[str, ...]:
+    return tuple(
+        term
+        for term in terms
+        if (normalized := _normalize_match_text(term))
+        and any(_field_contains_unnegated_term(field, normalized) for field in fields)
+    )
+
+
+def _field_contains_unnegated_term(field: str, normalized_term: str) -> bool:
+    context = _normalize_match_context(field)
+    search_from = 0
+    while (start := context.find(normalized_term, search_from)) >= 0:
+        end = start + len(normalized_term)
+        clause_start = max((context.rfind(separator, 0, start) for separator in _MATCH_CLAUSE_SEPARATORS), default=-1)
+        following_separators = tuple(
+            position for separator in _MATCH_CLAUSE_SEPARATORS if (position := context.find(separator, end)) >= 0
+        )
+        clause_end = min(following_separators, default=len(context))
+        prefix = context[clause_start + 1 : start]
+        suffix = context[end:clause_end]
+        if not _TERM_PREFIX_NEGATION_PATTERN.search(prefix) and not _TERM_SUFFIX_NEGATION_PATTERN.search(suffix):
+            return True
+        search_from = end
+    return False
+
+
+def _normalized_contains(actual: str | None, requested: str) -> bool:
+    normalized_actual = _normalize_match_text(actual or "")
+    normalized_requested = _normalize_match_text(requested)
+    return bool(normalized_requested and normalized_requested in normalized_actual)
+
+
+def _normalize_match_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return "".join(character for character in normalized if character.isalnum())
+
+
+def _normalize_match_context(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return "".join(
+        character for character in normalized if character.isalnum() or character in _MATCH_CLAUSE_SEPARATORS
+    )
+
+
+def _requirement_detail_summary(
+    *,
+    title: str,
+    price_cents: int,
+    region: str | None,
+    condition: str | None,
+    description: str,
+) -> str:
+    """生成固定长度的本地详情摘要，不对自由要求作语义推断。"""
+    price = f"{price_cents // 100}" if price_cents % 100 == 0 else f"{price_cents / 100:.2f}"
+    prefix = f"标题：{title}；价格：{price} 元；地区：{region or '未知'}；成色：{condition or '未知'}；描述摘要："
+    remaining = max(0, REQUIREMENT_DETAIL_SUMMARY_LIMIT - len(prefix))
+    return f"{prefix}{description[:remaining]}"
 
 
 def _description_completeness(description: str) -> float:

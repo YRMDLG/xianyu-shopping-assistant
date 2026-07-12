@@ -171,8 +171,20 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
 
     jobs = _request_schema(by_name["xianyu_list_research_jobs"])
     candidates = _request_schema(by_name["xianyu_list_candidates"])
+    progress = _request_schema(by_name["xianyu_get_research_progress"])
     assert jobs["properties"]["limit"]["maximum"] == 50
     assert candidates["properties"]["limit"]["maximum"] == 50
+    assert progress["required"] == ["job_id"]
+    assert progress["properties"]["after_revision"] == {
+        "type": ["integer", "null"],
+        "minimum": 0,
+        "default": None,
+        "description": progress["properties"]["after_revision"]["description"],
+    }
+    assert progress["properties"]["wait_seconds"]["type"] == "number"
+    assert progress["properties"]["wait_seconds"]["minimum"] == 0
+    assert progress["properties"]["wait_seconds"]["maximum"] == 60
+    assert progress["properties"]["wait_seconds"]["default"] == 0
 
     enrich = _request_schema(by_name["xianyu_enrich_candidates"])
     assert enrich["required"] == ["job_id", "seller_candidate_ids"]
@@ -183,7 +195,7 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
 
     details = _request_schema(by_name["xianyu_get_candidate_details"])
     images = _request_schema(by_name["xianyu_get_candidate_images"])
-    assert details["properties"]["candidate_ids"]["maxItems"] == 50
+    assert details["properties"]["candidate_ids"]["maxItems"] == 10
     assert images["properties"]["candidate_ids"]["maxItems"] == 10
     assert images["properties"]["max_images_per_candidate"]["maximum"] == 5
 
@@ -208,6 +220,8 @@ def test_task_states_and_error_envelope_are_stable() -> None:
     assert schemas["TaskState"]["enum"] == EXPECTED_STATES
     assert set(schemas["StopReason"]["enum"]) == EXPECTED_STOP_REASONS
     assert "relevant_items" in schemas["QueryProgress"]["required"]
+    assert "revision" in schemas["ResearchProgress"]["required"]
+    assert schemas["ResearchProgress"]["properties"]["revision"] == {"type": "integer", "minimum": 0}
     assert error["additionalProperties"] is False
     assert error["required"] == ["code", "message", "retryable", "details"]
     assert error["properties"]["message"]["description"].startswith("不含秘密信息的中文")

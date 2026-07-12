@@ -23,6 +23,8 @@ AGENT_METADATA_PATH = SKILL_DIR / "agents" / "openai.yaml"
 MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
 SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TOOL_NAME_PATTERN = re.compile(r"\bxianyu_[a-z0-9_]+\b")
+SKILL_FRONTIER_LIMIT = 20
+SKILL_DETAIL_BATCH_LIMIT = 10
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
@@ -227,6 +229,37 @@ def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branc
         assert any(term in state_lines[state] for term in ("不推荐", "不得推荐", "不读取报告", "不得读取报告"))
 
 
+def test_skill_uses_bounded_revision_long_poll_without_stopping_on_unchanged_state() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+
+    long_poll_context = _contexts(body, "after_revision", radius=8)
+    compact = re.sub(r"[\s`]+", "", long_poll_context)
+    assert "revision" in long_poll_context
+    assert re.search(r"after_revision=(?:当前|上次|最新)?revision", compact)
+    assert "wait_seconds=60" in compact
+    assert any(term in long_poll_context for term in ("有界长轮询", "有界等待", "最长等待"))
+
+    for state in ("queued", "collecting_search", "collecting_details", "waiting_budget", "enriching"):
+        state_context = _contexts(body, f"`{state}`", radius=3)
+        assert "after_revision" in state_context
+        assert "wait_seconds=60" in re.sub(r"[\s`]+", "", state_context)
+
+    timeout_context = _contexts(body, "同一 `revision`", radius=3)
+    assert "超时" in timeout_context
+    assert any(term in timeout_context for term in ("继续下一次", "再次发起", "下一轮有界"))
+    assert any(term in timeout_context for term in ("不得结束本轮", "不能结束本轮", "不结束本轮"))
+    assert "不得忙轮询" in body
+    assert not re.search(r"状态不变.{0,80}结束本轮", body)
+
+    progress_fields = ResearchProgressOutput.model_fields
+    progress_properties = _input_properties(tools["xianyu_get_research_progress"])
+    assert "revision" in progress_fields
+    assert progress_properties["after_revision"]["minimum"] == 0
+    assert progress_properties["wait_seconds"]["minimum"] == 0
+    assert progress_properties["wait_seconds"]["maximum"] == 60
+
+
 def test_skill_consumes_every_candidate_cursor_page_before_shortlisting() -> None:
     _, body = _load_skill()
     _, tools = _load_manifest_tools()
@@ -249,6 +282,9 @@ def test_skill_consumes_every_candidate_cursor_page_before_shortlisting() -> Non
     assert any(term in context for term in ("不得提前停止", "不提前停止", "不得只读前"))
     assert "不透明" in context
     assert any(term in context for term in ("不解析", "不得解析"))
+    assert "流式" in context
+    assert any(term in context for term in ("每个候选", "每项候选", "每一项"))
+    assert "紧凑证据" in context
     assert "counts.unique_items" in body
     assert "candidate_snapshot_changed" in body
     snapshot_context = _contexts(body, "candidate_snapshot_changed", radius=2)
@@ -259,6 +295,58 @@ def test_skill_consumes_every_candidate_cursor_page_before_shortlisting() -> Non
     list_position = body.index("xianyu_list_candidates")
     enrich_position = body.index("xianyu_enrich_candidates")
     assert list_position < enrich_position, "必须先遍历完整候选集，再提交短名单补证据"
+
+
+def test_skill_keeps_a_bounded_frontier_and_reads_only_its_cached_details() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    shortlist_section = body.split("## 4. 消费完整候选集并形成调查短名单", 1)[1].split(
+        "## 5. 读取最终证据",
+        1,
+    )[0]
+    contract_detail_limit = _input_properties(tools["xianyu_get_candidate_details"])["candidate_ids"]["maxItems"]
+    assert contract_detail_limit == SKILL_DETAIL_BATCH_LIMIT
+
+    frontier_context = _contexts(shortlist_section, "调查前沿", radius=7)
+    assert "流式" in frontier_context
+    assert all(term in frontier_context for term in ("relevant", "uncertain", "detail_status=succeeded"))
+    _assert_parameter_limit(frontier_context, "调查前沿", SKILL_FRONTIER_LIMIT)
+    assert any(term in frontier_context for term in ("全部紧凑证据", "所有紧凑证据", "每项紧凑证据"))
+    assert "落选计数" in frontier_context
+    assert "简短淘汰理由" in frontier_context
+    assert any(term in frontier_context for term in ("不保存全文", "不得保存全文", "不保留全文"))
+
+    detail_position = shortlist_section.index("xianyu_get_candidate_details")
+    enrich_position = shortlist_section.index("xianyu_enrich_candidates")
+    assert detail_position < enrich_position
+    detail_context = _contexts(shortlist_section, "xianyu_get_candidate_details", radius=6)
+    assert "调查前沿" in detail_context
+    assert any(term in detail_context for term in ("仅", "只对", "只为"))
+    assert "分批" in detail_context
+    _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
+    assert "missing_candidate_ids" in detail_context
+    assert any(term in detail_context for term in ("描述", "description"))
+    assert any(term in detail_context for term in ("用户硬条件", "用户需求", "购买要求"))
+
+    selection_context = shortlist_section[detail_position:enrich_position]
+    assert any(term in selection_context for term in ("缩减", "收敛", "重排"))
+    assert "seller_candidate_ids" in selection_context
+    assert "image_candidate_ids" in selection_context
+    _assert_parameter_limit(selection_context, "seller_candidate_ids", SKILL_FRONTIER_LIMIT)
+    _assert_parameter_limit(selection_context, "image_candidate_ids", 10)
+
+    assert "保存全部返回详情" not in shortlist_section
+    assert "对上述所有合格 ID" not in shortlist_section
+
+
+def test_skill_keeps_full_collected_details_in_sqlite_without_loading_all_full_text() -> None:
+    _, body = _load_skill()
+    sqlite_context = _contexts(body, "SQLite", radius=3)
+
+    assert any(term in sqlite_context for term in ("全量详情", "全部详情", "完整详情"))
+    assert any(term in sqlite_context for term in ("仍保留", "已保留", "继续保留", "留在"))
+    assert any(term in sqlite_context for term in ("全部紧凑证据", "所有紧凑证据", "每项紧凑证据"))
+    assert any(term in sqlite_context for term in ("不加载全部全文", "不读取全部全文", "不把全部全文"))
 
 
 def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None:
@@ -276,7 +364,7 @@ def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None
     assert (seller_limit, enrichment_image_limit, detail_limit, image_candidate_limit, image_per_candidate_limit) == (
         20,
         10,
-        50,
+        10,
         10,
         5,
     )
@@ -294,7 +382,8 @@ def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None
 
     detail_context = _contexts(body, "xianyu_get_candidate_details", radius=4)
     assert "分批" in detail_context
-    _assert_parameter_limit(detail_context, "candidate_ids", detail_limit)
+    assert detail_limit == SKILL_DETAIL_BATCH_LIMIT
+    _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
     assert CandidateDetailsOutput.model_fields["items"].annotation is not None
 
     image_context = _contexts(body, "xianyu_get_candidate_images", radius=4)
@@ -373,7 +462,8 @@ def test_skill_reports_partial_paused_and_failed_results_without_claiming_full_c
     assert "`null`" in output_context
     assert "0%" in output_context and "100%" in output_context
     assert "`sample_size`" in output_context
-    assert "10 分钟内同条件研究任务被复用" in output_context
+    assert "活动" in output_context and any(term in output_context for term in ("始终复用", "一直复用", "无时限复用"))
+    assert "终态" in output_context and "finished_at" in output_context and "10 分钟" in output_context
     assert "不代表每一页都是缓存响应" in output_context
 
 

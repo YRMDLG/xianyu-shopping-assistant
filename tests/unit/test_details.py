@@ -170,6 +170,53 @@ def test_negated_or_bundled_terms_do_not_cause_false_exclusion(title: str) -> No
 
 
 @pytest.mark.parametrize(
+    ("title", "exclude_terms"),
+    [
+        ("小米7spro 12+256 平板本体，全套配件齐全", ("配件",)),
+        ("小米7spro 12+256 自用，无拆无维修", ("维修",)),
+        ("小米7spro 12+256 不是求购，个人现出", ("求购",)),
+        ("小米7spro 12+256 非租赁，只卖不租", ("租赁",)),
+    ],
+)
+def test_category_exclude_terms_preserve_negated_or_main_unit_context(
+    title: str,
+    exclude_terms: tuple[str, ...],
+) -> None:
+    decision = classify_search_item(
+        _search_item(title),
+        target_model=TARGET_MODEL,
+        exclude_terms=exclude_terms,
+    )
+
+    assert decision.relevance == "relevant"
+    assert decision.exclusion_reason is None
+
+
+@pytest.mark.parametrize(
+    ("title", "exclude_terms", "builtin_reason"),
+    [
+        ("小米7spro 无维修记录？同时提供专业维修服务", ("维修",), "repair_service"),
+        ("不是求购教程，高价收购小米7spro", ("求购",), "wanted"),
+        ("非租赁咨询，同时支持日租小米7spro", ("租赁",), "rental"),
+    ],
+)
+def test_positive_category_evidence_is_not_hidden_by_unrelated_negation(
+    title: str,
+    exclude_terms: tuple[str, ...],
+    builtin_reason: str,
+) -> None:
+    user_filtered = classify_search_item(
+        _search_item(title),
+        target_model=TARGET_MODEL,
+        exclude_terms=exclude_terms,
+    )
+    builtin_filtered = classify_search_item(_search_item(title), target_model=TARGET_MODEL)
+
+    assert (user_filtered.relevance, user_filtered.exclusion_reason) == ("excluded", "user_exclude_term")
+    assert (builtin_filtered.relevance, builtin_filtered.exclusion_reason) == ("excluded", builtin_reason)
+
+
+@pytest.mark.parametrize(
     "title",
     [
         "小米7spro 12+256只卖本体，送键盘",

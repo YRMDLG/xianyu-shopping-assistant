@@ -73,6 +73,7 @@ _RENTAL_PATTERNS: Final = (
     re.compile(r"按天租"),
 )
 _RENTAL_NEGATION_PATTERN = re.compile(r"(?:不租|非租赁|拒绝租赁|只卖不租)")
+_BUNDLED_GENERIC_ACCESSORY_PATTERN = re.compile(r"(?:全套|全部|原装)?配件(?:齐全|完整|全|都在)")
 
 
 class DetailParseError(ValueError):
@@ -149,39 +150,35 @@ def classify_search_item(
     compact_title = _normalize_text(title)
     for term in exclude_terms:
         normalized_term = _normalize_text(term)
-        if normalized_term and normalized_term in compact_title:
+        if (
+            normalized_term
+            and normalized_term in compact_title
+            and not _category_exclusion_is_negated(title, normalized_term)
+        ):
             return ClassificationDecision(
                 Relevance.EXCLUDED,
                 "user_exclude_term",
                 (term,),
             )
 
-    wanted_evidence = _first_pattern_match(title, _WANTED_PATTERNS)
-    if (
-        wanted_evidence is not None
-        and _WANTED_NEGATION_PATTERN.search(title) is None
-        and _SELLING_PATTERN.search(title) is None
-    ):
+    wanted_evidence = _first_unnegated_pattern_match(title, _WANTED_PATTERNS, _WANTED_NEGATION_PATTERN)
+    if wanted_evidence is not None and _SELLING_PATTERN.search(title) is None:
         return ClassificationDecision(
             Relevance.EXCLUDED,
             "wanted",
             (wanted_evidence,),
         )
 
-    repair_evidence = _first_pattern_match(title, _REPAIR_SERVICE_PATTERNS)
-    if repair_evidence is not None and _REPAIR_NEGATION_PATTERN.search(title) is None:
+    repair_evidence = _first_unnegated_pattern_match(title, _REPAIR_SERVICE_PATTERNS, _REPAIR_NEGATION_PATTERN)
+    if repair_evidence is not None:
         return ClassificationDecision(
             Relevance.EXCLUDED,
             "repair_service",
             (repair_evidence,),
         )
 
-    rental_evidence = _first_pattern_match(title, _RENTAL_PATTERNS)
-    if (
-        rental_evidence is not None
-        and _RENTAL_NEGATION_PATTERN.search(title) is None
-        and _SELLING_PATTERN.search(title) is None
-    ):
+    rental_evidence = _first_unnegated_pattern_match(title, _RENTAL_PATTERNS, _RENTAL_NEGATION_PATTERN)
+    if rental_evidence is not None and _SELLING_PATTERN.search(title) is None:
         return ClassificationDecision(
             Relevance.EXCLUDED,
             "rental",
@@ -713,6 +710,49 @@ def _first_pattern_match(text: str, patterns: tuple[re.Pattern[str], ...]) -> st
         if match is not None:
             return match.group(0)
     return None
+
+
+def _first_unnegated_pattern_match(
+    text: str,
+    patterns: tuple[re.Pattern[str], ...],
+    negation_pattern: re.Pattern[str],
+) -> str | None:
+    negated_spans = tuple(match.span() for match in negation_pattern.finditer(text))
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            if not any(_spans_overlap(match.span(), negated_span) for negated_span in negated_spans):
+                return match.group(0)
+    return None
+
+
+def _spans_overlap(left: tuple[int, int], right: tuple[int, int]) -> bool:
+    return left[0] < right[1] and right[0] < left[1]
+
+
+def _category_exclusion_is_negated(title: str, normalized_term: str) -> bool:
+    """避免宽泛类别词覆盖已经明确表达的整机销售或否定语境。"""
+    if normalized_term == "配件":
+        return bool(
+            _MAIN_UNIT_PATTERN.search(title)
+            or _BUNDLED_ACCESSORY_PATTERN.search(title)
+            or _BUNDLED_GENERIC_ACCESSORY_PATTERN.search(title)
+        )
+    if normalized_term == "维修":
+        return bool(
+            _REPAIR_NEGATION_PATTERN.search(title)
+            and _first_unnegated_pattern_match(title, _REPAIR_SERVICE_PATTERNS, _REPAIR_NEGATION_PATTERN) is None
+        )
+    if normalized_term == "求购":
+        return bool(
+            _WANTED_NEGATION_PATTERN.search(title)
+            and _first_unnegated_pattern_match(title, _WANTED_PATTERNS, _WANTED_NEGATION_PATTERN) is None
+        )
+    if normalized_term in {"租赁", "出租", "租"}:
+        return bool(
+            _RENTAL_NEGATION_PATTERN.search(title)
+            and _first_unnegated_pattern_match(title, _RENTAL_PATTERNS, _RENTAL_NEGATION_PATTERN) is None
+        )
+    return False
 
 
 def _accessory_only_evidence(title: str, target_model: str) -> str | None:

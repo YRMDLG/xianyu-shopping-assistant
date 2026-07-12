@@ -170,6 +170,17 @@ paths:
                   type: string
                   pattern: "^[0-9a-f]{32}$"
                   description: 本地生成的研究任务 ID
+                after_revision:
+                  type: [integer, "null"]
+                  minimum: 0
+                  default: null
+                  description: 可选的上一次进度 revision；省略且需要等待时以本次首次读取值为基线
+                wait_seconds:
+                  type: number
+                  minimum: 0
+                  maximum: 60
+                  default: 0
+                  description: 仅等待本地任务 revision 变化的最长秒数；不会增加平台访问
       responses:
         "200":
           description: 任务进度
@@ -356,14 +367,14 @@ paths:
                 candidate_ids:
                   type: array
                   minItems: 1
-                  maxItems: 50
+                  maxItems: 10
                   uniqueItems: true
                   items:
                     type: string
                     minLength: 1
                     maxLength: 128
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
-                  description: 当前任务中的 1 至 50 个候选 ID
+                  description: 当前任务中的 1 至 10 个候选 ID，限制完整详情响应大小
       responses:
         "200":
           description: 已缓存候选详情
@@ -720,10 +731,13 @@ components:
     ResearchProgress:
       type: object
       additionalProperties: false
-      required: [job_id, state, cache_reused, created_at, updated_at, queries, counts]
+      required: [job_id, state, revision, cache_reused, created_at, updated_at, queries, counts]
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
         state: {$ref: "#/components/schemas/TaskState"}
+        revision:
+          type: integer
+          minimum: 0
         cache_reused:
           type: boolean
         created_at:

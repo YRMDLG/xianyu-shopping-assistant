@@ -201,7 +201,7 @@ class ResearchRepository:
         *,
         now: datetime | None = None,
     ) -> CreateJobResult:
-        """在固定十分钟窗口内事务复用同一规范化需求。"""
+        """始终复用活动任务，并在终态完成后的固定窗口内复用结果。"""
         current_time = _ensure_utc(now)
         created_at = _format_time(current_time)
         cutoff = _format_time(current_time - timedelta(seconds=DEFAULT_SAFETY_POLICY.cache_ttl_seconds))
@@ -212,13 +212,22 @@ class ResearchRepository:
                 """
                 SELECT * FROM research_job
                 WHERE normalized_request_hash = ?
-                  AND created_at >= ?
                   AND original_keyword = ?
                   AND requirement_json = ?
-                ORDER BY created_at DESC, job_id DESC
+                  AND (
+                        state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+                        OR (finished_at IS NOT NULL AND finished_at >= ?)
+                      )
+                ORDER BY
+                    CASE
+                        WHEN state IN ('completed', 'partial', 'failed', 'cancelled') THEN 1
+                        ELSE 0
+                    END,
+                    COALESCE(finished_at, updated_at) DESC,
+                    job_id DESC
                 LIMIT 1
                 """,
-                (request_hash, cutoff, request.original_keyword, requirement_json),
+                (request_hash, request.original_keyword, requirement_json, cutoff),
             ).fetchone()
             if cached is not None:
                 self._connection.execute(

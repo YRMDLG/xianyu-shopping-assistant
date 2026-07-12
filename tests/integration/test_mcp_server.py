@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -25,15 +26,17 @@ from pydantic import JsonValue
 
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.mcp_server import ContractFastMCP, create_mcp_server
-from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
+from xianyu_shopping_assistant.registry import MAX_TOOL_JSON_BYTES
 from xianyu_shopping_assistant.repository import (
     JobRecord,
     RepositoryError,
     ResearchRepository,
     ResearchRequest,
 )
+from xianyu_shopping_assistant.safety import RiskPausedError
 from xianyu_shopping_assistant.service import AssistantService
-from xianyu_shopping_assistant.session import LoginOpenResult, LoginPageError, LoginState, SessionError
+from xianyu_shopping_assistant.session import LoginOpenResult, LoginPageError, LoginState
 from xianyu_shopping_assistant.storage import initialize_database, open_database
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -59,7 +62,7 @@ JPEG_BYTES = _make_clean_jpeg()
 class FakeLoginSession:
     def __init__(self) -> None:
         self.open_calls: list[bool] = []
-        self.error: SessionError | None = None
+        self.error: Exception | None = None
 
     def status(self) -> LoginState:
         return LoginState.SAVED
@@ -138,6 +141,7 @@ def mcp_context(tmp_path: Path) -> Iterator[McpContext]:
         exports_dir=exports_dir,
         images_dir=images_dir,
         enrichment_submitter=enrichment,
+        progress_poll_interval_seconds=0.01,
     )
     server = create_mcp_server(service, manifest_path=MANIFEST_PATH)
     try:
@@ -325,6 +329,7 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
     assert repeated["job_id"] == job_id
     assert repeated["cache_reused"] is True
     assert progress["job_id"] == job_id
+    assert progress["revision"] == 0
     assert progress["counts"] == {
         "raw_items": 0,
         "unique_items": 0,
@@ -339,7 +344,6 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
         "images_attempted": 0,
         "images_succeeded": 0,
     }
-
     other = _new_job(mcp_context, "第二个关键词")
     page_one = _success_payload(await mcp_context.server.call_tool("xianyu_list_research_jobs", {"limit": 1}))
     assert page_one["has_more"] is True
@@ -373,6 +377,237 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
     )
     assert cancelled["state"] == "cancelled"
     assert {item["job_id"] for item in cast(list[dict[str, object]], queued["items"])} == {other.job_id}
+
+
+@pytest.mark.asyncio
+async def test_progress_long_poll_without_after_revision_waits_for_first_snapshot_change(
+    mcp_context: McpContext,
+) -> None:
+    created = mcp_context.repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="有界等待测试"),
+        now=NOW,
+    ).job
+    waiting = asyncio.create_task(
+        mcp_context.server.call_tool(
+            "xianyu_get_research_progress",
+            {"job_id": created.job_id, "wait_seconds": 1.0},
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert not waiting.done()
+
+    mcp_context.connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'collecting_search', updated_at = ?, revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (_format_time(NOW + timedelta(seconds=1)), created.job_id),
+    )
+    mcp_context.connection.commit()
+
+    payload = _success_payload(await asyncio.wait_for(waiting, timeout=0.5))
+    assert payload["state"] == "collecting_search"
+    assert payload["revision"] == created.revision + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ("get", "start", "enrich", "cancel"))
+async def test_single_job_progress_outputs_use_one_cross_connection_snapshot(
+    mcp_context: McpContext,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    job: JobRecord | None = None
+    if operation != "start":
+        job = _new_job(mcp_context, f"进度快照-{operation}")
+    if operation == "enrich":
+        assert job is not None
+        _seed_candidate(
+            mcp_context,
+            job,
+            "snapshot-item",
+            title="快照候选",
+            price_cents=100_000,
+            score=None,
+        )
+        _set_job_state(mcp_context.connection, job.job_id, TaskState.AWAITING_SHORTLIST)
+
+    database_path = Path(str(mcp_context.connection.execute("PRAGMA database_list").fetchone()["file"]))
+    writer = open_database(database_path)
+    service = cast(Any, mcp_context.service)
+    original_progress = service._progress
+    snapshot_revision: int | None = None
+    raw_items_before_commit: int | None = None
+
+    def commit_after_job_read(snapshot_job: JobRecord) -> object:
+        nonlocal raw_items_before_commit, snapshot_revision
+        snapshot_revision = snapshot_job.revision
+        raw_items_before_commit = int(
+            writer.execute(
+                "SELECT COALESCE(sum(raw_item_count), 0) FROM query_variant WHERE job_id = ?",
+                (snapshot_job.job_id,),
+            ).fetchone()[0]
+        )
+        writer.execute(
+            """
+            UPDATE query_variant
+            SET raw_item_count = raw_item_count + 7, revision = revision + 1
+            WHERE job_id = ?
+            """,
+            (snapshot_job.job_id,),
+        )
+        writer.execute(
+            "UPDATE research_job SET revision = revision + 1 WHERE job_id = ?",
+            (snapshot_job.job_id,),
+        )
+        writer.commit()
+        return original_progress(snapshot_job)
+
+    monkeypatch.setattr(service, "_progress", commit_after_job_read)
+    try:
+        if operation == "get":
+            assert job is not None
+            result = await mcp_context.server.call_tool(
+                "xianyu_get_research_progress",
+                {"job_id": job.job_id},
+            )
+        elif operation == "start":
+            result = await mcp_context.server.call_tool(
+                "xianyu_start_research",
+                {"original_keyword": "新建任务进度快照"},
+            )
+        elif operation == "enrich":
+            assert job is not None
+            result = await mcp_context.server.call_tool(
+                "xianyu_enrich_candidates",
+                {"job_id": job.job_id, "seller_candidate_ids": ["snapshot-item"]},
+            )
+        else:
+            assert job is not None
+            result = await mcp_context.server.call_tool(
+                "xianyu_cancel_research",
+                {"job_id": job.job_id, "confirm": True},
+            )
+        payload = _success_payload(result)
+        current_revision = int(
+            writer.execute(
+                "SELECT revision FROM research_job WHERE job_id = ?",
+                (payload["job_id"],),
+            ).fetchone()[0]
+        )
+    finally:
+        writer.close()
+
+    assert snapshot_revision is not None
+    assert raw_items_before_commit is not None
+    assert payload["revision"] == snapshot_revision
+    assert current_revision == snapshot_revision + 1
+    assert cast(dict[str, object], payload["counts"])["raw_items"] == raw_items_before_commit
+    queries = cast(list[dict[str, object]], payload["queries"])
+    assert queries[0]["raw_items"] == raw_items_before_commit
+
+
+@pytest.mark.asyncio
+async def test_job_list_and_each_progress_use_one_cross_connection_snapshot(
+    mcp_context: McpContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = _new_job(mcp_context, "任务列表进度快照")
+    database_path = Path(str(mcp_context.connection.execute("PRAGMA database_list").fetchone()["file"]))
+    writer = open_database(database_path)
+    service = cast(Any, mcp_context.service)
+    original_progress = service._progress
+    snapshot_revision: int | None = None
+
+    def commit_after_page_read(snapshot_job: JobRecord) -> object:
+        nonlocal snapshot_revision
+        snapshot_revision = snapshot_job.revision
+        writer.execute(
+            "UPDATE query_variant SET raw_item_count = 9, revision = revision + 1 WHERE job_id = ?",
+            (snapshot_job.job_id,),
+        )
+        writer.execute(
+            "UPDATE research_job SET revision = revision + 1 WHERE job_id = ?",
+            (snapshot_job.job_id,),
+        )
+        writer.commit()
+        return original_progress(snapshot_job)
+
+    monkeypatch.setattr(service, "_progress", commit_after_page_read)
+    try:
+        payload = _success_payload(
+            await mcp_context.server.call_tool(
+                "xianyu_list_research_jobs",
+                {"limit": 50},
+            )
+        )
+    finally:
+        writer.close()
+
+    item = cast(list[dict[str, object]], payload["items"])[0]
+    assert item["job_id"] == job.job_id
+    assert item["revision"] == snapshot_revision
+    assert cast(dict[str, object], item["counts"])["raw_items"] == 0
+    assert cast(list[dict[str, object]], item["queries"])[0]["raw_items"] == 0
+
+
+@pytest.mark.asyncio
+async def test_progress_long_poll_times_out_without_busy_retry_or_revision_change(
+    mcp_context: McpContext,
+) -> None:
+    created = mcp_context.repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="等待超时测试"),
+        now=NOW,
+    ).job
+
+    payload = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_get_research_progress",
+            {"job_id": created.job_id, "after_revision": created.revision, "wait_seconds": 0.05},
+        )
+    )
+
+    assert payload["state"] == "queued"
+    assert payload["revision"] == created.revision
+
+
+@pytest.mark.asyncio
+async def test_progress_long_poll_is_released_immediately_during_service_shutdown(
+    mcp_context: McpContext,
+) -> None:
+    created = mcp_context.repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="关闭等待测试"),
+        now=NOW,
+    ).job
+    waiting = asyncio.create_task(
+        mcp_context.server.call_tool(
+            "xianyu_get_research_progress",
+            {"job_id": created.job_id, "after_revision": created.revision, "wait_seconds": 60},
+        )
+    )
+    await asyncio.sleep(0.03)
+    assert not waiting.done()
+
+    shutting_down = asyncio.create_task(mcp_context.service.begin_shutdown())
+    payload = _success_payload(await asyncio.wait_for(waiting, timeout=0.5))
+    await asyncio.wait_for(shutting_down, timeout=0.5)
+
+    assert payload["revision"] == created.revision
+
+
+@pytest.mark.asyncio
+async def test_open_login_preserves_persisted_risk_pause_as_explicit_non_retryable_error(
+    mcp_context: McpContext,
+) -> None:
+    mcp_context.login.error = RiskPausedError("Cookie=不得泄露的内部风险上下文")
+
+    result = await mcp_context.server.call_tool("xianyu_open_login", {"confirm": True})
+    payload = _error_payload(result)
+
+    assert payload["code"] == "risk_paused"
+    assert payload["retryable"] is False
+    assert "不得泄露的内部风险上下文" not in json.dumps(payload, ensure_ascii=False)
 
 
 @pytest.mark.asyncio
@@ -448,6 +683,62 @@ async def test_candidate_pages_keep_order_cursor_scope_and_yuan_mapping(
     assert _parse_time(cast(str, first_item["first_seen_at"])) == NOW + timedelta(minutes=1)
     assert analysis_reads == 1
     _assert_openapi_response("xianyu_list_candidates", first)
+
+
+@pytest.mark.asyncio
+async def test_terminal_candidate_pagination_checks_analysis_once_per_revision(
+    mcp_context: McpContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = _new_job(mcp_context, "终态多页分析缓存")
+    for index in range(3):
+        _seed_candidate(
+            mcp_context,
+            job,
+            f"terminal-item-{index}",
+            title=f"终态候选 {index}",
+            price_cents=100_000 + index * 10_000,
+            score=None,
+            minute=index,
+        )
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=3)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+
+    service = cast(Any, mcp_context.service)
+    original_report = service._analyzer.get_report
+    original_ranked = service._analyzer.get_ranked_candidates
+    report_reads = 0
+    ranked_reads = 0
+
+    def count_report_reads(job_id: str) -> object:
+        nonlocal report_reads
+        report_reads += 1
+        return original_report(job_id)
+
+    def count_ranked_reads(job_id: str) -> object:
+        nonlocal ranked_reads
+        ranked_reads += 1
+        return original_ranked(job_id)
+
+    monkeypatch.setattr(service._analyzer, "get_report", count_report_reads)
+    monkeypatch.setattr(service._analyzer, "get_ranked_candidates", count_ranked_reads)
+
+    cursor: object = None
+    seen: list[str] = []
+    while True:
+        arguments: dict[str, object] = {"job_id": job.job_id, "limit": 1, "order_by": "stable"}
+        if cursor is not None:
+            arguments["cursor"] = cursor
+        page = _success_payload(await mcp_context.server.call_tool("xianyu_list_candidates", arguments))
+        seen.extend(str(item["candidate_id"]) for item in cast(list[dict[str, object]], page["items"]))
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+
+    assert len(seen) == 3
+    assert len(set(seen)) == 3
+    assert report_reads == 0
+    assert ranked_reads == 1
 
 
 @pytest.mark.asyncio
@@ -591,6 +882,39 @@ async def test_candidate_details_are_strictly_isolated_by_job(mcp_context: McpCo
 
 
 @pytest.mark.asyncio
+async def test_candidate_detail_batch_limit_keeps_maximum_text_below_registry_budget(
+    mcp_context: McpContext,
+) -> None:
+    job = _new_job(mcp_context, "详情响应预算")
+    candidate_ids = [f"bounded-detail-{index}" for index in range(10)]
+    for candidate_id in candidate_ids:
+        _seed_candidate(
+            mcp_context,
+            job,
+            candidate_id,
+            title="😀" * 1000,
+            price_cents=100_000,
+            score=None,
+            description="😀" * 20_000,
+        )
+
+    result = await mcp_context.server.call_tool(
+        "xianyu_get_candidate_details",
+        {"job_id": job.job_id, "candidate_ids": candidate_ids},
+    )
+    payload = _success_payload(result)
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(cast(list[object], payload["items"])) == 10
+    assert len(encoded) <= MAX_TOOL_JSON_BYTES
+
+    rejected = await mcp_context.server.call_tool(
+        "xianyu_get_candidate_details",
+        {"job_id": job.job_id, "candidate_ids": [f"candidate-{index}" for index in range(11)]},
+    )
+    assert _error_payload(rejected)["code"] == "invalid_tool_arguments"
+
+
+@pytest.mark.asyncio
 async def test_candidate_images_return_verified_cached_bytes_without_platform_or_path_leak(
     mcp_context: McpContext,
 ) -> None:
@@ -660,7 +984,7 @@ async def test_report_and_export_map_complete_local_snapshot(mcp_context: McpCon
 
     assert report["job_id"] == job.job_id
     assert report["state"] == "completed"
-    assert report["analysis_version"] == 1
+    assert report["analysis_version"] == CURRENT_ANALYSIS_VERSION == 2
     assert report["detail_success_rate"] == 1.0
     assert report["seller_success_rate"] is None
     assert report["image_success_rate"] is None
@@ -681,6 +1005,87 @@ async def test_report_and_export_map_complete_local_snapshot(mcp_context: McpCon
     assert sum(record["record_type"] == "candidate" for record in exported) == 3
     _assert_openapi_response("xianyu_get_research_report", report)
     _assert_openapi_response("xianyu_export_dataset", export)
+
+
+@pytest.mark.asyncio
+async def test_report_read_rebuilds_stale_terminal_analysis_locally(mcp_context: McpContext) -> None:
+    job = _new_job(mcp_context, "旧评分报告")
+    _seed_candidate(mcp_context, job, "stale-report", title="旧评分候选", price_cents=100_000, score=None)
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+    before = mcp_context.repository.get_job(job.job_id)
+    assert before is not None and before.finished_at is not None
+    mcp_context.connection.execute(
+        "UPDATE research_job SET analysis_version = ? WHERE job_id = ?",
+        (CURRENT_ANALYSIS_VERSION - 1, job.job_id),
+    )
+    mcp_context.connection.commit()
+
+    page = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_list_candidates",
+            {"job_id": job.job_id, "limit": 50, "order_by": "stable"},
+        )
+    )
+    report = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_get_research_report",
+            {"job_id": job.job_id, "include_top_candidates": True},
+        )
+    )
+
+    after = mcp_context.repository.get_job(job.job_id)
+    assert after is not None
+    stale_candidate = cast(list[dict[str, object]], page["items"])[0]
+    assert stale_candidate["evidence"] is not None
+    assert report["analysis_version"] == CURRENT_ANALYSIS_VERSION
+    assert after.analysis_version == CURRENT_ANALYSIS_VERSION
+    assert after.revision == before.revision + 1
+    assert after.finished_at == before.finished_at
+
+
+@pytest.mark.asyncio
+async def test_candidate_summary_exposes_request_matching_evidence_before_shortlisting(
+    mcp_context: McpContext,
+) -> None:
+    job = mcp_context.repository.create_or_reuse_job(
+        ResearchRequest(
+            original_keyword="需求证据",
+            requirement="必须是自用整机并提供原盒",
+            min_price_cents=90_000,
+            max_price_cents=110_000,
+            condition_terms=("95 新",),
+            include_terms=("原盒",),
+        ),
+        now=NOW,
+    ).job
+    _seed_candidate(
+        mcp_context,
+        job,
+        "matched-candidate",
+        title="自用整机带原盒",
+        price_cents=100_000,
+        score=None,
+        description="个人自用整机，95 新，原盒齐全。",
+    )
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+
+    page = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_list_candidates",
+            {"job_id": job.job_id, "limit": 50, "order_by": "stable"},
+        )
+    )
+
+    candidate = cast(list[dict[str, object]], page["items"])[0]
+    evidence = cast(dict[str, dict[str, object]], candidate["evidence"])
+    assert evidence["user_requirement"]["value"] == "必须是自用整机并提供原盒"
+    assert "个人自用整机" in cast(str, evidence["requirement_detail_summary"]["value"])
+    assert evidence["preference_price_match"]["value"] is True
+    assert evidence["preference_condition_matches"]["value"] == ["95 新"]
+    assert evidence["preference_include_matches"]["value"] == ["原盒"]
+    assert evidence["preference_match_ratio"]["value"] == 1.0
 
 
 def _new_job(context: McpContext, keyword: str) -> JobRecord:

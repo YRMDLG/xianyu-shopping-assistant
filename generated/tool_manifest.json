@@ -141,6 +141,19 @@
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
             "description": "\u672c\u5730\u751f\u6210\u7684\u7814\u7a76\u4efb\u52a1 ID"
+          },
+          "after_revision": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "default": null,
+            "description": "\u53ef\u9009\u7684\u4e0a\u4e00\u6b21\u8fdb\u5ea6 revision\uff1b\u7701\u7565\u4e14\u9700\u8981\u7b49\u5f85\u65f6\u4ee5\u672c\u6b21\u9996\u6b21\u8bfb\u53d6\u503c\u4e3a\u57fa\u7ebf"
+          },
+          "wait_seconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 60,
+            "default": 0,
+            "description": "\u4ec5\u7b49\u5f85\u672c\u5730\u4efb\u52a1 revision \u53d8\u5316\u7684\u6700\u957f\u79d2\u6570\uff1b\u4e0d\u4f1a\u589e\u52a0\u5e73\u53f0\u8bbf\u95ee"
           }
         },
         "required": [
@@ -326,7 +339,7 @@
           "candidate_ids": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 50,
+            "maxItems": 10,
             "uniqueItems": true,
             "items": {
               "type": "string",
@@ -334,7 +347,7 @@
               "maxLength": 128,
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             },
-            "description": "\u5f53\u524d\u4efb\u52a1\u4e2d\u7684 1 \u81f3 50 \u4e2a\u5019\u9009 ID"
+            "description": "\u5f53\u524d\u4efb\u52a1\u4e2d\u7684 1 \u81f3 10 \u4e2a\u5019\u9009 ID\uff0c\u9650\u5236\u5b8c\u6574\u8be6\u60c5\u54cd\u5e94\u5927\u5c0f"
           }
         },
         "required": [

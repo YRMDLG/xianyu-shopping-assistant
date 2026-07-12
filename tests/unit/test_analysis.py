@@ -17,7 +17,7 @@ from xianyu_shopping_assistant.analysis import (
     ResearchReport,
     calculate_price_statistics,
 )
-from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import ResearchRepository, ResearchRequest
 from xianyu_shopping_assistant.storage import initialize_database
 from xianyu_shopping_assistant.worker import WorkerLeaseRepository
@@ -158,6 +158,7 @@ def test_finalize_computes_market_quartiles_and_persists_stable_ranking(
     assert report.collected_from == COLLECTED_FROM
     assert report.collected_to == COLLECTED_TO
     assert report.cache_reused is False
+    assert report.analysis_version == CURRENT_ANALYSIS_VERSION == 2
     assert report.price_statistics.sample_size == 9
     _assert_close(report.price_statistics.minimum, 100.0)
     _assert_close(report.price_statistics.q1, 1_000.0)
@@ -189,6 +190,8 @@ def test_finalize_computes_market_quartiles_and_persists_stable_ranking(
     job = context.repository.get_job(context.job_id)
     assert job is not None
     assert job.state is TaskState.COMPLETED
+    assert job.analysis_version == CURRENT_ANALYSIS_VERSION
+    assert job.analysis_revision == job.revision
     assert job.finished_at == NOW
     assert job.coverage_state == "complete"
 
@@ -230,6 +233,31 @@ def test_anomalously_low_price_is_labeled_and_never_becomes_best_automatically(
     assert winner.item_id != low.item_id
     assert winner.score > low.score
     assert [candidate.item_id for candidate in report.top_candidates].index(low.item_id) > 0
+
+
+def test_fully_matched_preferences_do_not_bypass_low_price_score_cap(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "preference-low-price.sqlite3")
+    repository = ResearchRepository(connection)
+    request = ResearchRequest(
+        original_keyword="小米7sPRO12+256",
+        alias_keyword="小米 7S Pro 12+256",
+        max_price_cents=20_000,
+        region="杭州",
+        include_terms=("急出",),
+    )
+    job_id = _seed_market(connection, repository, request=request)
+    try:
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        low = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-low")
+        preference = next(component for component in low.score_components if component.name == "requirement_match")
+
+        assert preference.raw_value == 12.0
+        assert low.evidence["preference_match_ratio"].value == 1.0
+        assert "price_low_outlier" in low.risk_labels
+        assert low.score <= 55.0
+        assert low.evidence["score_cap"].value == 55.0
+    finally:
+        connection.close()
 
 
 def test_zero_price_is_not_comparable_and_does_not_block_the_market_report(
@@ -346,6 +374,142 @@ def test_every_score_component_is_backed_by_named_evidence(
             "detail",
             "derived",
         }
+
+
+def test_structured_preferences_add_deterministic_evidence_and_ranking(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "preference-analysis.sqlite3")
+    requirement = "预算 900 至 1250 元，只看杭州、95 新，优先无拆无修且包装齐全。"
+    request = ResearchRequest(
+        original_keyword="小米7sPRO12+256",
+        alias_keyword="小米 7S Pro 12+256",
+        requirement=requirement,
+        min_price_cents=90_000,
+        max_price_cents=125_000,
+        region="杭州",
+        condition_terms=("95 新",),
+        include_terms=("无拆无修", "包装"),
+    )
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(connection, repository, request=request)
+    try:
+        connection.execute(
+            "UPDATE item_snapshot SET region = '上海' WHERE job_id = ? AND item_id = 'item-market-a'",
+            (job_id,),
+        )
+        connection.commit()
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        persisted_request = repository.get_research_request(job_id)
+        balanced = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+        market_a = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-market-a")
+        market_c = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-market-c")
+        preference = next(component for component in balanced.score_components if component.name == "requirement_match")
+        weaker_preference = next(
+            component for component in market_a.score_components if component.name == "requirement_match"
+        )
+
+        assert balanced.evidence["preference_price_match"].value is True
+        assert balanced.evidence["preference_region_match"].value is True
+        assert balanced.evidence["preference_condition_matches"].value == ["95 新"]
+        assert balanced.evidence["preference_include_matches"].value == list(persisted_request.include_terms)
+        assert balanced.evidence["preference_match_ratio"].value == 1.0
+        assert balanced.evidence["user_requirement"].value == persisted_request.requirement
+        summary = balanced.evidence["requirement_detail_summary"].value
+        assert isinstance(summary, str)
+        assert all(fragment in summary for fragment in ("1000", "杭州", "95 新", "无拆无修"))
+        assert preference.value > weaker_preference.value
+        assert balanced.rank_position < market_a.rank_position
+        assert "requirement_match" not in balanced.risk_labels
+        assert market_a.evidence["preference_region_match"].value is False
+        assert market_a.evidence["preference_condition_matches"].value == []
+        assert market_a.evidence["preference_include_matches"].value == []
+        assert "preference_mismatch" in market_a.risk_labels
+        assert "region_preference_mismatch" in market_a.risk_labels
+        assert market_c.evidence["preference_price_match"].value is False
+        assert "price_preference_mismatch" in market_c.risk_labels
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("condition_text", "description"),
+    [
+        ("没有达到 95 新", "没有原盒，只有裸机。"),
+        ("不含 95 新成色说明", "不含原盒和配件。"),
+        ("95 新已经丢失", "原盒已经丢失。"),
+        ("无 95 新", "无原盒，只有裸机。"),
+    ],
+)
+def test_negated_structured_preferences_are_traceable_mismatches(
+    tmp_path: Path,
+    condition_text: str,
+    description: str,
+) -> None:
+    connection = initialize_database(tmp_path / "negated-preference-analysis.sqlite3")
+    repository = ResearchRepository(connection)
+    request = ResearchRequest(
+        original_keyword="小米7sPRO12+256",
+        alias_keyword="小米 7S Pro 12+256",
+        condition_terms=("95 新",),
+        include_terms=("原盒",),
+    )
+    job_id = _seed_market(connection, repository, request=request)
+    try:
+        connection.execute(
+            """
+            UPDATE item_detail
+            SET condition_text = ?, description = ?
+            WHERE job_id = ? AND item_id = 'item-balanced'
+            """,
+            (condition_text, description, job_id),
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+        preference = next(
+            component for component in candidate.score_components if component.name == "requirement_match"
+        )
+
+        assert candidate.evidence["preference_condition_matches"].value == []
+        assert candidate.evidence["preference_include_matches"].value == []
+        assert candidate.evidence["preference_match_ratio"].value == 0.0
+        assert preference.raw_value == 0.0
+        assert "preference_mismatch" in candidate.risk_labels
+        assert "condition_preference_mismatch" in candidate.risk_labels
+        assert "include_preference_mismatch" in candidate.risk_labels
+    finally:
+        connection.close()
+
+
+def test_free_form_requirement_is_exposed_without_guessing_a_score(tmp_path: Path) -> None:
+    baseline = initialize_database(tmp_path / "requirement-baseline.sqlite3")
+    requested = initialize_database(tmp_path / "requirement-requested.sqlite3")
+    baseline_job = _seed_market(baseline, ResearchRepository(baseline))
+    requirement = "我希望卖家靠谱，机器不要有暗病，最好适合长期使用。"
+    requested_job = _seed_market(
+        requested,
+        ResearchRepository(requested),
+        request=ResearchRequest(
+            original_keyword="小米7sPRO12+256",
+            alias_keyword="小米 7S Pro 12+256",
+            requirement=requirement,
+        ),
+    )
+    try:
+        baseline_report = _finalize(baseline, ResearchAnalyzer(baseline), baseline_job, now=NOW)
+        requested_report = _finalize(requested, ResearchAnalyzer(requested), requested_job, now=NOW)
+        assert {candidate.item_id: candidate.score for candidate in requested_report.top_candidates} == {
+            candidate.item_id: candidate.score for candidate in baseline_report.top_candidates
+        }
+        candidate = requested_report.top_candidates[0]
+        persisted_requirement = ResearchRepository(requested).get_research_request(requested_job).requirement
+        assert candidate.evidence["user_requirement"].value == persisted_requirement
+        summary = candidate.evidence["requirement_detail_summary"].value
+        assert isinstance(summary, str) and candidate.description[:20] in summary
+        assert all(component.name != "requirement_match" for component in candidate.score_components)
+    finally:
+        baseline.close()
+        requested.close()
 
 
 def test_seller_and_image_failures_remain_visible_in_candidates_and_warnings(
@@ -844,13 +1008,14 @@ def _seed_market(
     *,
     include_detail_failure: bool = False,
     terminal_worker_crash: bool = False,
+    request: ResearchRequest | None = None,
 ) -> str:
-    request = ResearchRequest(
+    research_request = request or ResearchRequest(
         original_keyword="小米7sPRO12+256",
         alias_keyword="小米 7S Pro 12+256",
         exclude_terms=("配件", "求购", "维修", "租赁"),
     )
-    job = repository.create_or_reuse_job(request, now=COLLECTED_FROM).job
+    job = repository.create_or_reuse_job(research_request, now=COLLECTED_FROM).job
     queries = repository.get_query_checkpoints(job.job_id)
     assert len(queries) == 2
 

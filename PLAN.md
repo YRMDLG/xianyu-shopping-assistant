@@ -417,18 +417,32 @@
 | 验证预期 | 所有 Gate 通过，个人 marketplace 中插件安装记录唯一且启用；随后由用户新建 Codex 任务实际调用 `xianyu_get_status` 验证 companion MCP，`codex mcp list` 不作为充分证据 |
 | 重试次数 | 3/10 |
 | 完成时间 | 2026-07-12 07:59:57 |
-| 备注 | 构建产物和 SBOM 放入忽略目录，不提交。第 1 次正式 Gate：545 passed，Ruff、全仓格式、Pyright 0、wheel/sdist 均通过；实际安装因机器已有同版本 Python bundle 而未生成新目录，已改为固定哈希和 PSF 签名的 MSI 行政映像。第 2 次正式命令全部通过且完成幂等安装，随后供应链审计发现聚合 EXE 的中断下载缓存不能自愈，已统一改为临时下载、验证后原子提交。第 3 次正式命令仍为 545 passed 且安装成功，但发布审计发现启动维护会同步阻塞 MCP 事件循环；后续修复复核又发现陈旧文件引用、父任务取消孤儿线程及 fence 绑定边界，故保留为失败并继续修复。第 4 次正式 Gate 最终为 549 passed，Ruff、47 文件格式、全项目 Pyright 0、wheel/sdist、实际幂等安装、官方插件/Skill 校验、pip check、doctor、敏感扫描均通过；SBOM 为 81 个锁定组件、82 个依赖节点、17 个根直接依赖，SHA-256 `93ACD0D9DF0B8B392293D93A631E36EB33788D435BB657A54F80F9E538BF793D`。个人插件记录唯一且启用，已安装 companion MCP 实际握手得到 12 个工具并成功调用 `xianyu_get_status`；schema v6、平台调用 0、任务 0。维护改用线程内专用连接、单任务事务、事务内 fence 续租、协作取消和引用复检；两路最终只读审计均未发现 P1/P2。新 Codex 任务中的 UI 发现与扫码留给 Action 4.8 人工验收。 |
+| 备注 | 构建产物和 SBOM 放入忽略目录，不提交。第 1 次正式 Gate：545 passed，Ruff、全仓格式、Pyright 0、wheel/sdist 均通过；实际安装因机器已有同版本 Python bundle 而未生成新目录，已改为固定哈希和 PSF 签名的 MSI 行政映像。第 2 次正式命令全部通过且完成幂等安装，随后供应链审计发现聚合 EXE 的中断下载缓存不能自愈，已统一改为临时下载、验证后原子提交。第 3 次正式命令仍为 545 passed 且安装成功，但发布审计发现启动维护会同步阻塞 MCP 事件循环；后续修复复核又发现陈旧文件引用、父任务取消孤儿线程及 fence 绑定边界，故保留为失败并继续修复。第 4 次正式 Gate 最终为 549 passed，Ruff、47 文件格式、全项目 Pyright 0、wheel/sdist、实际幂等安装、官方插件/Skill 校验、pip check、doctor、敏感扫描均通过；SBOM 为 81 个锁定组件、82 个依赖节点、17 个根直接依赖，SHA-256 `93ACD0D9DF0B8B392293D93A631E36EB33788D435BB657A54F80F9E538BF793D`。个人插件记录唯一且启用，已安装 companion MCP 实际握手得到 12 个工具并成功调用 `xianyu_get_status`；schema v6、平台调用 0、任务 0。维护改用线程内专用连接、单任务事务、事务内 fence 续租、协作取消和引用复检；两路最终只读审计均未发现 P1/P2。新 Codex 任务中的 UI 发现与扫码留给 Action 4.9 人工验收。 |
 
-### Action 4.8: 执行真实关键词在线验收 [⭕]
+### Action 4.8: 修复无人值守研究闭环与筛选语义 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.7 |
+| 描述 | 修复长任务缓存复用、用户需求未参与候选证据/排序、类别排除误伤、登录风险错误泛化、进度快照一致性、详情响应上限及 Skill 无有界等待导致单次提问提前结束的问题，并更新已安装插件 |
+| 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `src/xianyu_shopping_assistant/{analysis,details,models,repository,service}.py` `tests/unit/{test_analysis,test_details,test_repository}.py` `tests/integration/test_mcp_server.py` `tests/contract/{test_openapi_contract,test_registry,test_skill_workflow}.py` `README.md` |
+| 验证命令 | `.runtime\python.exe -m pytest tests\unit\test_repository.py tests\unit\test_details.py tests\unit\test_analysis.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_registry.py tests\contract\test_skill_workflow.py -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File update.ps1` |
+| 验证预期 | 活动任务始终复用且终态按完成时间缓存 10 分钟；完整请求条件形成可追溯候选证据；合法整机描述不被类别词误排；进度工具读取一致快照并可有界等待；全量紧凑比较与有界详情前沿不会超过响应上限；登录风控保持明确安全错误；已安装插件为新 cachebuster 版本 |
+| 重试次数 | 1/10 |
+| 完成时间 | 2026-07-12 09:06:12 |
+| 备注 | 审计发现的发布后验收阻断项；本 Action 不访问闲鱼。第 1 次正式命令为 126 passed、Ruff/格式/Pyright 全通过，全量另为 567 passed；随后只读复审发现全详情上下文无界、进度跨提交混读和否定语境误判，故记为第 1 次失败并继续修复。第 2 次正式命令为 142 passed、Ruff、47 文件格式、全项目 Pyright 0、wheel/sdist 和实际 `update.ps1` 均通过；最终全量为 583 passed，官方插件/Skill 校验通过，MCP 严格校验 12 工具且 0 错误/0 警告，diff/运行态/敏感扫描通过。已安装版本为 `0.1.0+codex.20260712010245`，仓库与安装副本的 Skill/manifest SHA-256 一致；真实 stdio 握手确认 12 工具、进度等待上限 60、详情批量上限 10，状态为未登录、无风险暂停、任务 0、平台预算使用 0。单次进度调用最多等待 60 秒；整体研究仍受 Codex 任务生命周期与本地资源约束，不能承诺应用退出后自动唤醒模型。 |
+
+### Action 4.9: 执行真实关键词在线验收 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.7 |
-| 描述 | 用户扫码后以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号，完成首次研究和 10 分钟内缓存复跑 |
+| 依赖 | Action 4.8 |
+| 描述 | 用户扫码后以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号，完成首次研究和完成后 10 分钟内缓存复跑 |
 | 涉及文件 | 运行产物（禁止提交） |
-| 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 3 个推荐；立即重复相同查询并确认新增平台导航为 0 |
+| 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 0–3 个基于真实证据且不凑数的推荐；立即重复相同查询并确认复用相同 `job_id` 且新增平台导航为 0 |
 | 验证预期 | 正常完成并给出真实证据；若只触发风控，只能记录“安全暂停已验证、在线兼容性未验证” |
 | 重试次数 | 0/10 |
 | 完成时间 | - |
-| 备注 | 不能绕过验证码或把安全暂停当作完整验收 |
+| 备注 | 不能绕过验证码或把安全暂停当作完整验收；扫码和风险人工确认不受 10 次自动修复上限影响 |

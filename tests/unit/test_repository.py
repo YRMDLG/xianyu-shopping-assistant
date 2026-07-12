@@ -68,10 +68,6 @@ def test_create_preserves_original_keyword_and_reuses_normalized_request(
     ]
     assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
 
-    expired = repo.create_or_reuse_job(request, now=now + timedelta(minutes=11))
-    assert expired.reused is False
-    assert expired.job.job_id != created.job.job_id
-    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 2
     different_platform_keyword = repo.create_or_reuse_job(
         ResearchRequest(
             original_keyword="小米7spro12+256",
@@ -83,6 +79,7 @@ def test_create_preserves_original_keyword_and_reuses_normalized_request(
     )
     assert different_platform_keyword.reused is False
     assert different_platform_keyword.job.job_id != created.job.job_id
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 2
 
     cancelled_request = ResearchRequest(original_keyword="取消后缓存")
     cancelled_created = repo.create_or_reuse_job(cancelled_request, now=now).job
@@ -105,6 +102,93 @@ def test_create_preserves_original_keyword_and_reuses_normalized_request(
     assert failed_reused.reused is True
     assert failed_reused.job.job_id == failed_created.job_id
     assert failed_reused.job.state is TaskState.FAILED
+
+
+def test_active_job_is_reused_after_cache_ttl(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    created_at = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    request = ResearchRequest(original_keyword="长时间活动任务")
+
+    created = repo.create_or_reuse_job(request, now=created_at)
+    repeated = repo.create_or_reuse_job(request, now=created_at + timedelta(days=2))
+
+    assert repeated.reused is True
+    assert repeated.job.job_id == created.job.job_id
+    assert repeated.job.state is TaskState.QUEUED
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 1
+
+
+def test_long_running_job_is_reused_for_ten_minutes_after_finishing(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    created_at = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    finished_at = created_at + timedelta(days=2)
+    request = ResearchRequest(original_keyword="长任务刚完成")
+    created = repo.create_or_reuse_job(request, now=created_at).job
+    finished = repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.COMPLETED,
+        now=finished_at,
+    )
+
+    repeated = repo.create_or_reuse_job(request, now=finished_at + timedelta(minutes=9))
+
+    assert finished.finished_at == finished_at
+    assert repeated.reused is True
+    assert repeated.job.job_id == created.job_id
+    assert repeated.job.state is TaskState.COMPLETED
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 1
+
+
+def test_terminal_job_is_not_reused_after_finished_cache_ttl(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    created_at = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    finished_at = created_at + timedelta(days=2)
+    request = ResearchRequest(original_keyword="已完成缓存过期")
+    created = repo.create_or_reuse_job(request, now=created_at).job
+    repo.cancel_job(created.job_id, now=finished_at)
+
+    repeated = repo.create_or_reuse_job(request, now=finished_at + timedelta(minutes=11))
+
+    assert repeated.reused is False
+    assert repeated.job.job_id != created.job_id
+    assert repeated.job.state is TaskState.QUEUED
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 2
+
+
+def test_terminal_job_without_finished_at_is_not_reused(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    created_at = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    request = ResearchRequest(original_keyword="终态缺少完成时间")
+    created = repo.create_or_reuse_job(request, now=created_at).job
+    repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.FAILED,
+        now=created_at + timedelta(minutes=1),
+    )
+    connection.execute(
+        "UPDATE research_job SET finished_at = NULL WHERE job_id = ?",
+        (created.job_id,),
+    )
+    connection.commit()
+
+    repeated = repo.create_or_reuse_job(request, now=created_at + timedelta(minutes=2))
+
+    assert repeated.reused is False
+    assert repeated.job.job_id != created.job_id
+    assert repeated.job.state is TaskState.QUEUED
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 2
 
 
 def test_get_research_request_validates_identity_and_query_sequence(
