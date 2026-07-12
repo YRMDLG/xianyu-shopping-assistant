@@ -27,7 +27,7 @@ from xianyu_shopping_assistant.analysis import (
     select_candidate_frontier,
 )
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
-from xianyu_shopping_assistant.enrichment import EnrichmentError
+from xianyu_shopping_assistant.enrichment import CandidateScanIncompleteError, EnrichmentError
 from xianyu_shopping_assistant.export import DatasetExporter, ExportError, ExportFormat
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, ErrorEnvelope, TaskState, ToolError
 from xianyu_shopping_assistant.registry import (
@@ -39,6 +39,8 @@ from xianyu_shopping_assistant.registry import (
 )
 from xianyu_shopping_assistant.repository import (
     CandidateRecord,
+    CandidateScanRecord,
+    CandidateSnapshotChangedError,
     JobRecord,
     QueryCheckpoint,
     RepositoryError,
@@ -92,6 +94,7 @@ _DOMAIN_ERROR_MESSAGES: Final = {
     "research_start_failed": "研究任务无法安全创建或复用。",
     "jobs_page_invalid": "研究任务分页参数或游标无效。",
     "candidate_page_invalid": "候选分页参数、游标或本地快照无效。",
+    "candidate_scan_incomplete": "完整候选扫描尚未形成可验证闭包。",
     "candidate_details_unavailable": "候选详情无法从当前本地分析快照安全读取。",
     "shortlist_rejected": "短名单与当前研究任务状态不一致。",
     "report_unavailable": "研究报告无法从当前本地快照安全读取。",
@@ -260,6 +263,7 @@ class ListCandidatesRequest(JobRequest):
     limit: int = Field(default=50, ge=1, le=50)
     relevance: Literal["all", "relevant", "uncertain", "excluded"] = "all"
     order_by: Literal["stable", "score_desc", "price_asc", "price_desc", "frontier"] = "stable"
+    projection: Literal["summary", "scan"] = "summary"
 
     @model_validator(mode="after")
     def validate_frontier_projection(self) -> ListCandidatesRequest:
@@ -267,6 +271,8 @@ class ListCandidatesRequest(JobRequest):
             self.cursor is not None or self.limit > FRONTIER_CANDIDATE_LIMIT or self.relevance == "excluded"
         ):
             raise ValueError("调查前沿要求 cursor=null、limit 不超过 20 且 relevance 不能为 excluded")
+        if self.projection == "scan" and (self.limit != 50 or self.relevance != "all" or self.order_by != "stable"):
+            raise ValueError("完整扫描要求 limit=50、relevance=all 且 order_by=stable")
         return self
 
 
@@ -407,6 +413,19 @@ class PlatformNavigationCountsOutput(_OutputModel):
     total: int = Field(ge=0)
 
 
+class CandidateScanProofOutput(_OutputModel):
+    snapshot_revision: int = Field(ge=0)
+    expected_total: int = Field(ge=0)
+    processed_unique: int = Field(ge=0)
+    page_count: int = Field(ge=0)
+    next_cursor: str | None = None
+    complete: bool
+    started_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None = None
+    shortlist_bound_at: datetime | None = None
+
+
 class ResearchProgressOutput(_OutputModel):
     job_id: str = Field(pattern=_JOB_ID_PATTERN)
     state: TaskStateValue
@@ -424,6 +443,7 @@ class ResearchProgressOutput(_OutputModel):
     queries: list[QueryProgressOutput] = Field(min_length=1, max_length=2)
     counts: ResearchCountsOutput
     shortlist: list[CandidateEnrichmentOutput] = Field(max_length=20)
+    candidate_scan: CandidateScanProofOutput | None = None
 
 
 class ResearchJobPageOutput(_OutputModel):
@@ -462,6 +482,7 @@ class CandidateSummaryOutput(_OutputModel):
     last_seen_at: datetime
     price_percentile: float | None = Field(default=None, ge=0, le=1)
     description_completeness: float | None = Field(default=None, ge=0, le=1)
+    preference_match_ratio: float | None = Field(default=None, ge=0, le=1)
     seller_signal: str | None = Field(default=None, max_length=1000)
     score_components: list[ScoreComponentOutput] | None = None
     risk_labels: list[str]
@@ -470,10 +491,13 @@ class CandidateSummaryOutput(_OutputModel):
 
 class CandidatePageOutput(_OutputModel):
     job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    snapshot_revision: int = Field(ge=0)
+    projection: Literal["summary", "scan"]
     items: list[CandidateSummaryOutput] = Field(max_length=50)
     next_cursor: str | None
     has_more: bool
     total: int = Field(ge=0)
+    scan_proof: CandidateScanProofOutput | None = None
 
 
 class SellerSnapshotOutput(_OutputModel):
@@ -551,6 +575,7 @@ class ResearchReportOutput(_OutputModel):
     research_request: ResearchRequestOutput
     request_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     platform_navigation_counts: PlatformNavigationCountsOutput
+    candidate_scan: CandidateScanProofOutput | None = None
     queries: list[QueryProgressOutput] = Field(min_length=1, max_length=2)
     counts: ResearchCountsOutput
     detail_success_rate: float | None = Field(default=None, ge=0, le=1)
@@ -778,10 +803,9 @@ class AssistantService:
                 with _read_snapshot(self._connection):
                     snapshot_job = self._require_job(request.job_id)
                     if request.order_by == "frontier":
-                        ranked = self._frontier_ranked_candidates(snapshot_job)
+                        ranked = self._current_ranked_candidates(snapshot_job)
                         output = self._frontier_candidate_page(request, ranked)
                     else:
-                        ranked = self._ranked_candidates(request.job_id, snapshot_job.revision)
                         page = self._jobs.list_candidates(
                             request.job_id,
                             cursor=request.cursor,
@@ -789,24 +813,47 @@ class AssistantService:
                             relevance=request.relevance,
                             order_by=request.order_by,
                         )
+                        ranked = self._current_ranked_candidates(snapshot_job)
                         display = self._candidate_display(request.job_id, tuple(item.item_id for item in page.items))
                         output = CandidatePageOutput(
                             job_id=request.job_id,
-                            items=[self._candidate_summary(item, display, ranked) for item in page.items],
+                            snapshot_revision=snapshot_job.revision,
+                            projection=request.projection,
+                            items=[
+                                self._candidate_summary(
+                                    item,
+                                    display,
+                                    ranked,
+                                    include_analysis_details=request.projection == "summary",
+                                )
+                                for item in page.items
+                            ],
                             next_cursor=page.next_cursor,
                             has_more=page.has_more,
                             total=page.total,
                         )
-                    payload = _model_payload(output)
                 current_job = self._require_job(request.job_id)
                 if current_job.revision != snapshot_job.revision:
-                    raise _tool_error(
-                        "candidate_snapshot_changed",
-                        "候选数据在分页读取期间发生变化，请从第一页重试。",
-                        retryable=True,
-                        details={"job_id": request.job_id},
+                    raise CandidateSnapshotChangedError("候选数据在分页读取期间发生变化，请从第一页重试。")
+                if request.projection == "scan":
+                    proof = self._jobs.record_candidate_scan_page(
+                        request.job_id,
+                        snapshot_revision=snapshot_job.revision,
+                        expected_total=output.total,
+                        cursor=request.cursor,
+                        item_ids=tuple(item.candidate_id for item in output.items),
+                        next_cursor=output.next_cursor,
+                        has_more=output.has_more,
                     )
-                return payload
+                    output = output.model_copy(update={"scan_proof": _candidate_scan_output(proof)})
+                return _model_payload(output)
+            except CandidateSnapshotChangedError as error:
+                raise _tool_error(
+                    "candidate_snapshot_changed",
+                    str(error),
+                    retryable=True,
+                    details={"job_id": request.job_id},
+                ) from None
             except (RepositoryError, AnalysisError) as error:
                 raise _domain_error("candidate_page_invalid", error, retryable=False) from None
 
@@ -821,6 +868,9 @@ class AssistantService:
             )
         async with self._operation_lock:
             try:
+                proof = self._jobs.get_candidate_scan(request.job_id)
+                if proof is None or not proof.complete or proof.processed_unique != proof.expected_total:
+                    raise CandidateScanIncompleteError("完整候选扫描尚未完成，不能提交短名单。")
                 job = self._enrichment_submitter.submit_shortlist(
                     request.job_id,
                     seller_candidate_ids=tuple(request.seller_candidate_ids),
@@ -828,6 +878,8 @@ class AssistantService:
                 )
                 _, progress = self._progress_snapshot(job.job_id)
                 return _model_payload(progress)
+            except CandidateScanIncompleteError as error:
+                raise _domain_error("candidate_scan_incomplete", error, retryable=True) from None
             except (EnrichmentError, RepositoryError) as error:
                 raise _domain_error("shortlist_rejected", error, retryable=False) from None
 
@@ -838,7 +890,7 @@ class AssistantService:
                 self._ensure_terminal_analysis_current(self._require_job(request.job_id))
                 with _read_snapshot(self._connection):
                     snapshot_job = self._require_job(request.job_id)
-                    ranked = self._frontier_ranked_candidates(snapshot_job)
+                    ranked = self._current_ranked_candidates(snapshot_job)
                     output = self._candidate_details(request.job_id, request.candidate_ids, ranked)
                     return _model_payload(output)
             except (AnalysisError, RepositoryError) as error:
@@ -1087,6 +1139,7 @@ class AssistantService:
             queries=[_query_progress(query) for query in queries],
             counts=self._counts(job.job_id),
             shortlist=self._shortlist(job.job_id),
+            candidate_scan=_optional_candidate_scan_output(self._jobs.get_candidate_scan(job.job_id)),
         )
 
     def _research_request(self, job: JobRecord) -> ResearchRequestOutput:
@@ -1249,7 +1302,7 @@ class AssistantService:
             raise self._analysis_not_ready(job_id)
         return result
 
-    def _frontier_ranked_candidates(self, job: JobRecord) -> dict[str, CandidateAnalysis]:
+    def _current_ranked_candidates(self, job: JobRecord) -> dict[str, CandidateAnalysis]:
         ready_states = {TaskState.AWAITING_SHORTLIST, TaskState.COMPLETED, TaskState.PARTIAL}
         terminal_without_report = job.state in {TaskState.COMPLETED, TaskState.PARTIAL} and job.finished_at is None
         if (
@@ -1275,7 +1328,7 @@ class AssistantService:
             )
         return _tool_error(
             "analysis_not_ready",
-            "本地候选分析尚未形成当前版本的调查前沿，请根据任务进度稍后重试。",
+            "本地候选分析尚未形成当前版本的完整快照，请根据任务进度稍后重试。",
             retryable=True,
             details=details,
         )
@@ -1310,6 +1363,8 @@ class AssistantService:
         record: CandidateRecord,
         display: Mapping[str, sqlite3.Row],
         ranked: Mapping[str, CandidateAnalysis],
+        *,
+        include_analysis_details: bool = True,
     ) -> CandidateSummaryOutput:
         row = display.get(record.item_id)
         analysis = ranked.get(record.item_id)
@@ -1329,6 +1384,7 @@ class AssistantService:
             region=region,
             condition=condition,
             analysis=analysis,
+            include_analysis_details=include_analysis_details,
         )
 
     def _frontier_candidate_page(
@@ -1372,6 +1428,8 @@ class AssistantService:
             )
         return CandidatePageOutput(
             job_id=request.job_id,
+            snapshot_revision=self._require_job(request.job_id).revision,
+            projection=request.projection,
             items=[self._candidate_summary(record, display, ranked) for record in records],
             next_cursor=None,
             has_more=total_page.total > len(records),
@@ -1654,6 +1712,7 @@ class AssistantService:
             research_request=self._research_request(job),
             request_fingerprint=job.normalized_request_hash,
             platform_navigation_counts=self._platform_navigation_counts(job.job_id),
+            candidate_scan=_optional_candidate_scan_output(self._jobs.get_candidate_scan(job.job_id)),
             queries=[
                 QueryProgressOutput(
                     keyword=query.keyword,
@@ -1767,6 +1826,25 @@ def _bounded_text(value: str, maximum: int) -> str:
     return value if len(value) <= maximum else value[:maximum]
 
 
+def _candidate_scan_output(scan: CandidateScanRecord) -> CandidateScanProofOutput:
+    return CandidateScanProofOutput(
+        snapshot_revision=scan.snapshot_revision,
+        expected_total=scan.expected_total,
+        processed_unique=scan.processed_unique,
+        page_count=scan.page_count,
+        next_cursor=scan.next_cursor,
+        complete=scan.complete,
+        started_at=scan.started_at,
+        updated_at=scan.updated_at,
+        completed_at=scan.completed_at,
+        shortlist_bound_at=scan.shortlist_bound_at,
+    )
+
+
+def _optional_candidate_scan_output(scan: CandidateScanRecord | None) -> CandidateScanProofOutput | None:
+    return None if scan is None else _candidate_scan_output(scan)
+
+
 def _query_progress(query: QueryCheckpoint) -> QueryProgressOutput:
     return QueryProgressOutput(
         keyword=query.keyword,
@@ -1795,12 +1873,13 @@ def _candidate_summary_output(
     region: str | None,
     condition: str | None,
     analysis: CandidateAnalysis | None,
+    include_analysis_details: bool = True,
 ) -> CandidateSummaryOutput:
     if _CANDIDATE_ID_RE.fullmatch(item_id) is None:
         raise RepositoryError("候选 ID 不符合 MCP 安全契约。")
     evidence = None
     components = None
-    if analysis is not None:
+    if analysis is not None and include_analysis_details:
         evidence = {
             key: EvidenceOutput(value=_summary_evidence_value(key, value.value), source=value.source.value)
             for key, value in analysis.evidence.items()
@@ -1823,7 +1902,6 @@ def _candidate_summary_output(
         item_id=item_id,
         title=None if title is None else _bounded_text(title, 1000),
         price=None if price_cents is None else _cents_to_yuan(price_cents),
-        item_url=f"https://www.goofish.com/item?id={item_id}",
         region=None if region_value is None else _bounded_text(region_value, 200),
         condition=None if condition_value is None else _bounded_text(condition_value, 500),
         relevance=cast(Literal["relevant", "uncertain", "excluded"], relevance),
@@ -1835,13 +1913,22 @@ def _candidate_summary_output(
         last_seen_at=last_seen_at,
         price_percentile=None if analysis is None else analysis.price_percentile,
         description_completeness=None if analysis is None else analysis.description_completeness,
-        seller_signal=(
-            None if analysis is None or analysis.seller_signal is None else _bounded_text(analysis.seller_signal, 1000)
-        ),
+        preference_match_ratio=None if analysis is None else analysis.preference_match_ratio,
         risk_labels=[] if analysis is None else list(analysis.risk_labels),
     )
-    if analysis is not None:
-        return output.model_copy(update={"score_components": components, "evidence": evidence})
+    if include_analysis_details:
+        return output.model_copy(
+            update={
+                "item_url": f"https://www.goofish.com/item?id={item_id}",
+                "seller_signal": (
+                    None
+                    if analysis is None or analysis.seller_signal is None
+                    else _bounded_text(analysis.seller_signal, 1000)
+                ),
+                "score_components": components,
+                "evidence": evidence,
+            }
+        )
     return output
 
 

@@ -19,6 +19,7 @@ from PIL.PngImagePlugin import PngInfo
 
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.enrichment import (
+    CandidateScanIncompleteError,
     EnrichmentStateError,
     HttpxImageFetcher,
     ImageFetchCapture,
@@ -234,6 +235,23 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
         now=clock.value,
         _expected_revision=job.revision,
     )
+    candidate_page = repository.list_candidates(
+        job.job_id,
+        limit=50,
+        relevance="all",
+        order_by="stable",
+    )
+    scan = repository.record_candidate_scan_page(
+        job.job_id,
+        snapshot_revision=job.revision,
+        expected_total=candidate_page.total,
+        cursor=None,
+        item_ids=tuple(candidate.item_id for candidate in candidate_page.items),
+        next_cursor=candidate_page.next_cursor,
+        has_more=candidate_page.has_more,
+        now=clock.value,
+    )
+    assert scan.complete is True
     seller_platform = FakeSellerPlatform()
     image_fetcher = FakeImageFetcher()
     image_root = tmp_path / "images"
@@ -295,6 +313,84 @@ def test_submit_shortlist_accepts_hard_limits_and_persists_order_atomically(
     assert all(int(row["seller_requested"]) == 1 for row in rows)
     assert all(str(row["seller_status"]) == "pending" for row in rows)
     assert [str(row["image_status"]) for row in rows] == ["pending"] * 10 + ["not_requested"] * 10
+    scan = context.connection.execute(
+        "SELECT complete, shortlist_bound_at FROM candidate_scan WHERE job_id = ?",
+        (context.job.job_id,),
+    ).fetchone()
+    assert scan is not None
+    assert bool(scan["complete"]) is True
+    assert scan["shortlist_bound_at"] is not None
+
+
+def test_submit_shortlist_requires_complete_candidate_scan_and_rolls_back(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    context.connection.execute("DELETE FROM candidate_scan WHERE job_id = ?", (context.job.job_id,))
+    context.connection.commit()
+
+    with pytest.raises(CandidateScanIncompleteError, match="完整候选扫描尚未完成"):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            now=context.clock.value,
+        )
+
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+    job = context.repository.get_job(context.job.job_id)
+    assert job is not None and job.state is TaskState.AWAITING_SHORTLIST
+
+
+def test_submit_shortlist_rejects_tampered_scan_members_and_snapshot_revision(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    context.connection.execute(
+        "DELETE FROM candidate_scan_item WHERE job_id = ? AND item_id = ?",
+        (context.job.job_id, context.item_ids[-1]),
+    )
+    context.connection.commit()
+    with pytest.raises(EnrichmentStateError, match="扫描证明与当前候选集不一致"):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            now=context.clock.value,
+        )
+
+    context.connection.execute("DELETE FROM candidate_scan WHERE job_id = ?", (context.job.job_id,))
+    context.connection.commit()
+    page = context.repository.list_candidates(context.job.job_id, limit=50)
+    context.repository.record_candidate_scan_page(
+        context.job.job_id,
+        snapshot_revision=context.job.revision,
+        expected_total=page.total,
+        cursor=None,
+        item_ids=tuple(candidate.item_id for candidate in page.items),
+        next_cursor=page.next_cursor,
+        has_more=page.has_more,
+        now=context.clock.value,
+    )
+    context.connection.execute(
+        """
+        UPDATE research_job
+        SET revision = revision + 1, analysis_revision = analysis_revision + 1
+        WHERE job_id = ?
+        """,
+        (context.job.job_id,),
+    )
+    context.connection.commit()
+    with pytest.raises(EnrichmentStateError, match="扫描证明不属于当前评分快照"):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            now=context.clock.value,
+        )
 
 
 def test_submit_shortlist_rejects_race_before_market_scoring(

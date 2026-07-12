@@ -127,6 +127,14 @@ class FakeEnrichmentSubmitter:
             )
         self._connection.execute(
             """
+            UPDATE candidate_scan
+            SET shortlist_bound_at = ?, updated_at = ?
+            WHERE job_id = ? AND complete = 1 AND shortlist_bound_at IS NULL
+            """,
+            (_format_time(NOW), _format_time(NOW), job_id),
+        )
+        self._connection.execute(
+            """
             UPDATE research_job
             SET state = 'enriching', updated_at = ?, revision = revision + 1
             WHERE job_id = ? AND state = 'awaiting_shortlist'
@@ -208,6 +216,10 @@ async def test_server_exposes_exact_manifest_allowlist_and_input_schemas(mcp_con
         for tool in listed_tools
         if tool.name != "xianyu_cancel_research"
     )
+    candidate_annotations = by_name["xianyu_list_candidates"].annotations
+    assert candidate_annotations is not None
+    assert candidate_annotations.readOnlyHint is False
+    assert candidate_annotations.idempotentHint is False
 
 
 @pytest.mark.asyncio
@@ -638,7 +650,8 @@ async def test_single_job_progress_outputs_use_one_cross_connection_snapshot(
             price_cents=100_000,
             score=None,
         )
-        _set_job_state(mcp_context.connection, job.job_id, TaskState.AWAITING_SHORTLIST)
+        _prepare_awaiting_analysis(mcp_context, job.job_id, item_count=1)
+        await _scan_all_candidates(mcp_context, job.job_id)
 
     database_path = Path(str(mcp_context.connection.execute("PRAGMA database_list").fetchone()["file"]))
     writer = open_database(database_path)
@@ -857,7 +870,15 @@ async def test_candidate_pages_keep_order_cursor_scope_and_yuan_mapping(
     _seed_candidate(mcp_context, job, "item-low", title="低价", price_cents=90_000, score=10.0, minute=1)
     _seed_candidate(mcp_context, job, "item-mid", title="高分", price_cents=100_000, score=90.0, minute=2)
     _seed_candidate(mcp_context, job, "item-high", title="高价", price_cents=120_000, score=50.0, minute=3)
-    _set_job_state(mcp_context.connection, job.job_id, TaskState.COLLECTING_DETAILS)
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=3)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+    expected_by_score = [
+        str(row["item_id"])
+        for row in mcp_context.connection.execute(
+            "SELECT item_id FROM research_item WHERE job_id = ? ORDER BY rank_position",
+            (job.job_id,),
+        )
+    ]
     service = cast(Any, mcp_context.service)
     original_ranked = service._analyzer.get_ranked_candidates
     analysis_reads = 0
@@ -906,25 +927,23 @@ async def test_candidate_pages_keep_order_cursor_scope_and_yuan_mapping(
         "item-mid",
     ]
     assert [item["candidate_id"] for item in cast(list[dict[str, object]], second["items"])] == ["item-high"]
-    assert [item["candidate_id"] for item in cast(list[dict[str, object]], by_score["items"])] == [
-        "item-mid",
-        "item-high",
-        "item-low",
-    ]
-    assert cast(dict[str, object], progress["counts"])["scored_items"] == 0
+    assert [item["candidate_id"] for item in cast(list[dict[str, object]], by_score["items"])] == expected_by_score
+    assert cast(dict[str, object], progress["counts"])["scored_items"] == 3
     first_item = cast(list[dict[str, object]], first["items"])[0]
     assert first_item["price"] == 900
-    assert first_item["score"] == 10.0
+    assert isinstance(first_item["score"], float)
     assert first_item["title"] == "低价"
-    assert "score_components" not in first_item
-    assert "evidence" not in first_item
+    assert isinstance(first_item["score_components"], list)
+    assert isinstance(first_item["evidence"], dict)
     assert _parse_time(cast(str, first_item["first_seen_at"])) == NOW + timedelta(minutes=1)
+    assert first["snapshot_revision"] == second["snapshot_revision"] == by_score["snapshot_revision"]
+    assert first["projection"] == second["projection"] == by_score["projection"] == "summary"
     assert analysis_reads == 1
     _assert_openapi_response("xianyu_list_candidates", first)
 
 
 @pytest.mark.asyncio
-async def test_frontier_requires_current_analysis_while_stable_page_remains_available(
+async def test_all_candidate_projections_require_current_analysis(
     mcp_context: McpContext,
 ) -> None:
     job = _new_job(mcp_context, "分析中的候选")
@@ -938,25 +957,58 @@ async def test_frontier_requires_current_analysis_while_stable_page_remains_avai
     )
     _set_job_state(mcp_context.connection, job.job_id, TaskState.COLLECTING_DETAILS)
 
-    stable = _success_payload(
-        await mcp_context.server.call_tool(
-            "xianyu_list_candidates",
-            {"job_id": job.job_id, "limit": 1, "order_by": "stable"},
-        )
+    stable_result = await mcp_context.server.call_tool(
+        "xianyu_list_candidates",
+        {"job_id": job.job_id, "limit": 1, "order_by": "stable"},
     )
     frontier_result = await mcp_context.server.call_tool(
         "xianyu_list_candidates",
         {"job_id": job.job_id, "limit": 1, "order_by": "frontier"},
     )
 
-    assert stable["total"] == 1
-    assert [item["candidate_id"] for item in cast(list[dict[str, object]], stable["items"])] == [
-        "pending-analysis-item"
-    ]
-    error = _error_payload(frontier_result)
-    assert error["code"] == "analysis_not_ready"
+    for result in (stable_result, frontier_result):
+        error = _error_payload(result)
+        assert error["code"] == "analysis_not_ready"
+        assert error["retryable"] is True
+        assert cast(dict[str, object], error["details"])["state"] == "collecting_details"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order_by", ["stable", "price_asc"])
+async def test_old_candidate_cursor_maps_to_retryable_snapshot_change_before_analysis_gate(
+    mcp_context: McpContext,
+    order_by: str,
+) -> None:
+    job = _new_job(mcp_context, f"旧候选游标-{order_by}")
+    _seed_candidate(mcp_context, job, f"{order_by}-a", title="候选 A", price_cents=90_000, score=None, minute=1)
+    _seed_candidate(mcp_context, job, f"{order_by}-b", title="候选 B", price_cents=100_000, score=None, minute=2)
+    _prepare_awaiting_analysis(mcp_context, job.job_id, item_count=2)
+    first = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_list_candidates",
+            {"job_id": job.job_id, "limit": 1, "order_by": order_by},
+        )
+    )
+    assert isinstance(first["next_cursor"], str)
+    mcp_context.connection.execute(
+        "UPDATE research_job SET revision = revision + 1 WHERE job_id = ?",
+        (job.job_id,),
+    )
+    mcp_context.connection.commit()
+
+    result = await mcp_context.server.call_tool(
+        "xianyu_list_candidates",
+        {
+            "job_id": job.job_id,
+            "limit": 1,
+            "order_by": order_by,
+            "cursor": first["next_cursor"],
+        },
+    )
+
+    error = _error_payload(result)
+    assert error["code"] == "candidate_snapshot_changed"
     assert error["retryable"] is True
-    assert cast(dict[str, object], error["details"])["state"] == "collecting_details"
 
 
 @pytest.mark.asyncio
@@ -1236,7 +1288,8 @@ async def test_candidate_page_rejects_cross_connection_revision_change(
 ) -> None:
     job = _new_job(mcp_context, "并发候选快照")
     _seed_candidate(mcp_context, job, "race-item", title="旧标题", price_cents=100_000, score=None)
-    _set_job_state(mcp_context.connection, job.job_id, TaskState.COLLECTING_DETAILS)
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
     database_path = Path(str(mcp_context.connection.execute("PRAGMA database_list").fetchone()["file"]))
     writer = open_database(database_path)
     service = cast(Any, mcp_context.service)
@@ -1317,11 +1370,139 @@ async def test_frontier_rejects_cross_connection_revision_change(
 
 
 @pytest.mark.asyncio
+async def test_scan_reads_all_fifty_five_candidates_and_keeps_late_best_for_enrichment(
+    mcp_context: McpContext,
+) -> None:
+    job = _new_job(mcp_context, "完整扫描防首屏偏置")
+    for index in range(55):
+        item_id = "best-late" if index == 50 else f"ordinary-{index:02d}"
+        _seed_candidate(
+            mcp_context,
+            job,
+            item_id,
+            title="后页最佳候选" if item_id == "best-late" else f"普通候选 {index:02d}",
+            price_cents=100_000,
+            score=None,
+            minute=index,
+            description=(
+                "个人自用，功能正常，外观完好，无拆无修，原盒配件发票齐全，支持当面验机。"
+                if item_id == "best-late"
+                else "公开商品详情"
+            ),
+        )
+    awaiting = _prepare_awaiting_analysis(mcp_context, job.job_id, item_count=55)
+
+    cursor: object = None
+    seen_cursors: set[str] = set()
+    seen_ids: set[str] = set()
+    rolling: list[dict[str, object]] = []
+    snapshot_revision: object = None
+    total: object = None
+    pages = 0
+    while True:
+        page = _success_payload(
+            await mcp_context.server.call_tool(
+                "xianyu_list_candidates",
+                {
+                    "job_id": job.job_id,
+                    "cursor": cursor,
+                    "limit": 50,
+                    "relevance": "all",
+                    "order_by": "stable",
+                    "projection": "scan",
+                },
+            )
+        )
+        pages += 1
+        if snapshot_revision is None:
+            snapshot_revision = page["snapshot_revision"]
+            total = page["total"]
+        assert page["job_id"] == job.job_id
+        assert page["snapshot_revision"] == snapshot_revision == awaiting.revision
+        assert page["total"] == total == 55
+        assert page["projection"] == "scan"
+        page_items = cast(list[dict[str, object]], page["items"])
+        page_ids = {str(item["candidate_id"]) for item in page_items}
+        assert len(page_ids) == len(page_items)
+        assert seen_ids.isdisjoint(page_ids)
+        seen_ids.update(page_ids)
+        assert all(
+            heavy not in item
+            for item in page_items
+            for heavy in ("item_url", "seller_signal", "score_components", "evidence")
+        )
+        rolling.extend(
+            item
+            for item in page_items
+            if item["relevance"] in {"relevant", "uncertain"} and item["detail_status"] == "succeeded"
+        )
+        rolling.sort(key=lambda item: _required_number(item.get("score"), "候选评分"), reverse=True)
+        del rolling[20:]
+        assert len(rolling) <= 20
+
+        proof = cast(dict[str, object], page["scan_proof"])
+        assert proof["snapshot_revision"] == snapshot_revision
+        assert proof["expected_total"] == 55
+        assert proof["processed_unique"] == len(seen_ids)
+        assert proof["page_count"] == pages
+        if page["has_more"]:
+            assert page_items
+            next_cursor = page["next_cursor"]
+            assert isinstance(next_cursor, str) and next_cursor and next_cursor not in seen_cursors
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+            assert "best-late" not in seen_ids
+        else:
+            assert page["next_cursor"] is None
+            assert proof["next_cursor"] is None
+            assert proof["complete"] is True
+            break
+
+    assert pages == 2
+    assert len(seen_ids) == 55
+    assert "best-late" in seen_ids
+    assert "best-late" in {str(item["candidate_id"]) for item in rolling}
+    progress = _success_payload(
+        await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": job.job_id})
+    )
+    counts = cast(dict[str, object], progress["counts"])
+    assert counts["unique_items"] == 55
+    assert (
+        sum(
+            _required_int(counts.get(key), f"候选计数 {key}")
+            for key in ("relevant_items", "uncertain_items", "excluded_items")
+        )
+        == 55
+    )
+    persisted_proof = cast(dict[str, object], progress["candidate_scan"])
+    assert persisted_proof["complete"] is True
+    assert persisted_proof["processed_unique"] == persisted_proof["expected_total"] == 55
+
+    shortlist_ids = [str(item["candidate_id"]) for item in rolling[:3]]
+    assert "best-late" in shortlist_ids
+    enriched = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_enrich_candidates",
+            {
+                "job_id": job.job_id,
+                "seller_candidate_ids": shortlist_ids,
+                "image_candidate_ids": ["best-late"],
+            },
+        )
+    )
+    assert enriched["state"] == "enriching"
+    assert "best-late" in {str(item["candidate_id"]) for item in cast(list[dict[str, object]], enriched["shortlist"])}
+    assert cast(dict[str, object], enriched["candidate_scan"])["shortlist_bound_at"] is not None
+
+
+@pytest.mark.asyncio
 async def test_enrich_candidates_submits_only_current_job_shortlist(mcp_context: McpContext) -> None:
     job = _new_job(mcp_context, "短名单")
     _seed_candidate(mcp_context, job, "item-a", title="候选 A", price_cents=100_000, score=80.0)
     _seed_candidate(mcp_context, job, "item-b", title="候选 B", price_cents=110_000, score=70.0)
-    _set_job_state(mcp_context.connection, job.job_id, TaskState.AWAITING_SHORTLIST)
+    _prepare_awaiting_analysis(mcp_context, job.job_id, item_count=2)
+    scanned = await _scan_all_candidates(mcp_context, job.job_id)
+    assert {str(item["candidate_id"]) for item in scanned} == {"item-a", "item-b"}
 
     result = _success_payload(
         await mcp_context.server.call_tool(
@@ -1336,6 +1517,7 @@ async def test_enrich_candidates_submits_only_current_job_shortlist(mcp_context:
 
     assert result["job_id"] == job.job_id
     assert result["state"] == "enriching"
+    assert cast(dict[str, object], result["candidate_scan"])["shortlist_bound_at"] is not None
     assert result["shortlist"] == [
         {
             "candidate_id": "item-a",
@@ -1401,7 +1583,9 @@ async def test_enrich_candidates_submits_only_current_job_shortlist(mcp_context:
             "seller_candidate_ids": ["item-a"],
         },
     )
-    assert rejected.isError is True
+    rejected_error = _error_payload(rejected)
+    assert rejected_error["code"] == "candidate_scan_incomplete"
+    assert rejected_error["retryable"] is True
     assert len(mcp_context.enrichment.calls) == 1
 
 
@@ -1975,6 +2159,47 @@ def _finish_job_for_analysis(context: McpContext, job_id: str, *, item_count: in
     context.connection.commit()
 
 
+def _prepare_awaiting_analysis(context: McpContext, job_id: str, *, item_count: int) -> JobRecord:
+    _finish_job_for_analysis(context, job_id, item_count=item_count)
+    ResearchAnalyzer(context.connection).finalize(job_id, now=NOW + timedelta(hours=1))
+    context.connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'awaiting_shortlist', finished_at = NULL
+        WHERE job_id = ?
+        """,
+        (job_id,),
+    )
+    context.connection.commit()
+    job = context.repository.get_job(job_id)
+    assert job is not None
+    assert job.state is TaskState.AWAITING_SHORTLIST
+    assert job.analysis_revision == job.revision
+    return job
+
+
+async def _scan_all_candidates(context: McpContext, job_id: str) -> list[dict[str, object]]:
+    cursor: object = None
+    items: list[dict[str, object]] = []
+    while True:
+        arguments: dict[str, object] = {
+            "job_id": job_id,
+            "cursor": cursor,
+            "limit": 50,
+            "relevance": "all",
+            "order_by": "stable",
+            "projection": "scan",
+        }
+        page = _success_payload(await context.server.call_tool("xianyu_list_candidates", arguments))
+        items.extend(cast(list[dict[str, object]], page["items"]))
+        if not page["has_more"]:
+            assert page["next_cursor"] is None
+            break
+        cursor = page["next_cursor"]
+        assert isinstance(cursor, str) and cursor
+    return items
+
+
 def _success_payload(result: CallToolResult) -> dict[str, object]:
     assert isinstance(result, CallToolResult)
     assert result.isError is False
@@ -2005,6 +2230,16 @@ def _format_time(value: datetime) -> str:
 
 def _parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _required_int(value: object, label: str) -> int:
+    assert type(value) is int, f"{label} 必须是整数"
+    return value
+
+
+def _required_number(value: object, label: str) -> float:
+    assert isinstance(value, (int, float)) and not isinstance(value, bool), f"{label} 必须是数字"
+    return float(value)
 
 
 def _assert_openapi_response(tool_name: str, payload: dict[str, object]) -> None:

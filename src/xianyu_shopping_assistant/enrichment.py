@@ -136,6 +136,10 @@ class EnrichmentStateError(EnrichmentError):
     """表示数据库中的补证据状态不满足事务不变量。"""
 
 
+class CandidateScanIncompleteError(EnrichmentStateError):
+    """表示服务端尚未签发完整候选集的连续扫描证明。"""
+
+
 class EnrichmentPersistenceError(EnrichmentError):
     """表示补证据检查点无法原子持久化。"""
 
@@ -538,8 +542,47 @@ class ResearchEnricher:
                 )
             )
             state = TaskState(str(job["state"]))
+            scan = self._connection.execute(
+                "SELECT * FROM candidate_scan WHERE job_id = ?",
+                (normalized_job_id,),
+            ).fetchone()
+            if scan is None or not bool(scan["complete"]):
+                raise CandidateScanIncompleteError("完整候选扫描尚未完成，不能提交短名单。")
+            scan_member_count = int(
+                self._connection.execute(
+                    "SELECT count(*) FROM candidate_scan_item WHERE job_id = ?",
+                    (normalized_job_id,),
+                ).fetchone()[0]
+            )
+            research_item_count = int(
+                self._connection.execute(
+                    "SELECT count(*) FROM research_item WHERE job_id = ?",
+                    (normalized_job_id,),
+                ).fetchone()[0]
+            )
+            if (
+                int(scan["processed_unique"]) != int(scan["expected_total"])
+                or scan_member_count != int(scan["expected_total"])
+                or research_item_count != int(scan["expected_total"])
+            ):
+                raise EnrichmentStateError("完整候选扫描证明与当前候选集不一致。")
+            requested_member_count = int(
+                self._connection.execute(
+                    f"""
+                    SELECT count(*) FROM candidate_scan_item
+                    WHERE job_id = ? AND item_id IN ({",".join("?" for _ in sellers)})
+                    """,
+                    (normalized_job_id, *sellers),
+                ).fetchone()[0]
+            )
+            if requested_member_count != len(sellers):
+                raise EnrichmentInputError("短名单包含未由完整扫描签发的候选。")
             if existing:
-                if state not in _POST_SHORTLIST_STATES or not _shortlist_matches(existing, sellers, images):
+                if (
+                    state not in _POST_SHORTLIST_STATES
+                    or scan["shortlist_bound_at"] is None
+                    or not _shortlist_matches(existing, sellers, images)
+                ):
                     raise EnrichmentInputError("该任务已经提交过不同的短名单。")
             else:
                 if state is not TaskState.AWAITING_SHORTLIST or bool(job["cancel_requested"]):
@@ -550,6 +593,8 @@ class ResearchEnricher:
                     or not is_analysis_snapshot_current(self._connection, normalized_job_id)
                 ):
                     raise EnrichmentStateError("全市场评分尚未完成，不能提前提交短名单。")
+                if int(scan["snapshot_revision"]) != int(job["revision"]) or scan["shortlist_bound_at"] is not None:
+                    raise EnrichmentStateError("完整候选扫描证明不属于当前评分快照。")
                 evidence = _load_shortlist_evidence(self._connection, normalized_job_id, sellers)
                 image_set = set(images)
                 for rank, item_id in enumerate(sellers, start=1):
@@ -579,6 +624,16 @@ class ResearchEnricher:
                             timestamp,
                         ),
                     )
+                scan_cursor = self._connection.execute(
+                    """
+                    UPDATE candidate_scan SET shortlist_bound_at = ?, updated_at = ?
+                    WHERE job_id = ? AND snapshot_revision = ? AND complete = 1
+                      AND shortlist_bound_at IS NULL
+                    """,
+                    (timestamp, timestamp, normalized_job_id, int(job["revision"])),
+                )
+                if scan_cursor.rowcount != 1:
+                    raise EnrichmentPersistenceError("完整候选扫描证明绑定失败，全部变更已回滚。")
                 cursor = self._connection.execute(
                     """
                     UPDATE research_job

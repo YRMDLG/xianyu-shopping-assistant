@@ -30,6 +30,8 @@ EXPECTED_TABLES = {
     "query_item",
     "research_item",
     "candidate_enrichment",
+    "candidate_scan",
+    "candidate_scan_item",
     "seller",
     "seller_attempt",
     "seller_snapshot",
@@ -104,6 +106,27 @@ def v4_connection(
             3,
             4,
         ]
+        yield database
+    finally:
+        database.close()
+
+
+@pytest.fixture
+def v6_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[sqlite3.Connection]:
+    """创建一个真实执行到 v6 后停止的旧数据库。"""
+    database_path = tmp_path / "legacy-v6.sqlite3"
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    database = open_database(database_path)
+    migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
+    try:
+        with monkeypatch.context() as migration_context:
+            migration_context.setattr(storage, "_MIGRATIONS", migrations[:6])
+            migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 6)
+            apply_migrations(database)
+        assert get_schema_version(database) == 6
         yield database
     finally:
         database.close()
@@ -285,7 +308,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 6
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 7
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
         for row in connection.execute("SELECT version, name, length(checksum) AS checksum_length FROM schema_migration")
@@ -297,6 +320,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         (4, "add_worker_fencing_and_recovery_quarantine", 64),
         (5, "add_analysis_revision_marker", 64),
         (6, "add_retention_cleanup_indexes", 64),
+        (7, "add_candidate_scan_proof", 64),
     ]
     job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
     query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
@@ -362,6 +386,8 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         "research_item_item_lookup",
         "item_detail_seller_lookup",
         "seller_attempt_seller_lookup",
+        "candidate_scan_completion",
+        "candidate_scan_item_order",
     } <= indexes
 
 
@@ -381,7 +407,7 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 7
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
 
 
@@ -440,11 +466,11 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         0,
         0,
     )
-    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 6
+    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 7
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v4_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
-    ][-1] == (6, "add_retention_cleanup_indexes")
+    ][-1] == (7, "add_candidate_scan_proof")
     assert tuple(v4_connection.execute("PRAGMA foreign_key_check")) == ()
     assert v4_connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
@@ -484,7 +510,56 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         )
         == job_before_repeat
     )
-    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
+    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 7
+
+
+def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_jobs(
+    v6_connection: sqlite3.Connection,
+) -> None:
+    job_id = "7" * 32
+    query_id = _insert_v3_job(
+        v6_connection,
+        job_id=job_id,
+        state="awaiting_shortlist",
+        coverage_state="complete",
+    )
+    v6_connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES ('legacy-scan-item', ?, ?)",
+        (_LEGACY_NOW, _LEGACY_NOW),
+    )
+    v6_connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, 'legacy-scan-item', ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job_id, query_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    v6_connection.commit()
+    assert {
+        str(row[0])
+        for row in v6_connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'candidate_scan%'"
+        )
+    } == set()
+
+    apply_migrations(v6_connection)
+
+    assert get_schema_version(v6_connection) == LATEST_SCHEMA_VERSION == 7
+    table_list = {
+        str(row[1]): int(row[5])
+        for row in v6_connection.execute("PRAGMA table_list")
+        if str(row[1]) in {"candidate_scan", "candidate_scan_item"}
+    }
+    assert table_list == {"candidate_scan": 1, "candidate_scan_item": 1}
+    assert v6_connection.execute("SELECT count(*) FROM research_job WHERE job_id = ?", (job_id,)).fetchone()[0] == 1
+    assert v6_connection.execute("SELECT count(*) FROM research_item WHERE job_id = ?", (job_id,)).fetchone()[0] == 1
+    assert v6_connection.execute("SELECT count(*) FROM candidate_scan").fetchone()[0] == 0
+    assert v6_connection.execute("SELECT count(*) FROM candidate_scan_item").fetchone()[0] == 0
+    assert tuple(v6_connection.execute("PRAGMA foreign_key_check")) == ()
+    apply_migrations(v6_connection)
+    assert v6_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 7
 
 
 def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
@@ -588,7 +663,7 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
             "legacy-reserved": "cancelled_without_call",
             "legacy-called": "failed",
         }
-        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 6
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 7
         assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
     finally:
         database.close()
@@ -622,7 +697,7 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         "quarantine_reason",
     } <= gate_columns_after
     assert {"analysis_version", "analysis_revision"} <= job_columns_after
-    assert get_schema_version(v3_connection) == 6
+    assert get_schema_version(v3_connection) == 7
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v3_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
@@ -633,9 +708,10 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         (4, "add_worker_fencing_and_recovery_quarantine"),
         (5, "add_analysis_revision_marker"),
         (6, "add_retention_cleanup_indexes"),
+        (7, "add_candidate_scan_proof"),
     ]
     apply_migrations(v3_connection)
-    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
+    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 7
 
 
 @pytest.mark.parametrize("kind", ["search", "detail", "seller"])
@@ -1884,8 +1960,8 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         ).fetchone()[0]
         == 0
     )
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 6
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 7
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 7
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -1905,12 +1981,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [6, 6]
+    assert versions == [7, 7]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 6
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 7
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

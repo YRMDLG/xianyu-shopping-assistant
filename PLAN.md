@@ -489,16 +489,30 @@
 | 完成时间 | 2026-07-12 22:33:36 |
 | 备注 | 首次真实扫码已证明网页端完成登录，但加密状态文件未生成；开发和安装运行时的 Windows DPAPI 往返均通过。Playwright 1.61 协议 `NetworkCookie` 可返回 `partitionKey` 与 `_crHasCrossSiteAncestor`，修复前严格模型未声明这两个字段；修复保持 `extra="forbid"`，没有记录 Cookie 名值或完整状态。第 1 次正式验证的定向测试、静态检查、全量测试、构建和插件切换均已推进，但外层 10 分钟超时发生在旧 venv 的 `backup_cleanup`；后台事务随后自行完成，journal 清除、生命周期锁释放、源码与安装运行时 SHA-256 一致且 doctor 通过，仍按退出码 124 记为失败。第 2 次拆分正式验证通过：84 项定向测试、750 项全量测试、Ruff、格式、Pyright、wheel/sdist、实际 `update.ps1`、doctor、官方插件/Skill 校验、源码/安装运行时哈希和敏感运行态检查均通过；安装版本为 `0.1.0+codex.20260712140709`。本机隔离 Chrome 合成 CHIPS 状态已完成捕获 -> 严格模型 -> Windows DPAPI -> 新上下文恢复。更新后的第 1 次人工扫码等待 180 秒后返回 `LoginTimeoutError`，无风险暂停、无 schema/DPAPI 错误且未写入状态；用户再次明确确认后，第 2 次扫码成功，同一 MCP 与全新 stdio MCP 均为 `logged_in`。加密文件为普通文件、版本 1、252562 字节，不含明文 `"cookies"` 标记；doctor 仍显示无风险暂停和未收敛操作。 |
 
-### Action 4.13: 执行真实关键词在线验收 [⭕]
+### Action 4.13: 恢复完整紧凑候选的游标分批比较 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.12 |
+| 描述 | 将常规推荐从一次最多 20 条的 `frontier` 改为当前分析快照下 `cursor=null, limit=50, relevance=all, order_by=stable` 的精简 `scan` 投影逐页消费；Codex 比较全部紧凑候选且只维护最多 20 项滚动短名单，完整扫描后才分批读取详情并提交补证据集合；把扫描 revision、期望总数、已处理唯一数和完成证明持久化，供跨 Codex 任务恢复与服务端短名单门禁使用 |
+| 涉及文件 | `.gitignore` `PLAN.md` `README.md` `docs/SAFETY.md` `contracts/openapi.yaml` `generated/tool_manifest.json` `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `src/xianyu_shopping_assistant/{storage,repository,service,enrichment,mcp_server}.py` `tests/unit/{test_storage_migrations,test_repository,test_enrichment}.py` `tests/integration/test_mcp_server.py` `tests/contract/{test_openapi_contract,test_skill_workflow}.py` `tests/e2e/test_research_workflow.py` |
+| 验证命令 | `.runtime\python.exe scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\unit\test_storage_migrations.py tests\unit\test_repository.py tests\unit\test_enrichment.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_registry.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py --basetemp .test-tmp\action-4.13-targeted -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q --basetemp .test-tmp\action-4.13-full -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:PYTHONUTF8='1'; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py plugin\xianyu-shopping-assistant; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\skill-creator\scripts\quick_validate.py plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File update.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File doctor.ps1` |
+| 验证预期 | 12 个工具名和平台只读白名单不变；分析未就绪统一返回可重试 `analysis_not_ready`；候选页回显 `snapshot_revision`，旧 revision 游标及跨连接变化统一返回可重试 `candidate_snapshot_changed`；每页 `job_id`、revision、total 恒定，ID 不重复，非末页有唯一非空游标，末页游标为空；最终 `processed_unique = total = counts.unique_items` 且分类计数闭包一致；只有匹配当前分析 revision 的持久完整扫描证明才能提交短名单；快照变化时清空累计状态并最多从第一页重启一次；55 个候选且最佳项位于第 51 项之后的测试证明没有首屏偏置；Skill 只保留最多 20 项滚动短名单并以每批最多 10 项读取其详情，安装副本更新成功 |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-07-13 03:26:31 |
+| 备注 | 本 Action 未访问闲鱼；`frontier` 仅保留兼容审查，常规推荐固定逐页扫描完整紧凑候选。第 1 次正式 Gate 的定向测试为 213 passed，Ruff、50 文件格式与 Pyright 0 错误；全量测试在 managed sandbox 中为 741 passed/17 failed/1 skipped，失败均来自安装检查网络被阻断或生命周期测试的 `Get-CimInstance` 被拒绝，按失败计数；沙箱外重跑为 759 passed。第 2 次 Gate 的构建、官方插件/Skill 校验及实际更新成功，但 doctor 因现有运行库仍为 schema v6 而拒绝；新安装运行时使用与 MCP 启动相同的幂等初始化器事务迁移到 v7 后 doctor 通过，仍按失败计数。第 3 次完整 Gate 为定向 213 passed、全量 759 passed，Ruff、50 文件格式、全项目 Pyright 0、wheel/sdist、官方插件/Skill 校验、实际幂等更新和 doctor 全部通过。最终安装版本为 `0.1.0+codex.20260712190748`，个人插件记录唯一且启用；源码与安装副本 Skill SHA-256 均为 `E354A168573AF41D892AF94D67745FE282D4F4B509DE06C96997D74E638B6161`，manifest 均为 `5CBA66E0499B36A418651B40EE310B3D60D9E46EF1BF6DED9423EE3934808FF3`，无 lifecycle journal 或 stage 残留。真实已安装 stdio MCP 发布 12 个白名单工具并成功调用 `xianyu_get_status`：`logged_in`、无风险暂停、活动任务 0、平台预算使用 0。离线 E2E 真实走 55 个相关商品的搜索解析、详情、评分和两页扫描，最佳候选位于第 51 项且进入滚动短名单；未绑定旧 revision/不同总数可从第一页重建，绑定后禁止覆盖。契约审查修正跨任务游标文案及有状态候选扫描的 readOnly/idempotent 注解；19 个变更文件的敏感路径、凭据和规避实现扫描通过。 |
+
+### Action 4.14: 执行真实关键词在线验收 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.12 |
-| 描述 | 复用 Action 4.12 已持久化的专用登录态，以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号；必要时增加一个规范化别名扩大召回，完成首次研究和完成后 10 分钟内缓存复跑；仅在状态失效时暂停并重新取得人工登录确认 |
+| 依赖 | Action 4.13 |
+| 描述 | 复用 Action 4.12 已持久化的专用登录态，以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号；必要时增加一个规范化别名扩大召回，完成首次研究、全部紧凑候选扫描、短名单补证据和完成后 10 分钟内缓存复跑；仅在状态失效时暂停并重新取得人工登录确认 |
 | 涉及文件 | 运行产物（禁止提交） |
-| 验证命令 | 手动: 在新 Codex 任务调用插件并等待同一任务终态；核对完整 `research_request`、`request_fingerprint`、`finished_at`、采集时间、warnings、候选总数与报告快照；分别记录原词/别名的页数、原始数、覆盖和停止原因，以及全局去重/相关/不确定/排除数、详情/卖家/图片成功率；输出 0–3 个含 URL、价格位置、评分组成、风险标签和真实证据且不凑数的推荐；在 `finished_at + 10 分钟` 内原样重放完整请求，确认同一 `job_id`、相同指纹与完成时间、`cache_reused=true`，且 search/detail/seller/total 四类平台导航计数逐项不变 |
-| 验证预期 | 正常完成并给出完整真实证据；若零结果或未进入详情/卖家/图片阶段，则相应链路仍未验证；若只触发风控，必须证明暂停持久化、风险后零外呼和新进程仍暂停，且只能记录“安全暂停已验证、在线兼容性未验证” |
+| 验证命令 | 手动: 在新 Codex 任务调用插件并等待同一任务终态；核对完整 `research_request`、`request_fingerprint`、`finished_at`、采集时间、warnings、候选总数、持久扫描证明与报告快照；分别记录原词/别名的页数、原始数、覆盖和停止原因，以及全局去重/相关/不确定/排除数、详情/卖家/图片成功率；证明全部紧凑候选均按同一 revision 分页处理后，输出 0–3 个含 URL、价格位置、评分组成、风险标签和真实证据且不凑数的推荐；在 `finished_at + 10 分钟` 内原样重放完整请求，确认同一 `job_id`、相同指纹与完成时间、`cache_reused=true`，且 search/detail/seller/total 四类平台导航计数逐项不变 |
+| 验证预期 | 正常完成、持久扫描证明闭包成立并给出完整真实证据；若零结果或未进入详情/卖家/图片阶段，则相应链路仍未验证；若只触发风控，必须证明暂停持久化、风险后零外呼和新进程仍暂停，且只能记录“安全暂停已验证、在线兼容性未验证” |
 | 重试次数 | 0/10 |
 | 完成时间 | - |
 | 备注 | 不能绕过验证码或把安全暂停当作完整验收；扫码和风险人工确认不受 10 次自动修复上限影响 |

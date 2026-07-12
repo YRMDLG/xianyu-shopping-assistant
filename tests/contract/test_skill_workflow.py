@@ -29,7 +29,8 @@ AGENT_METADATA_PATH = SKILL_DIR / "agents" / "openai.yaml"
 MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
 SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 TOOL_NAME_PATTERN = re.compile(r"\bxianyu_[a-z0-9_]+\b")
-SKILL_FRONTIER_LIMIT = 20
+SKILL_ROLLING_SHORTLIST_LIMIT = 20
+SKILL_CANDIDATE_PAGE_LIMIT = 50
 SKILL_DETAIL_BATCH_LIMIT = 10
 
 
@@ -241,7 +242,8 @@ def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branc
 
     awaiting = state_lines["awaiting_shortlist"]
     assert "xianyu_list_candidates" in awaiting
-    assert "20" in awaiting and any(term in awaiting for term in ("前 20", "前20", "评分前沿", "多样前沿"))
+    assert all(term in awaiting for term in ("projection", "scan", "50", "全部紧凑候选", "滚动短名单", "20"))
+    assert "扫描证明" in awaiting and "计数闭包" in awaiting
 
     enriching = state_lines["enriching"]
     assert "xianyu_get_research_progress" in enriching
@@ -292,83 +294,89 @@ def test_skill_uses_bounded_revision_long_poll_without_stopping_on_unchanged_sta
     assert progress_properties["wait_seconds"]["maximum"] == 60
 
 
-def test_skill_uses_one_diversified_frontier_page_and_keeps_complete_data_out_of_context() -> None:
+def test_skill_scans_every_stable_candidate_page_before_enrichment() -> None:
     _, body = _load_skill()
     _, tools = _load_manifest_tools()
     list_properties = _input_properties(tools["xianyu_list_candidates"])
     candidate_fields = CandidatePageOutput.model_fields
 
-    assert {"next_cursor", "has_more", "items", "total"} <= candidate_fields.keys()
-    assert list_properties["limit"]["maximum"] == 50
-    context = _contexts(body, "调用一次 `xianyu_list_candidates`", radius=8)
+    assert {"snapshot_revision", "projection", "next_cursor", "has_more", "items", "total", "scan_proof"} <= (
+        candidate_fields.keys()
+    )
+    assert list_properties["limit"]["maximum"] == SKILL_CANDIDATE_PAGE_LIMIT
+    assert list_properties["projection"]["enum"] == ["summary", "scan"]
+    context = _contexts(body, "第一页固定调用", radius=10)
     compact = re.sub(r"[\s`]+", "", context)
-    assert "limit=20" in compact
-    assert "cursor=null" in compact.lower()
-    assert 'relevance="all"' in context
-    assert 'order_by="frontier"' in context
-    assert "frontier" in list_properties["order_by"]["enum"]
-    assert "has_more=true" in compact
-    assert "不要继续回传" in context and "next_cursor" in context
-    assert "全部分页装入上下文" in context
-    assert "xianyu_export_dataset" in context
-    assert all(field in context for field in ("counts.unique_items", "counts.scored_items", "counts.details_succeeded"))
-    assert "total" in context
-    assert "candidate_snapshot_changed" in body
-    snapshot_context = _contexts(body, "candidate_snapshot_changed", radius=2)
-    assert "cursor=null" in snapshot_context
-    assert "limit=20" in re.sub(r"[\s`]+", "", snapshot_context)
-    assert 'order_by="frontier"' in snapshot_context
-    assert any(term in snapshot_context for term in ("丢弃", "清空"))
+    assert (
+        'xianyu_list_candidates(job_id,cursor=null,limit=50,relevance="all",order_by="stable",projection="scan")'
+        in compact
+    )
+    assert all(field in context for field in ("job_id", "snapshot_revision", "total", "candidate_id"))
+    assert all(field in context for field in ("has_more=true", "has_more=false", "next_cursor"))
+    assert all(term in context for term in ("非空", "未见过", "不重复"))
 
-    list_position = body.index("xianyu_list_candidates")
-    enrich_position = body.index("xianyu_enrich_candidates")
-    assert list_position < enrich_position, "必须先读取有界评分前沿，再提交短名单补证据"
+    closure_context = _contexts(body, "到达末页后", radius=8)
+    assert all(
+        expression in closure_context
+        for expression in (
+            "processed_unique = total = counts.unique_items",
+            "counts.relevant_items",
+            "counts.uncertain_items",
+            "counts.excluded_items",
+            "scored_seen = counts.scored_items",
+            "scan_proof.complete=true",
+        )
+    )
+    list_position = body.index("第一页固定调用")
+    detail_position = body.index("xianyu_get_candidate_details", list_position)
+    enrich_position = body.index("xianyu_enrich_candidates", detail_position)
+    assert list_position < detail_position < enrich_position
 
 
-def test_skill_keeps_a_bounded_frontier_and_reads_only_its_cached_details() -> None:
+def test_skill_keeps_a_bounded_rolling_shortlist_and_reads_details_only_after_scan_closure() -> None:
     _, body = _load_skill()
     _, tools = _load_manifest_tools()
-    shortlist_section = body.split("## 4. 读取有界多样前沿并形成调查短名单", 1)[1].split(
+    shortlist_section = body.split("## 4. 逐页扫描完整紧凑候选并形成滚动短名单", 1)[1].split(
         "## 5. 读取最终证据",
         1,
     )[0]
     contract_detail_limit = _input_properties(tools["xianyu_get_candidate_details"])["candidate_ids"]["maxItems"]
     assert contract_detail_limit == SKILL_DETAIL_BATCH_LIMIT
 
-    frontier_context = _contexts(shortlist_section, "调查前沿", radius=7)
-    assert all(term in frontier_context for term in ("relevant", "uncertain", "detail_status=succeeded"))
-    _assert_parameter_limit(frontier_context, "调查前沿", SKILL_FRONTIER_LIMIT)
-    assert "frontier" in frontier_context
-    assert "有界预选" in frontier_context
-    assert any(term in frontier_context for term in ("不能把最低价或总分", "不得把最低价或总分"))
-    assert all(
-        term in shortlist_section for term in ("preference_match_ratio", "原总分排名", "正常价格升序", "uncertain")
-    )
-    assert any(term in shortlist_section for term in ("三路", "多路"))
-    assert all(term in shortlist_section for term in ("自由 `requirement`", "语义全覆盖"))
-    assert all(term in shortlist_section for term in ("top_candidates", "不等于", "不得用报告摘要"))
+    rolling_context = _contexts(shortlist_section, "后续页面候选", radius=5)
+    assert all(term in rolling_context for term in ("relevant", "uncertain", "detail_status=succeeded"))
+    assert "淘汰第一页候选" in rolling_context
+    assert any(term in rolling_context for term in ("不能把最低价或总分", "不得把最低价或总分"))
+    _assert_parameter_limit(rolling_context, "滚动短名单", SKILL_ROLLING_SHORTLIST_LIMIT)
+    assert all(term in rolling_context for term in ("结构化条件", "价格", "描述完整度", "风险标签", "总分"))
 
-    detail_position = shortlist_section.index("xianyu_get_candidate_details")
-    enrich_position = shortlist_section.index("xianyu_enrich_candidates")
-    assert detail_position < enrich_position
-    detail_context = _contexts(shortlist_section, "xianyu_get_candidate_details", radius=6)
-    assert "调查前沿" in detail_context
-    assert any(term in detail_context for term in ("仅", "只对", "只为"))
+    closure_position = shortlist_section.index("到达末页后")
+    detail_position = shortlist_section.index("xianyu_get_candidate_details", closure_position)
+    enrich_position = shortlist_section.index("xianyu_enrich_candidates", detail_position)
+    assert closure_position < detail_position < enrich_position
+    detail_context = _contexts(shortlist_section, "xianyu_get_candidate_details", radius=5)
+    assert "只有完成第 6 步后" in detail_context
     assert "分批" in detail_context
     _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
     assert "missing_candidate_ids" in detail_context
-    assert any(term in detail_context for term in ("描述", "description"))
-    assert any(term in detail_context for term in ("用户硬条件", "用户需求", "购买要求"))
+    assert all(term in detail_context for term in ("自由文本 `requirement`", "语义覆盖"))
 
     selection_context = shortlist_section[detail_position:enrich_position]
-    assert any(term in selection_context for term in ("缩减", "收敛", "重排"))
-    assert "seller_candidate_ids" in selection_context
-    assert "image_candidate_ids" in selection_context
-    _assert_parameter_limit(selection_context, "seller_candidate_ids", SKILL_FRONTIER_LIMIT)
+    _assert_parameter_limit(selection_context, "seller_candidate_ids", SKILL_ROLLING_SHORTLIST_LIMIT)
     _assert_parameter_limit(selection_context, "image_candidate_ids", 10)
+    assert "子集" in selection_context
 
-    assert "保存全部返回详情" not in shortlist_section
-    assert "对上述所有合格 ID" not in shortlist_section
+
+def test_skill_restarts_the_whole_scan_at_most_once_when_snapshot_changes() -> None:
+    _, body = _load_skill()
+    snapshot_context = _contexts(body, "candidate_snapshot_changed", radius=5)
+
+    assert all(term in snapshot_context for term in ("清空", "游标", "候选 ID", "分类计数", "滚动短名单"))
+    assert all(term in snapshot_context for term in ("固定第一页", "最多重启一次", "第二次变化时停止"))
+    assert any(term in snapshot_context for term in ("不能拼接", "不拼接"))
+    assert "cursor=null" in body
+    assert 'projection="scan"' in body
+    assert "candidate_scan_incomplete" in body
 
 
 def test_skill_keeps_full_collected_details_in_sqlite_without_loading_all_full_text() -> None:
@@ -378,8 +386,8 @@ def test_skill_keeps_full_collected_details_in_sqlite_without_loading_all_full_t
     assert any(term in sqlite_context for term in ("全量详情", "全部详情", "完整详情"))
     assert any(term in sqlite_context for term in ("仍保留", "已保留", "继续保留", "留在"))
     assert any(term in sqlite_context for term in ("完整候选", "全部候选"))
-    assert any(term in sqlite_context for term in ("不加载全部全文", "不读取全部全文", "不把全部全文"))
-    assert any(term in sqlite_context for term in ("不加载全部紧凑证据", "不读取全部紧凑证据"))
+    assert any(term in sqlite_context for term in ("不同时加载全部完整描述", "不加载全部全文", "不把全部全文"))
+    assert any(term in sqlite_context for term in ("不同时加载全部紧凑证据", "不加载全部紧凑证据", "或全部紧凑证据"))
 
 
 def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None:
@@ -403,7 +411,8 @@ def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None
     )
 
     enrich_context = _contexts(body, "xianyu_enrich_candidates", radius=5)
-    assert any(term in enrich_context for term in ("评分前沿", "调查前沿"))
+    assert any(term in enrich_context for term in ("滚动短名单", "完整扫描"))
+    assert "candidate_scan" in enrich_context
     _assert_parameter_limit(enrich_context, "seller_candidate_ids", seller_limit)
     _assert_parameter_limit(enrich_context, "image_candidate_ids", enrichment_image_limit)
     assert "detail_status=succeeded" in body

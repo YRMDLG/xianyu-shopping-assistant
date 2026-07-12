@@ -39,7 +39,6 @@ _READ_ONLY_TOOLS: Final = frozenset(
         "xianyu_get_status",
         "xianyu_get_research_progress",
         "xianyu_list_research_jobs",
-        "xianyu_list_candidates",
         "xianyu_get_candidate_details",
         "xianyu_get_candidate_images",
         "xianyu_get_research_report",
@@ -243,7 +242,7 @@ def _manifest_tools(manifest: Mapping[str, object], registry: ToolRegistry) -> t
                 annotations=ToolAnnotations(
                     readOnlyHint=name in _READ_ONLY_TOOLS,
                     destructiveHint=name in _DESTRUCTIVE_TOOLS,
-                    idempotentHint=name not in {"xianyu_open_login", "xianyu_start_research"},
+                    idempotentHint=name not in {"xianyu_open_login", "xianyu_start_research", "xianyu_list_candidates"},
                     openWorldHint=name in {"xianyu_open_login", "xianyu_start_research", "xianyu_enrich_candidates"},
                 ),
             )

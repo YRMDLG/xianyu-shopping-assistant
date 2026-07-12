@@ -8,7 +8,7 @@ from pathlib import Path
 from time import sleep
 from typing import Final
 
-LATEST_SCHEMA_VERSION: Final = 6
+LATEST_SCHEMA_VERSION: Final = 7
 
 
 class StorageError(RuntimeError):
@@ -1185,6 +1185,63 @@ _MIGRATIONS: Final = (
             """
             CREATE INDEX seller_attempt_seller_lookup
             ON seller_attempt(seller_id)
+            """,
+        ),
+    ),
+    Migration(
+        version=7,
+        name="add_candidate_scan_proof",
+        statements=(
+            """
+            CREATE TABLE candidate_scan (
+                job_id TEXT PRIMARY KEY,
+                snapshot_revision INTEGER NOT NULL CHECK (snapshot_revision >= 0),
+                expected_total INTEGER NOT NULL CHECK (expected_total >= 0),
+                processed_unique INTEGER NOT NULL DEFAULT 0 CHECK (
+                    processed_unique >= 0 AND processed_unique <= expected_total
+                ),
+                page_count INTEGER NOT NULL DEFAULT 0 CHECK (page_count >= 0),
+                next_cursor TEXT CHECK (
+                    next_cursor IS NULL OR length(next_cursor) BETWEEN 1 AND 512
+                ),
+                complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)),
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                shortlist_bound_at TEXT,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                CHECK (
+                    (complete = 0 AND completed_at IS NULL)
+                    OR (
+                        complete = 1
+                        AND completed_at IS NOT NULL
+                        AND next_cursor IS NULL
+                        AND processed_unique = expected_total
+                    )
+                ),
+                CHECK (shortlist_bound_at IS NULL OR complete = 1)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE candidate_scan_item (
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+                returned_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, item_id),
+                UNIQUE (job_id, ordinal),
+                FOREIGN KEY (job_id) REFERENCES candidate_scan(job_id) ON DELETE CASCADE,
+                FOREIGN KEY (job_id, item_id)
+                    REFERENCES research_item(job_id, item_id) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE INDEX candidate_scan_completion
+            ON candidate_scan(complete, shortlist_bound_at, updated_at)
+            """,
+            """
+            CREATE INDEX candidate_scan_item_order
+            ON candidate_scan_item(job_id, ordinal)
             """,
         ),
     ),

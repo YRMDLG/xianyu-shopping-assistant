@@ -250,7 +250,7 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_list_candidates
-      summary: 分页读取完整紧凑候选或生成本地有界多样前沿
+      summary: 在当前分析快照上分页读取候选并持久记录完整紧凑扫描证明
       requestBody:
         required: true
         content:
@@ -269,23 +269,28 @@ paths:
                   minLength: 1
                   maxLength: 512
                   pattern: "^[A-Za-z0-9_-]{1,512}$"
-                  description: 服务端生成的不透明稳定分页游标；frontier 模式必须为 null
+                  description: 服务端生成的不透明稳定分页游标；scan 投影的续页值必须与上页及持久扫描证明完全一致，frontier 模式必须为 null
                 limit:
                   type: integer
                   minimum: 1
                   maximum: 50
                   default: 50
-                  description: 普通分页最多返回 50 个；frontier 模式最多返回 20 个
+                  description: 普通分页最多返回 50 个；scan 投影固定为 50 个；frontier 模式最多返回 20 个
                 relevance:
                   type: string
                   enum: [all, relevant, uncertain, excluded]
                   default: all
-                  description: 按本地可解释相关性分类过滤；frontier 模式不接受 excluded
+                  description: 按本地可解释相关性分类过滤；scan 投影固定为 all，frontier 模式不接受 excluded
                 order_by:
                   type: string
                   enum: [stable, score_desc, price_asc, price_desc, frontier]
                   default: stable
-                  description: frontier 仅在 awaiting_shortlist、completed 或 partial 且当前分析快照有效时可读，否则返回可重试的 analysis_not_ready；有效时在完整已评分集合上先按价格审查和结构化条件满足度分层，再归并总分、正常价格及不确定候选；它不是自由文本语义全覆盖
+                  description: 所有排序仅在当前分析快照有效时可读，否则返回可重试的 analysis_not_ready；scan 投影固定使用 stable；frontier 是兼容的有界审查视图，不得代替常规推荐的完整扫描
+                projection:
+                  type: string
+                  enum: [summary, scan]
+                  default: summary
+                  description: summary 返回完整候选摘要；scan 省略评分明细和证据对象，并由服务端按 stable/all/50 的连续游标链持久记录完整扫描证明
       responses:
         "200":
           description: 候选分页
@@ -300,7 +305,7 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_enrich_candidates
-      summary: 为受限短名单补充公开卖家画像和已缓存图片证据
+      summary: 在完整候选扫描证明闭包后为受限短名单补充公开证据
       requestBody:
         required: true
         content:
@@ -853,6 +858,57 @@ components:
           minimum: 0
           description: 搜索、详情和卖家页面导航次数之和
 
+    CandidateScanProof:
+      type: object
+      additionalProperties: false
+      description: 服务端根据实际签发页面持久形成的 stable/all 完整候选扫描证明，不接受客户端自报计数
+      required:
+        - snapshot_revision
+        - expected_total
+        - processed_unique
+        - page_count
+        - next_cursor
+        - complete
+        - started_at
+        - updated_at
+        - completed_at
+        - shortlist_bound_at
+      properties:
+        snapshot_revision:
+          type: integer
+          minimum: 0
+          description: 本轮扫描绑定的研究任务分析 revision
+        expected_total:
+          type: integer
+          minimum: 0
+          description: 第一页由服务端冻结的全部候选总数
+        processed_unique:
+          type: integer
+          minimum: 0
+          description: 服务端实际返回且跨页去重后的候选数
+        page_count:
+          type: integer
+          minimum: 0
+          description: 服务端已经连续记录的页面数
+        next_cursor:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 512
+          pattern: "^[A-Za-z0-9_-]{1,512}$"
+          description: 仅同一轮且仍持有前页滚动比较状态时原样使用；跨 Codex 新任务且短名单为空时必须从 cursor=null 重建，完整时为 null
+        complete:
+          type: boolean
+          description: 只有 processed_unique 等于 expected_total 且末页游标为空时才为 true
+        started_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        completed_at:
+          type: [string, "null"]
+          format: date-time
+        shortlist_bound_at:
+          type: [string, "null"]
+          format: date-time
+          description: 短名单已经原子绑定该扫描证明的时间；尚未提交时为 null
+
     ResearchProgress:
       type: object
       additionalProperties: false
@@ -867,6 +923,7 @@ components:
         - research_request
         - request_fingerprint
         - platform_navigation_counts
+        - candidate_scan
         - queries
         - counts
         - shortlist
@@ -905,6 +962,11 @@ components:
         platform_navigation_counts:
           $ref: "#/components/schemas/PlatformNavigationCounts"
           description: 当前任务各类平台页面导航的累计计数
+        candidate_scan:
+          oneOf:
+            - {$ref: "#/components/schemas/CandidateScanProof"}
+            - {type: "null"}
+          description: 当前任务持久扫描进度；尚未开始完整候选扫描时为 null
         queries:
           type: array
           minItems: 1
@@ -986,6 +1048,11 @@ components:
         last_seen_at: {type: string, format: date-time}
         price_percentile: {type: [number, "null"], minimum: 0, maximum: 1}
         description_completeness: {type: [number, "null"], minimum: 0, maximum: 1}
+        preference_match_ratio:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          description: 已结构化价格、地区、成色和包含词维度的等权命中比例；没有结构化偏好时为 null
         seller_signal: {type: [string, "null"], maxLength: 1000}
         score_components:
           type: array
@@ -1017,9 +1084,17 @@ components:
     CandidatePage:
       type: object
       additionalProperties: false
-      required: [job_id, items, next_cursor, has_more, total]
+      required: [job_id, snapshot_revision, projection, items, next_cursor, has_more, total]
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
+        snapshot_revision:
+          type: integer
+          minimum: 0
+          description: 本页绑定的研究任务分析 revision；所有页面必须恒定
+        projection:
+          type: string
+          enum: [summary, scan]
+          description: 本页实际使用的候选投影
         items:
           type: array
           maxItems: 50
@@ -1035,6 +1110,9 @@ components:
           type: integer
           minimum: 0
           description: 与 relevance 过滤后完整本地候选集同口径的总数，包含排除项和详情失败项
+        scan_proof:
+          $ref: "#/components/schemas/CandidateScanProof"
+          description: scan 投影成功持久化本页后的证明；summary 和 frontier 响应省略
 
     SellerSnapshot:
       type: object
@@ -1182,6 +1260,7 @@ components:
         - research_request
         - request_fingerprint
         - platform_navigation_counts
+        - candidate_scan
         - queries
         - counts
         - detail_success_rate
@@ -1212,6 +1291,11 @@ components:
         platform_navigation_counts:
           $ref: "#/components/schemas/PlatformNavigationCounts"
           description: 当前任务各类平台页面导航的最终累计计数
+        candidate_scan:
+          oneOf:
+            - {$ref: "#/components/schemas/CandidateScanProof"}
+            - {type: "null"}
+          description: 形成调查短名单所依据的完整候选扫描证明；没有成功提交短名单时可能为 null 或未绑定
         queries:
           type: array
           minItems: 1

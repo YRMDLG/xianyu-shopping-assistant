@@ -184,8 +184,15 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
         "price_desc",
         "frontier",
     ]
-    assert "完整已评分集合" in candidates["properties"]["order_by"]["description"]
     assert "analysis_not_ready" in candidates["properties"]["order_by"]["description"]
+    assert "完整扫描" in candidates["properties"]["order_by"]["description"]
+    assert candidates["properties"]["projection"]["enum"] == ["summary", "scan"]
+    assert candidates["properties"]["projection"]["default"] == "summary"
+    assert "评分明细" in candidates["properties"]["projection"]["description"]
+    assert "持久记录" in candidates["properties"]["projection"]["description"]
+    assert "scan" in candidates["properties"]["cursor"]["description"]
+    assert "scan" in candidates["properties"]["limit"]["description"]
+    assert "scan" in candidates["properties"]["relevance"]["description"]
     assert "frontier" in candidates["properties"]["cursor"]["description"]
     assert "frontier" in candidates["properties"]["limit"]["description"]
     assert "frontier" in candidates["properties"]["relevance"]["description"]
@@ -207,6 +214,7 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     assert enrich["properties"]["seller_candidate_ids"]["maxItems"] == 20
     assert enrich["properties"]["image_candidate_ids"]["minItems"] == 1
     assert enrich["properties"]["image_candidate_ids"]["maxItems"] == 10
+    assert "完整候选扫描证明" in by_name["xianyu_enrich_candidates"]["summary"]
 
     details = _request_schema(by_name["xianyu_get_candidate_details"])
     images = _request_schema(by_name["xianyu_get_candidate_images"])
@@ -305,11 +313,14 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     candidate_page = schemas["CandidatePage"]
     report = schemas["ResearchReport"]
     counts = schemas["ResearchCounts"]
+    scan = schemas["CandidateScanProof"]
+    progress_output = schemas["ResearchProgress"]
 
     assert candidate["properties"]["title"]["type"] == ["string", "null"]
     assert candidate["properties"]["price"]["type"] == ["number", "null"]
     assert candidate["properties"]["score"]["type"] == ["number", "null"]
     assert candidate["properties"]["seller_signal"]["type"] == ["string", "null"]
+    assert candidate["properties"]["preference_match_ratio"]["type"] == ["number", "null"]
     assert {"rank_position", "first_seen_at", "last_seen_at"} <= set(candidate["required"])
     assert {"scored_items", "images_attempted", "images_succeeded"} <= set(counts["required"])
     assert {"analysis_version", "image_success_rate"} <= set(report["required"])
@@ -323,7 +334,9 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
         "research_request",
         "request_fingerprint",
         "platform_navigation_counts",
+        "candidate_scan",
     } <= set(report["required"])
+    assert "candidate_scan" in progress_output["required"]
     assert report["properties"]["detail_success_rate"]["type"] == ["number", "null"]
     assert report["properties"]["seller_success_rate"]["type"] == ["number", "null"]
     assert report["properties"]["image_success_rate"]["type"] == ["number", "null"]
@@ -333,6 +346,24 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert "format" not in schemas["CandidateDetail"]["properties"]["published_at"]
     assert "frontier" in candidate_page["properties"]["next_cursor"]["description"]
     assert "frontier" in candidate_page["properties"]["has_more"]["description"]
+    assert {"snapshot_revision", "projection"} <= set(candidate_page["required"])
+    assert candidate_page["properties"]["projection"]["enum"] == ["summary", "scan"]
+    assert candidate_page["properties"]["scan_proof"]["$ref"] == "#/components/schemas/CandidateScanProof"
+    assert set(scan["required"]) == {
+        "snapshot_revision",
+        "expected_total",
+        "processed_unique",
+        "page_count",
+        "next_cursor",
+        "complete",
+        "started_at",
+        "updated_at",
+        "completed_at",
+        "shortlist_bound_at",
+    }
+    assert "实际签发页面" in scan["description"]
+    scan_cursor_description = scan["properties"]["next_cursor"]["description"]
+    assert all(term in scan_cursor_description for term in ("同一轮", "跨 Codex 新任务", "cursor=null"))
     assert "排除项" in candidate_page["properties"]["total"]["description"]
     assert "详情失败项" in candidate_page["properties"]["total"]["description"]
 

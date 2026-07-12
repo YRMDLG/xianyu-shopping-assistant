@@ -13,7 +13,7 @@ from typing import Final, cast
 from uuid import uuid4
 
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
-from xianyu_shopping_assistant.models import StopReason, TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
 
 ITEM_NOT_REDISCOVERED_LABEL: Final = "未再次发现"
 _TERMINAL_STATES: Final = frozenset(
@@ -54,6 +54,10 @@ _MAX_QUERY_PAGE_COUNT: Final = 200
 
 class RepositoryError(RuntimeError):
     """表示仓库输入、状态或持久化操作无效。"""
+
+
+class CandidateSnapshotChangedError(RepositoryError):
+    """表示候选分页游标或扫描证明不再属于当前任务快照。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +158,23 @@ class CandidateRecord:
     rank_position: int | None
     first_seen_at: datetime
     last_seen_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateScanRecord:
+    """由服务端签发页面形成的完整候选扫描证明。"""
+
+    job_id: str
+    snapshot_revision: int
+    expected_total: int
+    processed_unique: int
+    page_count: int
+    next_cursor: str | None
+    complete: bool
+    started_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+    shortlist_bound_at: datetime | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -705,7 +726,7 @@ class ResearchRepository:
             except ValueError:
                 raise RepositoryError("分页游标包含无效的候选锚点。") from None
             if revision != job.revision:
-                raise RepositoryError("候选数据已变化，请从第一页重新读取。")
+                raise CandidateSnapshotChangedError("候选数据已变化，请从第一页重新读取。")
             if anchor < 0 or total < 0:
                 raise RepositoryError("分页游标包含无效的候选锚点。")
             where.append("ri.rowid <= ?")
@@ -814,7 +835,7 @@ class ResearchRepository:
             except ValueError:
                 raise RepositoryError("分页游标包含无效的候选锚点。") from None
             if revision != job.revision:
-                raise RepositoryError("候选数据已变化，请从第一页重新读取。")
+                raise CandidateSnapshotChangedError("候选数据已变化，请从第一页重新读取。")
             if anchor < 0 or offset < 0 or total < 0 or offset > total:
                 raise RepositoryError("分页游标包含无效的候选锚点。")
         where.append("ri.rowid <= ?")
@@ -857,6 +878,181 @@ class ResearchRepository:
             next_cursor=next_cursor,
             total=total,
         )
+
+    def get_candidate_scan(self, job_id: str) -> CandidateScanRecord | None:
+        """读取当前任务已经持久化的候选扫描证明。"""
+        row = self._connection.execute("SELECT * FROM candidate_scan WHERE job_id = ?", (job_id,)).fetchone()
+        return None if row is None else _candidate_scan_from_row(row)
+
+    def record_candidate_scan_page(
+        self,
+        job_id: str,
+        *,
+        snapshot_revision: int,
+        expected_total: int,
+        cursor: str | None,
+        item_ids: Sequence[str],
+        next_cursor: str | None,
+        has_more: bool,
+        now: datetime | None = None,
+    ) -> CandidateScanRecord:
+        """按服务端签发的精确游标链原子记录一页完整候选扫描。"""
+        ids = tuple(item_ids)
+        if type(snapshot_revision) is not int or snapshot_revision < 0:
+            raise RepositoryError("候选扫描快照版本无效。")
+        if type(expected_total) is not int or expected_total < 0:
+            raise RepositoryError("候选扫描总数无效。")
+        if len(ids) > 50 or len(set(ids)) != len(ids):
+            raise RepositoryError("候选扫描页面包含过多或重复候选。")
+        if any(not item_id or len(item_id) > 128 for item_id in ids):
+            raise RepositoryError("候选扫描页面包含无效候选 ID。")
+        if cursor is not None and not 1 <= len(cursor) <= 512:
+            raise RepositoryError("候选扫描请求游标无效。")
+        if next_cursor is not None and not 1 <= len(next_cursor) <= 512:
+            raise RepositoryError("候选扫描下一页游标无效。")
+        if has_more and (not ids or next_cursor is None):
+            raise RepositoryError("候选扫描非末页必须包含候选和下一页游标。")
+        if not has_more and next_cursor is not None:
+            raise RepositoryError("候选扫描末页不能返回下一页游标。")
+
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            job = self._connection.execute(
+                """
+                SELECT state, revision, analysis_version, analysis_revision
+                FROM research_job WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                raise RepositoryError("研究任务不存在。")
+            job_revision = int(job["revision"])
+            if job_revision != snapshot_revision:
+                raise CandidateSnapshotChangedError("候选扫描快照已经变化，请从第一页重新读取。")
+            if TaskState(str(job["state"])) is not TaskState.AWAITING_SHORTLIST:
+                raise RepositoryError("候选扫描只能在等待短名单阶段推进。")
+            if (
+                int(job["analysis_version"]) != CURRENT_ANALYSIS_VERSION
+                or int(job["analysis_revision"]) != job_revision
+            ):
+                raise RepositoryError("当前候选分析尚未完成。")
+
+            counts = self._connection.execute(
+                """
+                SELECT count(*) AS total,
+                       COALESCE(sum(relevance = 'relevant'), 0) AS relevant,
+                       COALESCE(sum(relevance = 'uncertain'), 0) AS uncertain,
+                       COALESCE(sum(relevance = 'excluded'), 0) AS excluded
+                FROM research_item WHERE job_id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            if counts is None:
+                raise RepositoryError("候选扫描无法读取分类计数。")
+            actual_total = int(counts["total"])
+            classified_total = int(counts["relevant"]) + int(counts["uncertain"]) + int(counts["excluded"])
+            if actual_total != expected_total or classified_total != actual_total:
+                raise CandidateSnapshotChangedError("候选扫描总数或分类闭包已经变化，请从第一页重新读取。")
+
+            existing = self._connection.execute(
+                "SELECT * FROM candidate_scan WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if cursor is None:
+                if existing is not None and existing["shortlist_bound_at"] is not None:
+                    raise RepositoryError("已绑定短名单的候选扫描不能重新开始。")
+                if existing is not None:
+                    self._connection.execute("DELETE FROM candidate_scan WHERE job_id = ?", (job_id,))
+                self._connection.execute(
+                    """
+                    INSERT INTO candidate_scan(
+                        job_id, snapshot_revision, expected_total, processed_unique,
+                        page_count, next_cursor, complete, started_at, updated_at
+                    ) VALUES (?, ?, ?, 0, 0, NULL, 0, ?, ?)
+                    """,
+                    (job_id, snapshot_revision, expected_total, timestamp, timestamp),
+                )
+                processed_before = 0
+                page_count_before = 0
+            else:
+                if existing is None:
+                    raise RepositoryError("候选扫描缺少第一页证明，请从第一页重新读取。")
+                if int(existing["snapshot_revision"]) != snapshot_revision:
+                    raise CandidateSnapshotChangedError("候选扫描证明不属于当前快照。")
+                if bool(existing["complete"]):
+                    raise RepositoryError("候选扫描已经完成，不能继续追加页面。")
+                if existing["next_cursor"] is None or str(existing["next_cursor"]) != cursor:
+                    raise RepositoryError("候选扫描游标不连续，不能跳页或拼接页面。")
+                if int(existing["expected_total"]) != expected_total:
+                    raise CandidateSnapshotChangedError("候选扫描总数已经变化，请从第一页重新读取。")
+                processed_before = int(existing["processed_unique"])
+                page_count_before = int(existing["page_count"])
+
+            if processed_before + len(ids) > expected_total:
+                raise RepositoryError("候选扫描处理数超过完整候选总数。")
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                duplicated = self._connection.execute(
+                    f"""
+                    SELECT item_id FROM candidate_scan_item
+                    WHERE job_id = ? AND item_id IN ({placeholders}) LIMIT 1
+                    """,
+                    (job_id, *ids),
+                ).fetchone()
+                if duplicated is not None:
+                    raise RepositoryError("候选扫描跨页出现重复候选。")
+                self._connection.executemany(
+                    """
+                    INSERT INTO candidate_scan_item(job_id, item_id, ordinal, returned_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        (job_id, item_id, processed_before + offset, timestamp)
+                        for offset, item_id in enumerate(ids, start=1)
+                    ),
+                )
+
+            processed_after = int(
+                self._connection.execute(
+                    "SELECT count(*) FROM candidate_scan_item WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+            if processed_after != processed_before + len(ids):
+                raise RepositoryError("候选扫描唯一计数与实际页面不一致。")
+            page_count_after = page_count_before + 1
+            complete = not has_more
+            if complete and processed_after != expected_total:
+                raise RepositoryError("候选扫描末页未覆盖完整候选集。")
+            if not complete and processed_after >= expected_total:
+                raise RepositoryError("候选扫描仍声明有后续页，但已经覆盖全部候选。")
+
+            completed_at = timestamp if complete else None
+            self._connection.execute(
+                """
+                UPDATE candidate_scan
+                SET processed_unique = ?, page_count = ?, next_cursor = ?, complete = ?,
+                    updated_at = ?, completed_at = ?
+                WHERE job_id = ? AND snapshot_revision = ?
+                """,
+                (
+                    processed_after,
+                    page_count_after,
+                    next_cursor,
+                    int(complete),
+                    timestamp,
+                    completed_at,
+                    job_id,
+                    snapshot_revision,
+                ),
+            )
+            stored = self._connection.execute(
+                "SELECT * FROM candidate_scan WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if stored is None:
+                raise RepositoryError("候选扫描证明未能持久化。")
+            return _candidate_scan_from_row(stored)
 
     def cleanup_expired_data(
         self,
@@ -1164,6 +1360,22 @@ def _candidate_from_row(row: sqlite3.Row) -> CandidateRecord:
         rank_position=None if row["rank_position"] is None else int(row["rank_position"]),
         first_seen_at=_parse_time(str(row["first_seen_at"])),
         last_seen_at=_parse_time(str(row["last_seen_at"])),
+    )
+
+
+def _candidate_scan_from_row(row: sqlite3.Row) -> CandidateScanRecord:
+    return CandidateScanRecord(
+        job_id=str(row["job_id"]),
+        snapshot_revision=int(row["snapshot_revision"]),
+        expected_total=int(row["expected_total"]),
+        processed_unique=int(row["processed_unique"]),
+        page_count=int(row["page_count"]),
+        next_cursor=None if row["next_cursor"] is None else str(row["next_cursor"]),
+        complete=bool(row["complete"]),
+        started_at=_parse_time(str(row["started_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+        completed_at=_parse_optional_time(row["completed_at"]),
+        shortlist_bound_at=_parse_optional_time(row["shortlist_bound_at"]),
     )
 
 

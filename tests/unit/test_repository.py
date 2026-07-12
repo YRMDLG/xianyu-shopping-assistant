@@ -11,9 +11,10 @@ from threading import Barrier
 import pytest
 
 from xianyu_shopping_assistant.config import load_config
-from xianyu_shopping_assistant.models import StopReason, TaskState
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
 from xianyu_shopping_assistant.repository import (
     ITEM_NOT_REDISCOVERED_LABEL,
+    CandidateSnapshotChangedError,
     RepositoryError,
     ResearchRepository,
     ResearchRequest,
@@ -386,6 +387,215 @@ def test_job_and_candidate_cursors_traverse_complete_datasets(
         repo.list_candidates(candidate_job.job_id, cursor=stale_cursor)
     with pytest.raises(RepositoryError, match="游标"):
         repo.list_jobs(cursor="not-a-valid-cursor")
+
+
+def test_candidate_scan_proof_persists_exact_fifty_item_cursor_chain(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 11, 8, 0, tzinfo=UTC)
+    created = repo.create_or_reuse_job(ResearchRequest(original_keyword="完整候选扫描"), now=now).job
+    job = repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.AWAITING_SHORTLIST,
+        now=now,
+    )
+    query_id = repo.get_query_checkpoints(job.job_id)[0].query_id
+    for index in range(55):
+        item_id = "best-late" if index == 50 else f"scan-{index:02d}"
+        timestamp = (now + timedelta(milliseconds=index)).isoformat(timespec="milliseconds")
+        connection.execute(
+            "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            (item_id, timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO research_item(
+                job_id, item_id, first_query_id, relevance, detail_status,
+                score, rank_position, first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, ?)
+            """,
+            (
+                job.job_id,
+                item_id,
+                query_id,
+                "uncertain" if index % 7 == 0 else "relevant",
+                100.0 if item_id == "best-late" else float(index),
+                1 if item_id == "best-late" else index + 2,
+                timestamp,
+                timestamp,
+            ),
+        )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET analysis_version = ?, analysis_revision = revision
+        WHERE job_id = ?
+        """,
+        (CURRENT_ANALYSIS_VERSION, job.job_id),
+    )
+    connection.commit()
+
+    first = repo.list_candidates(job.job_id, limit=50, relevance="all", order_by="stable")
+    assert first.has_more is True and first.next_cursor is not None
+    assert "best-late" not in {candidate.item_id for candidate in first.items}
+    first_proof = repo.record_candidate_scan_page(
+        job.job_id,
+        snapshot_revision=job.revision,
+        expected_total=first.total,
+        cursor=None,
+        item_ids=tuple(candidate.item_id for candidate in first.items),
+        next_cursor=first.next_cursor,
+        has_more=first.has_more,
+        now=now,
+    )
+    assert first_proof.processed_unique == 50
+    assert first_proof.page_count == 1
+    assert first_proof.complete is False
+    assert first_proof.next_cursor == first.next_cursor
+
+    second = repo.list_candidates(
+        job.job_id,
+        cursor=first_proof.next_cursor,
+        limit=50,
+        relevance="all",
+        order_by="stable",
+    )
+    assert len(second.items) == 5
+    assert "best-late" in {candidate.item_id for candidate in second.items}
+    final_proof = repo.record_candidate_scan_page(
+        job.job_id,
+        snapshot_revision=job.revision,
+        expected_total=second.total,
+        cursor=first_proof.next_cursor,
+        item_ids=tuple(candidate.item_id for candidate in second.items),
+        next_cursor=second.next_cursor,
+        has_more=second.has_more,
+        now=now + timedelta(seconds=1),
+    )
+
+    assert final_proof.complete is True
+    assert final_proof.processed_unique == final_proof.expected_total == 55
+    assert final_proof.page_count == 2
+    assert final_proof.next_cursor is None
+    assert final_proof.completed_at == now + timedelta(seconds=1)
+    assert repo.get_candidate_scan(job.job_id) == final_proof
+    stored_ids = [
+        str(row["item_id"])
+        for row in connection.execute(
+            "SELECT item_id FROM candidate_scan_item WHERE job_id = ? ORDER BY ordinal",
+            (job.job_id,),
+        )
+    ]
+    assert stored_ids == [candidate.item_id for candidate in (*first.items, *second.items)]
+    assert len(stored_ids) == len(set(stored_ids)) == 55
+
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (
+            "scan-new",
+            (now + timedelta(seconds=2)).isoformat(timespec="milliseconds"),
+            (now + timedelta(seconds=2)).isoformat(timespec="milliseconds"),
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            score, rank_position, first_seen_at, last_seen_at
+        ) VALUES (?, 'scan-new', ?, 'relevant', 'succeeded', 50.0, 56, ?, ?)
+        """,
+        (
+            job.job_id,
+            query_id,
+            (now + timedelta(seconds=2)).isoformat(timespec="milliseconds"),
+            (now + timedelta(seconds=2)).isoformat(timespec="milliseconds"),
+        ),
+    )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET revision = revision + 1, analysis_version = ?, analysis_revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (CURRENT_ANALYSIS_VERSION, job.job_id),
+    )
+    connection.commit()
+    changed_job = repo.get_job(job.job_id)
+    assert changed_job is not None
+    assert changed_job.revision == job.revision + 1
+    changed_first = repo.list_candidates(job.job_id, limit=50, relevance="all", order_by="stable")
+    assert changed_first.total == 56
+
+    restarted = repo.record_candidate_scan_page(
+        job.job_id,
+        snapshot_revision=changed_job.revision,
+        expected_total=changed_first.total,
+        cursor=None,
+        item_ids=tuple(candidate.item_id for candidate in changed_first.items),
+        next_cursor=changed_first.next_cursor,
+        has_more=changed_first.has_more,
+        now=now + timedelta(seconds=3),
+    )
+    assert restarted.complete is False
+    assert restarted.processed_unique == 50
+    assert restarted.page_count == 1
+    assert restarted.snapshot_revision == changed_job.revision
+    assert restarted.expected_total == 56
+    assert restarted.started_at == now + timedelta(seconds=3)
+    assert restarted.completed_at is None
+    restarted_ids = [
+        str(row["item_id"])
+        for row in connection.execute(
+            "SELECT item_id FROM candidate_scan_item WHERE job_id = ? ORDER BY ordinal",
+            (job.job_id,),
+        )
+    ]
+    assert restarted_ids == [candidate.item_id for candidate in changed_first.items]
+
+    changed_second = repo.list_candidates(
+        job.job_id,
+        cursor=restarted.next_cursor,
+        limit=50,
+        relevance="all",
+        order_by="stable",
+    )
+    assert len(changed_second.items) == 6
+    assert "scan-new" in {candidate.item_id for candidate in changed_second.items}
+
+    rebuilt = repo.record_candidate_scan_page(
+        job.job_id,
+        snapshot_revision=changed_job.revision,
+        expected_total=changed_second.total,
+        cursor=restarted.next_cursor,
+        item_ids=tuple(candidate.item_id for candidate in changed_second.items),
+        next_cursor=changed_second.next_cursor,
+        has_more=changed_second.has_more,
+        now=now + timedelta(seconds=4),
+    )
+    assert rebuilt.complete is True
+    assert rebuilt.processed_unique == rebuilt.expected_total == 56
+    connection.execute(
+        "UPDATE candidate_scan SET shortlist_bound_at = ? WHERE job_id = ?",
+        ((now + timedelta(seconds=5)).isoformat(timespec="milliseconds"), job.job_id),
+    )
+    connection.commit()
+    with pytest.raises(RepositoryError, match="已绑定短名单"):
+        repo.record_candidate_scan_page(
+            job.job_id,
+            snapshot_revision=changed_job.revision,
+            expected_total=changed_first.total,
+            cursor=None,
+            item_ids=tuple(candidate.item_id for candidate in changed_first.items),
+            next_cursor=changed_first.next_cursor,
+            has_more=changed_first.has_more,
+            now=now + timedelta(seconds=6),
+        )
+
+    with pytest.raises(CandidateSnapshotChangedError, match="数据已变化"):
+        repo.list_candidates(job.job_id, cursor=first.next_cursor, limit=50)
 
 
 def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(

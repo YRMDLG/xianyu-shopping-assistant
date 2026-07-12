@@ -424,6 +424,9 @@ class E2EHarness:
 
     async def submit_ranked_shortlist(self, *, include_images: bool) -> tuple[str, ...]:
         assert self.job_id is not None
+        scan = self.repository.get_candidate_scan(self.job_id)
+        if scan is None or not scan.complete:
+            await self.list_all_candidates()
         ranked = self.analyzer.get_ranked_candidates(self.job_id)
         assert ranked
         candidate_ids = tuple(candidate.item_id for candidate in ranked[:3])
@@ -447,26 +450,53 @@ class E2EHarness:
         await self.invoke("xianyu_enrich_candidates", arguments)
         return candidate_ids
 
-    async def list_all_candidates(self, *, limit: int = 2) -> tuple[str, ...]:
+    async def list_all_candidates(self) -> tuple[str, ...]:
+        items = await self.scan_all_candidate_items()
+        return tuple(_required_text(item.get("candidate_id"), "候选 ID") for item in items)
+
+    async def scan_all_candidate_items(self) -> tuple[dict[str, object], ...]:
         assert self.job_id is not None
         cursor: str | None = None
-        candidate_ids: list[str] = []
+        candidate_items: list[dict[str, object]] = []
+        seen_cursors: set[str] = set()
+        snapshot_revision: int | None = None
+        total: int | None = None
         while True:
             arguments: dict[str, JsonValue] = {
                 "job_id": self.job_id,
-                "limit": limit,
+                "cursor": cursor,
+                "limit": 50,
                 "relevance": "all",
                 "order_by": "stable",
+                "projection": "scan",
             }
-            if cursor is not None:
-                arguments["cursor"] = cursor
             page = await self.invoke("xianyu_list_candidates", arguments)
-            for item in _object_list(page.get("items"), "候选列表"):
-                candidate_ids.append(_required_text(item.get("candidate_id"), "候选 ID"))
+            page_revision = _required_int(page.get("snapshot_revision"), "候选快照版本")
+            page_total = _required_int(page.get("total"), "候选总数")
+            if snapshot_revision is None:
+                snapshot_revision = page_revision
+                total = page_total
+            assert page_revision == snapshot_revision
+            assert page_total == total
+            page_items = _object_list(page.get("items"), "候选列表")
+            page_ids = [_required_text(item.get("candidate_id"), "候选 ID") for item in page_items]
+            assert len(page_ids) == len(set(page_ids))
+            seen_ids = {_required_text(item.get("candidate_id"), "候选 ID") for item in candidate_items}
+            assert seen_ids.isdisjoint(page_ids)
+            candidate_items.extend(page_items)
+            proof = _object(page.get("scan_proof"), "候选扫描证明")
+            assert _required_int(proof.get("processed_unique"), "扫描唯一数") == len(candidate_items)
+            assert _required_int(proof.get("expected_total"), "扫描期望总数") == total
             cursor = _optional_text(page.get("next_cursor"), "候选游标")
             if cursor is None:
                 assert page.get("has_more") is False
-                return tuple(candidate_ids)
+                assert proof.get("complete") is True
+                assert len(candidate_items) == total
+                return tuple(candidate_items)
+            assert page.get("has_more") is True
+            assert page_items
+            assert cursor not in seen_cursors
+            seen_cursors.add(cursor)
 
     def crash_and_reopen_worker(self, owner_id: str) -> None:
         row = self.worker_connection.execute(
@@ -520,6 +550,92 @@ def research_scenarios() -> dict[str, Scenario]:
     assert payload.get("schema_version") == 1
     scenarios = _object(payload.get("scenarios"), "scenarios")
     return {name: _object(value, f"scenario:{name}") for name, value in scenarios.items()}
+
+
+def _large_candidate_scenario() -> Scenario:
+    search_items: list[dict[str, object]] = []
+    details: list[dict[str, object]] = []
+    for index in range(55):
+        item_id = f"candidate-{index:02d}"
+        is_late_best = index == 50
+        search_items.append(
+            {
+                "itemId": item_id,
+                "title": ("小米7sPRO12+256 一手自用全套" if is_late_best else f"小米7sPRO12+256 自用平板 {index:02d}"),
+                "price": "1500",
+                "oriPrice": "2299",
+                "region": "杭州",
+            }
+        )
+        item_detail: dict[str, object] = {
+            "itemId": item_id,
+            "title": (
+                "小米 7S Pro 12+256 一手自用全套" if is_late_best else f"小米 7S Pro 12+256 自用平板 {index:02d}"
+            ),
+            "desc": (
+                "本人一手自用，屏幕和机身完好，触控、网络、扬声器、电池及充电功能正常，"
+                "无拆无修无进水，原盒、充电器、购机凭证齐全，支持当面验机。"
+                if is_late_best
+                else "个人自用，功能正常。"
+            ),
+            "soldPrice": "1500",
+        }
+        seller: dict[str, object] = {
+            "sellerId": f"seller-{index:02d}",
+            "nick": f"公开卖家{index:02d}",
+        }
+        if is_late_best:
+            item_detail.update(
+                {
+                    "originalPrice": "2299",
+                    "publishedAt": "2026-07-12T08:30:00+08:00",
+                    "wantCnt": 31,
+                    "collectCnt": 18,
+                    "browseCnt": 520,
+                    "itemLabelExtList": [{"propertyText": "成色", "text": "95 新"}],
+                    "imageInfos": [{"url": "https://gw.alicdn.com/fixture/candidate-50-1.jpg"}],
+                }
+            )
+            seller.update(
+                {
+                    "publishCity": "杭州",
+                    "replyRatio24h": "98%",
+                    "userRegDay": 2300,
+                }
+            )
+        details.append(
+            {
+                "item_id": item_id,
+                "network_payload": {"data": {"itemDO": item_detail, "sellerDO": seller}},
+                "dom_payload": None,
+                "evidence": {"http_status": 200},
+            }
+        )
+    return {
+        "request": {
+            "original_keyword": ORIGINAL_KEYWORD,
+            "exclude_terms": ["配件", "求购", "维修", "租赁"],
+        },
+        "search_pages": [
+            {
+                "keyword": ORIGINAL_KEYWORD,
+                "page_number": 1,
+                "cursor": None,
+                "network_payload": {
+                    "data": {
+                        "resultList": search_items,
+                        "hasMore": False,
+                        "totalCount": 55,
+                    }
+                },
+                "dom_payload": None,
+                "evidence": {"http_status": 200},
+            }
+        ],
+        "details": details,
+        "seller_profiles": [],
+        "images": {},
+    }
 
 
 @pytest.mark.asyncio
@@ -622,7 +738,7 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         failed_item_id = str(failed_details[0]["item_id"])
         assert sum(call.item_id == failed_item_id for call in detail_calls) == 1
 
-        all_candidate_ids = await harness.list_all_candidates(limit=2)
+        all_candidate_ids = await harness.list_all_candidates()
         unique_count = _sql_count(harness.worker_connection, "research_item", job_id)
         assert len(all_candidate_ids) == len(set(all_candidate_ids)) == unique_count
         expected_item_ids = set(_text_list(expected.get("all_item_ids"), "预期完整商品 ID"))
@@ -813,6 +929,70 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         assert _called_budget_count(harness.worker_connection) == len(
             [call for call in harness.platform.calls if call.kind in {"search", "detail", "seller"}]
         )
+    finally:
+        await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_scan_keeps_late_best_candidate_in_rolling_shortlist(tmp_path: Path) -> None:
+    scenario = _large_candidate_scenario()
+    harness = E2EHarness(tmp_path, scenario)
+    try:
+        job_id = await harness.start(_json_mapping(_object(scenario.get("request"), "large.request")))
+        awaiting = await harness.drive_to_scored_shortlist()
+        assert awaiting.state is TaskState.AWAITING_SHORTLIST
+        assert len([call for call in harness.platform.calls if call.kind == "search"]) == 1
+        assert len([call for call in harness.platform.calls if call.kind == "detail"]) == 55
+
+        all_items = await harness.scan_all_candidate_items()
+        assert len(all_items) == 55
+        assert _required_text(all_items[50].get("candidate_id"), "后页最佳候选 ID") == "candidate-50"
+        assert all(
+            key not in item
+            for item in all_items
+            for key in ("item_url", "seller_signal", "score_components", "evidence")
+        )
+
+        rolling_shortlist: list[dict[str, object]] = []
+        for offset in range(0, len(all_items), 50):
+            rolling_shortlist.extend(
+                item
+                for item in all_items[offset : offset + 50]
+                if item.get("relevance") in {"relevant", "uncertain"} and item.get("detail_status") == "succeeded"
+            )
+            rolling_shortlist.sort(
+                key=lambda item: _required_number(item.get("score"), "候选评分"),
+                reverse=True,
+            )
+            del rolling_shortlist[20:]
+            assert len(rolling_shortlist) <= 20
+
+        shortlist_ids = [
+            _required_text(item.get("candidate_id"), "滚动短名单候选 ID") for item in rolling_shortlist[:3]
+        ]
+        assert "candidate-50" in shortlist_ids
+        details = await harness.invoke(
+            "xianyu_get_candidate_details",
+            _json_mapping({"job_id": job_id, "candidate_ids": shortlist_ids}),
+        )
+        assert {
+            _required_text(item.get("candidate_id"), "短名单详情候选 ID")
+            for item in _object_list(details.get("items"), "短名单详情")
+        } == set(shortlist_ids)
+
+        enriched = await harness.invoke(
+            "xianyu_enrich_candidates",
+            _json_mapping({"job_id": job_id, "seller_candidate_ids": shortlist_ids}),
+        )
+        assert enriched.get("state") == TaskState.ENRICHING.value
+        assert "candidate-50" in {
+            _required_text(item.get("candidate_id"), "持久短名单候选 ID")
+            for item in _object_list(enriched.get("shortlist"), "持久短名单")
+        }
+        proof = _object(enriched.get("candidate_scan"), "绑定后的候选扫描证明")
+        assert proof.get("complete") is True
+        assert proof.get("processed_unique") == proof.get("expected_total") == 55
+        assert proof.get("shortlist_bound_at") is not None
     finally:
         await harness.close()
 
@@ -1492,3 +1672,8 @@ def _optional_text(value: object, label: str) -> str | None:
 def _required_int(value: object, label: str) -> int:
     assert type(value) is int, f"{label} 必须是整数"
     return value
+
+
+def _required_number(value: object, label: str) -> float:
+    assert isinstance(value, (int, float)) and not isinstance(value, bool), f"{label} 必须是数字"
+    return float(value)
