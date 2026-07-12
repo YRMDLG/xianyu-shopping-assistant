@@ -31,11 +31,14 @@ from xianyu_shopping_assistant.safety import (
     LoginPausedError,
     NavigationKind,
     NavigationResponse,
+    PlatformCallBusyError,
     PlatformNavigationError,
+    PlatformRecoveryWaitingError,
     ReservationUsedError,
     RiskKind,
     RiskPausedError,
     RiskSignal,
+    SafetyError,
     SafetyInputError,
     SafetyRepository,
 )
@@ -784,10 +787,29 @@ class ResearchEnricher:
         if not self._assert_image_step(job, image_id=image_id, worker_fence=worker_fence, now=now):
             return
 
+        operation_key = f"image-{job.job_id}-{image_id}"
+        try:
+            self._safety.begin_static_resource_call(
+                operation_key,
+                job.job_id,
+                expected_job_revision=job.revision,
+                worker_fence=worker_fence,
+                now=_ensure_utc(self._clock()),
+            )
+        except (
+            PlatformCallBusyError,
+            PlatformRecoveryWaitingError,
+            LoginPausedError,
+            RiskPausedError,
+            SafetyInputError,
+        ):
+            return
+
         status = "failed"
         reason = "image_fetch_failed"
         sanitized: SanitizedImage | None = None
         cached_name: str | None = None
+        operation_active = True
         try:
             capture = await self._image_fetcher.fetch(source_url)
             if capture.status_code in {403, 429}:
@@ -814,15 +836,19 @@ class ResearchEnricher:
                     observed_at=_ensure_utc(self._clock()),
                 )
 
+            operation_active = False
             self._safety.trip_passive_http_risk(
                 job.job_id,
                 signal,
+                operation_id=operation_key,
                 expected_job_revision=job.revision,
                 worker_fence=worker_fence,
                 failure_checkpoint=commit_risk_image,
                 now=_ensure_utc(self._clock()),
             )
             return
+        except SafetyError:
+            raise
         except ImageRejectedError:
             status = "rejected"
             reason = "image_policy_rejected"
@@ -834,6 +860,13 @@ class ResearchEnricher:
         else:
             status = "cached"
             reason = ""
+        finally:
+            if operation_active:
+                self._safety.finish_static_resource_call(
+                    operation_key,
+                    worker_fence=worker_fence,
+                    now=_ensure_utc(self._clock()),
+                )
 
         checkpoint_time = _ensure_utc(self._clock())
         with self._leases.fenced_transaction(worker_fence, now=checkpoint_time):

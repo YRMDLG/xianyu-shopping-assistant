@@ -50,7 +50,12 @@ from xianyu_shopping_assistant.safety import (
     LoginRouteSignal,
     ResponseScope,
 )
-from xianyu_shopping_assistant.search import parse_search_page
+from xianyu_shopping_assistant.search import (
+    ParsedSearchPage,
+    SearchPageContinuityProof,
+    parse_search_page,
+    validate_search_continuity_page,
+)
 from xianyu_shopping_assistant.service import AssistantService
 from xianyu_shopping_assistant.session import (
     LoginOpenResult,
@@ -509,6 +514,18 @@ def _paginated_dom_search_payload(
     return payload
 
 
+def _continuity_proof(page_number: int, page: ParsedSearchPage) -> SearchPageContinuityProof:
+    return SearchPageContinuityProof(
+        page_number=page_number,
+        cursor_in=page.cursor_in,
+        cursor_out=page.cursor_out,
+        content_fingerprint=page.fingerprint,
+        page_number_evidence=page.page_number_evidence,
+        has_more=page.has_more,
+        platform_item_count=page.platform_item_count,
+    )
+
+
 def _network_detail_payload(item_id: str = "item-a") -> dict[str, object]:
     return {
         "data": {
@@ -557,6 +574,28 @@ def _dom_seller_payload(seller_id: str = "seller-a") -> dict[str, object]:
         "display_name": "DOM 卖家",
         "public_metrics": {"item_count": 3},
     }
+
+
+def _target_risk_script(
+    url: str,
+    *,
+    risk_kind: str,
+    request_data: dict[str, object],
+    emit_request: bool = True,
+) -> ResponseScript:
+    if risk_kind == "business":
+        return ResponseScript(
+            url,
+            payload={"ret": ["FAIL_SYS_USER_VALIDATE::请验证"]},
+            request_data=request_data,
+            emit_request=emit_request,
+        )
+    return ResponseScript(
+        url,
+        status=int(risk_kind),
+        request_data=request_data,
+        emit_request=emit_request,
+    )
 
 
 def _empty_search_page(*, block_navigation: bool = False) -> ScriptedPage:
@@ -777,6 +816,142 @@ async def test_search_ignores_same_endpoint_responses_for_old_keyword_and_wrong_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("risk_kind", ("403", "429", "business"))
+async def test_search_goto_risk_from_wrong_keyword_and_page_wins_over_valid_data(risk_kind: str) -> None:
+    page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            _target_risk_script(
+                SEARCH_API_URL,
+                risk_kind=risk_kind,
+                request_data={"keyword": "小米 7S Pro", "pageNumber": 2},
+            ),
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_network_search_payload("must-not-be-used"),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payload=_dom_search_payload("must-not-be-used"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,))))
+
+    response = await platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+
+    assert response.value.network_payload is None
+    assert response.value.dom_payload is None
+    assert page.evaluate_calls == []
+    assert page.discarded is True
+    assert page.emitted_responses[0].body_calls == (1 if risk_kind == "business" else 0)
+    assert page.emitted_responses[1].body_calls == 0
+    if risk_kind == "business":
+        assert response.evidence.business_codes == (BusinessCode.USER_VALIDATE,)
+    else:
+        assert response.evidence.http_status == int(risk_kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("risk_kind", ("403", "429", "business"))
+async def test_detail_goto_risk_from_wrong_item_wins_over_valid_data(risk_kind: str) -> None:
+    page = ScriptedPage(
+        final_url=DETAIL_PAGE_URL,
+        responses=(
+            _target_risk_script(
+                DETAIL_API_URL,
+                risk_kind=risk_kind,
+                request_data={"itemId": "item-b"},
+            ),
+            ResponseScript(
+                DETAIL_API_URL,
+                payload=_network_detail_payload("item-a"),
+                request_data={"itemId": "item-a"},
+            ),
+        ),
+        dom_payload=_dom_detail_payload("item-a"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,))))
+
+    response = await platform.fetch_item_detail(item_id="item-a")
+
+    assert response.value.network_payload is None
+    assert response.value.dom_payload is None
+    assert page.evaluate_calls == []
+    assert page.discarded is True
+    assert page.emitted_responses[0].body_calls == (1 if risk_kind == "business" else 0)
+    assert page.emitted_responses[1].body_calls == 0
+    if risk_kind == "business":
+        assert response.evidence.business_codes == (BusinessCode.USER_VALIDATE,)
+    else:
+        assert response.evidence.http_status == int(risk_kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("risk_kind", ("403", "429", "business"))
+async def test_seller_goto_risk_from_wrong_seller_wins_over_valid_data(risk_kind: str) -> None:
+    page = ScriptedPage(
+        final_url=SELLER_PAGE_URL,
+        responses=(
+            _target_risk_script(
+                SELLER_API_URL,
+                risk_kind=risk_kind,
+                request_data={"userId": "seller-b"},
+            ),
+            ResponseScript(
+                SELLER_API_URL,
+                payload=_network_seller_payload("seller-a"),
+                request_data={"userId": "seller-a"},
+            ),
+        ),
+        dom_payload=_dom_seller_payload("seller-a"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,))))
+
+    response = await platform.fetch_seller_profile("seller-a")
+
+    assert response.value.network_payload is None
+    assert response.value.dom_payload is None
+    assert page.evaluate_calls == []
+    assert page.discarded is True
+    assert page.emitted_responses[0].body_calls == (1 if risk_kind == "business" else 0)
+    assert page.emitted_responses[1].body_calls == 0
+    if risk_kind == "business":
+        assert response.evidence.business_codes == (BusinessCode.USER_VALIDATE,)
+    else:
+        assert response.evidence.http_status == int(risk_kind)
+
+
+@pytest.mark.asyncio
+async def test_target_api_risk_from_request_started_before_action_is_ignored() -> None:
+    page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            _target_risk_script(
+                SEARCH_API_URL,
+                risk_kind="business",
+                request_data={"keyword": "stale-keyword", "pageNumber": 9},
+                emit_request=False,
+            ),
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_network_search_payload("current-item"),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payload=_dom_search_payload("dom-item"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,))))
+
+    response = await platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+    parsed = parse_search_page(response.value.network_payload, response.value.dom_payload, cursor_in=None)
+
+    assert [item.item_id for item in parsed.items] == ["current-item"]
+    assert response.evidence.business_codes == ()
+    assert page.emitted_responses[0].body_calls == 0
+    assert page.emitted_responses[1].body_calls == 1
+    assert page.discarded is False
+
+
+@pytest.mark.asyncio
 async def test_second_page_accepts_only_current_action_request_and_matching_available_cursor() -> None:
     page = ScriptedPage(
         final_url=SEARCH_PAGE_URL,
@@ -862,10 +1037,72 @@ async def test_second_page_accepts_only_current_action_request_and_matching_avai
 
     assert [item.item_id for item in parsed.items] == ["current-page-2-item"]
     assert page.emitted_responses[1].body_calls == 0
-    assert page.emitted_responses[2].body_calls == 0
-    assert page.emitted_responses[3].body_calls >= 1
+    assert page.emitted_responses[2].body_calls == 1
+    assert page.emitted_responses[3].body_calls == 1
     assert page.listeners == []
     assert page.request_listeners == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("risk_kind", ("403", "429", "business"))
+async def test_next_search_risk_from_wrong_page_wins_over_valid_data(risk_kind: str) -> None:
+    page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_paginated_network_search_payload("page-1-item", has_more=True, next_cursor="cursor-2"),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payloads=(
+            _paginated_dom_search_payload(
+                "page-1-item",
+                page_number=1,
+                has_more=True,
+                next_cursor="cursor-2",
+            ),
+            _paginated_dom_search_payload(
+                "must-not-be-used",
+                page_number=2,
+                has_more=False,
+                next_cursor=None,
+            ),
+        ),
+        next_page_responses=(
+            (
+                _target_risk_script(
+                    SEARCH_API_URL,
+                    risk_kind=risk_kind,
+                    request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 9, "cursor": "wrong-cursor"},
+                ),
+                ResponseScript(
+                    SEARCH_API_URL,
+                    payload=_paginated_network_search_payload("must-not-be-used", has_more=False, next_cursor=None),
+                    request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 2, "cursor": "cursor-2"},
+                ),
+            ),
+        ),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,), reuse_page=True)))
+    await platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+
+    response = await platform.fetch_search_page(
+        keyword=ORIGINAL_KEYWORD,
+        page_number=2,
+        cursor="cursor-2",
+    )
+
+    assert response.value.network_payload is None
+    assert response.value.dom_payload is None
+    assert len(page.evaluate_calls) == 1
+    assert page.discarded is True
+    assert page.emitted_responses[1].body_calls == (1 if risk_kind == "business" else 0)
+    assert page.emitted_responses[2].body_calls == 0
+    if risk_kind == "business":
+        assert response.evidence.business_codes == (BusinessCode.USER_VALIDATE,)
+    else:
+        assert response.evidence.http_status == int(risk_kind)
 
 
 @pytest.mark.asyncio
@@ -968,7 +1205,7 @@ async def test_three_search_pages_reuse_one_page_and_click_next_exactly_once_per
 
 
 @pytest.mark.asyncio
-async def test_rebuilt_page_rejects_second_search_page_before_any_click() -> None:
+async def test_rebuilt_platform_restores_committed_page_before_fetching_second_page() -> None:
     first_page = ScriptedPage(
         final_url=SEARCH_PAGE_URL,
         responses=(
@@ -988,25 +1225,161 @@ async def test_rebuilt_page_rejects_second_search_page_before_any_click() -> Non
             next_cursor="cursor-2",
         ),
     )
+    original_platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((first_page,))))
+    first_capture = await original_platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+    parsed_first = parse_search_page(
+        first_capture.value.network_payload, first_capture.value.dom_payload, cursor_in=None
+    )
+    proof = _continuity_proof(1, parsed_first)
+
     rebuilt_page = ScriptedPage(
         final_url=SEARCH_PAGE_URL,
+        responses=(
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_paginated_network_search_payload(
+                    "page-1-item",
+                    has_more=True,
+                    next_cursor="cursor-2",
+                ),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payloads=(
+            _paginated_dom_search_payload(
+                "page-1-item",
+                page_number=1,
+                has_more=True,
+                next_cursor="cursor-2",
+            ),
+            _paginated_dom_search_payload(
+                "page-2-item",
+                page_number=2,
+                has_more=False,
+                next_cursor=None,
+            ),
+        ),
         next_page_responses=(
             (
                 ResponseScript(
                     SEARCH_API_URL,
-                    payload=_paginated_network_search_payload(
-                        "must-not-be-read",
-                        has_more=False,
-                        next_cursor=None,
-                    ),
+                    payload=_paginated_network_search_payload("page-2-item", has_more=False, next_cursor=None),
                     request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 2},
                 ),
             ),
         ),
     )
-    session = ScriptedPageSession((first_page, rebuilt_page))
+    restarted_session = ScriptedPageSession((rebuilt_page,), reuse_page=True)
+    restarted_platform = GoofishPagePlatform(cast(PageSession, restarted_session))
+
+    recovery = await restarted_platform.fetch_search_page(
+        keyword=ORIGINAL_KEYWORD,
+        page_number=2,
+        cursor="cursor-2",
+        continuity_proofs=(proof,),
+    )
+    recovered_page = parse_search_page(
+        recovery.value.network_payload,
+        recovery.value.dom_payload,
+        cursor_in=proof.cursor_in,
+    )
+    validate_search_continuity_page(recovered_page, proof)
+
+    second = await restarted_platform.fetch_search_page(
+        keyword=ORIGINAL_KEYWORD,
+        page_number=2,
+        cursor="cursor-2",
+        continuity_proofs=(proof,),
+    )
+    parsed_second = parse_search_page(
+        second.value.network_payload,
+        second.value.dom_payload,
+        cursor_in="cursor-2",
+    )
+
+    assert recovery.value.continuity_page_number == 1
+    assert second.value.continuity_page_number is None
+    assert [item.item_id for item in parsed_second.items] == ["page-2-item"]
+    assert restarted_session.calls == 2
+    assert rebuilt_page.goto_calls == [(SEARCH_PAGE_URL, {"wait_until": "domcontentloaded"})]
+    assert rebuilt_page.next_click_calls == 1
+    assert rebuilt_page.next_button_count_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("risk_kind", ("403", "429", "business"))
+async def test_recovery_search_risk_from_wrong_keyword_and_page_wins_over_valid_data(risk_kind: str) -> None:
+    first_page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_paginated_network_search_payload("page-1-item", has_more=True, next_cursor="cursor-2"),
+            ),
+        ),
+        dom_payload=_paginated_dom_search_payload(
+            "page-1-item",
+            page_number=1,
+            has_more=True,
+            next_cursor="cursor-2",
+        ),
+    )
+    original_platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((first_page,))))
+    first_capture = await original_platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+    parsed_first = parse_search_page(
+        first_capture.value.network_payload,
+        first_capture.value.dom_payload,
+        cursor_in=None,
+    )
+    proof = _continuity_proof(1, parsed_first)
+    rebuilt_page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            _target_risk_script(
+                SEARCH_API_URL,
+                risk_kind=risk_kind,
+                request_data={"keyword": "小米 7S Pro", "pageNumber": 2, "cursor": "wrong-cursor"},
+            ),
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_paginated_network_search_payload("page-1-item", has_more=True, next_cursor="cursor-2"),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payload=_paginated_dom_search_payload(
+            "page-1-item",
+            page_number=1,
+            has_more=True,
+            next_cursor="cursor-2",
+        ),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((rebuilt_page,))))
+
+    response = await platform.fetch_search_page(
+        keyword=ORIGINAL_KEYWORD,
+        page_number=2,
+        cursor="cursor-2",
+        continuity_proofs=(proof,),
+    )
+
+    assert response.value.continuity_page_number == 1
+    assert response.value.network_payload is None
+    assert response.value.dom_payload is None
+    assert rebuilt_page.evaluate_calls == []
+    assert rebuilt_page.discarded is True
+    assert rebuilt_page.emitted_responses[0].body_calls == (1 if risk_kind == "business" else 0)
+    assert rebuilt_page.emitted_responses[1].body_calls == 0
+    if risk_kind == "business":
+        assert response.evidence.business_codes == (BusinessCode.USER_VALIDATE,)
+    else:
+        assert response.evidence.http_status == int(risk_kind)
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_platform_rejects_second_page_without_persisted_proof_before_navigation() -> None:
+    rebuilt_page = ScriptedPage(final_url=SEARCH_PAGE_URL)
+    session = ScriptedPageSession((rebuilt_page,))
     platform = GoofishPagePlatform(cast(PageSession, session))
-    await platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
 
     with pytest.raises(PlatformContinuityError):
         await platform.fetch_search_page(
@@ -1015,12 +1388,13 @@ async def test_rebuilt_page_rejects_second_search_page_before_any_click() -> Non
             cursor="cursor-2",
         )
 
-    assert session.calls == 2
+    assert session.calls == 0
     assert rebuilt_page.next_button_count_calls == 0
     assert rebuilt_page.next_click_calls == 0
+    assert rebuilt_page.goto_calls == []
     assert rebuilt_page.evaluate_calls == []
     assert rebuilt_page.locator_calls == []
-    assert rebuilt_page.borrow_closed is True
+    assert rebuilt_page.borrow_closed is False
 
 
 @pytest.mark.asyncio

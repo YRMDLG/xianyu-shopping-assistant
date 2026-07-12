@@ -31,7 +31,14 @@ from xianyu_shopping_assistant.enrichment import (
 )
 from xianyu_shopping_assistant.models import TaskState
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository, ResearchRequest
-from xianyu_shopping_assistant.safety import NavigationResponse, ResponseEvidence
+from xianyu_shopping_assistant.safety import (
+    NavigationKind,
+    NavigationResponse,
+    ResponseEvidence,
+    RiskKind,
+    RiskSignal,
+    SafetyRepository,
+)
 from xianyu_shopping_assistant.storage import initialize_database
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
@@ -1373,6 +1380,61 @@ async def test_image_risk_from_alternative_fetcher_cannot_bypass_persistent_paus
     assert context.image_fetcher.calls == [first_url]
     await context.enricher.run_step(paused, worker_fence=context.fence, now=context.clock.value)
     assert context.image_fetcher.calls == [first_url]
+
+
+@pytest.mark.asyncio
+async def test_image_fetch_never_starts_while_concurrent_platform_call_trips_risk(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    item_id = context.item_ids[0]
+    context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(item_id,),
+        image_candidate_ids=(item_id,),
+        now=context.clock.value,
+    )
+    await _run_one_step(context)
+    current = context.repository.get_job(context.job.job_id)
+    assert current is not None and current.state is TaskState.ENRICHING
+
+    safety = SafetyRepository(context.connection)
+    decision = safety.reserve(
+        current.job_id,
+        NavigationKind.SELLER,
+        "seller-risk-holds-global-slot",
+        expected_job_revision=current.revision,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    assert decision.status.value == "granted"
+    safety.authorize_platform_call(
+        "seller-risk-holds-global-slot",
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+
+    await context.enricher.run_step(current, worker_fence=context.fence, now=context.clock.value)
+    assert context.image_fetcher.calls == []
+
+    safety.trip_pause(
+        current.job_id,
+        "seller-risk-holds-global-slot",
+        NavigationKind.SELLER,
+        RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    paused = context.repository.get_job(current.job_id)
+    assert paused is not None and paused.state is TaskState.PAUSED_RISK
+    await context.enricher.run_step(paused, worker_fence=context.fence, now=context.clock.value)
+    assert context.image_fetcher.calls == []
+
+    image_row = context.connection.execute(
+        "SELECT status FROM item_image WHERE job_id = ? AND item_id = ? AND position = 1",
+        (current.job_id, item_id),
+    ).fetchone()
+    assert image_row is not None and str(image_row["status"]) == "metadata_only"
 
 
 async def _run_until_evidence_complete(

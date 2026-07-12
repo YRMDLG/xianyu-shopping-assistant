@@ -6,6 +6,7 @@ import pytest
 
 from xianyu_shopping_assistant.details import (
     DetailParseError,
+    classify_item_detail_exclusion,
     classify_search_item,
     parse_item_detail,
 )
@@ -173,6 +174,9 @@ def test_negated_or_bundled_terms_do_not_cause_false_exclusion(title: str) -> No
     ("title", "exclude_terms"),
     [
         ("小米7spro 12+256 平板本体，全套配件齐全", ("配件",)),
+        ("小米7spro 12+256 自用平板，原装配件", ("配件",)),
+        ("小米7spro 12+256 自用平板，配件都有", ("配件",)),
+        ("小米7spro 12+256 自用平板，带原装配件", ("配件",)),
         ("小米7spro 12+256 自用，无拆无维修", ("维修",)),
         ("小米7spro 12+256 不是求购，个人现出", ("求购",)),
         ("小米7spro 12+256 非租赁，只卖不租", ("租赁",)),
@@ -291,6 +295,187 @@ def test_user_exclude_term_and_product_text_cannot_override_filter_rules() -> No
         "excluded",
         "wanted",
     )
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "小米7spro 12+256 无暗病，功能正常",
+        "小米7spro 12+256 没有暗病",
+        "小米7spro 12+256 未发现暗病",
+        "小米7spro 12+256 未发现任何暗病",
+        "小米7spro 12+256 没有发现暗病",
+        "小米7spro 12+256 暗病：未发现",
+        "小米7spro 12+256 暗病：无",
+        "小米7spro 12+256 暗病并不存在",
+        "小米7spro 12+256 暗病也没有",
+        "小米7spro 12+256 暗病都没有",
+        "小米7spro 12+256 暗病已无",
+        "小米7spro 12+256 暗病明确不存在",
+        "小米7spro 12+256 暗病确定没有",
+    ],
+)
+def test_generic_user_exclude_term_preserves_explicit_negation(title: str) -> None:
+    decision = classify_search_item(
+        _search_item(title),
+        target_model=TARGET_MODEL,
+        exclude_terms=("暗病",),
+    )
+
+    assert decision.relevance == "relevant"
+    assert decision.exclusion_reason is None
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "小米7spro 12+256 卖家说无暗病，但检测发现暗病",
+        "小米7spro 12+256 暗病没有消失",
+        "小米7spro 12+256 暗病没有解决",
+        "小米7spro 12+256 暗病没有那么严重",
+        "小米7spro 12+256 暗病不在保修范围",
+        "小米7spro 12+256 暗病不存在解决方案",
+    ],
+)
+def test_generic_user_exclude_term_still_rejects_any_unnegated_occurrence(title: str) -> None:
+    decision = classify_search_item(
+        _search_item(title),
+        target_model=TARGET_MODEL,
+        exclude_terms=("暗病",),
+    )
+
+    assert (decision.relevance, decision.exclusion_reason) == (
+        "excluded",
+        "user_exclude_term",
+    )
+
+
+@pytest.mark.parametrize(
+    ("title", "exclude_term"),
+    [
+        ("小米7spro 无维修记录，但屏幕维修过", "维修"),
+        ("小米7spro 平板本体配件齐全，但另单出配件", "配件"),
+        ("不是求购教程，但实际求购小米7spro", "求购"),
+    ],
+)
+def test_negated_category_occurrence_cannot_hide_later_positive_evidence(
+    title: str,
+    exclude_term: str,
+) -> None:
+    decision = classify_search_item(
+        _search_item(title),
+        target_model=TARGET_MODEL,
+        exclude_terms=(exclude_term,),
+    )
+
+    assert (decision.relevance, decision.exclusion_reason) == (
+        "excluded",
+        "user_exclude_term",
+    )
+
+
+def test_generic_user_exclude_term_treats_explicit_double_negation_as_positive() -> None:
+    decision = classify_search_item(
+        _search_item("小米7spro 12+256 不是没有暗病，介意勿拍"),
+        target_model=TARGET_MODEL,
+        exclude_terms=("暗病",),
+    )
+
+    assert (decision.relevance, decision.exclusion_reason) == (
+        "excluded",
+        "user_exclude_term",
+    )
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "小米7spro 12+256 不保证没有暗病",
+        "小米7spro 12+256 未必没有暗病",
+        "小米7spro 12+256 不确定有没有暗病",
+        "小米7spro 12+256 不能确认没有暗病",
+        "小米7spro 12+256 无法确定没有暗病",
+        "小米7spro 12+256 不敢保证没有暗病",
+        "小米7spro 12+256 不能保证完全没有暗病",
+        "小米7spro 12+256 不能百分百保证没有暗病",
+        "小米7spro 12+256 无法完全确认没有暗病",
+        "小米7spro 12+256 可能真的没有暗病",
+        "小米7spro 12+256 也许确实没有暗病",
+        "小米7spro 12+256 可能有暗病",
+        "小米7spro 12+256 暗病不在少数",
+        "小米7spro 12+256 不无暗病",
+    ],
+)
+def test_uncertain_or_double_negative_exclusion_is_not_treated_as_safe(title: str) -> None:
+    decision = classify_search_item(
+        _search_item(title),
+        target_model=TARGET_MODEL,
+        exclude_terms=("暗病",),
+    )
+
+    assert (decision.relevance, decision.exclusion_reason) == (
+        "excluded",
+        "user_exclude_term",
+    )
+
+
+@pytest.mark.parametrize(
+    ("description", "expected_term"),
+    [
+        ("个人自用，未发现任何暗病。", None),
+        ("个人自用，没有发现暗病。", None),
+        ("卖家说无暗病，但检测发现暗病。", "暗病"),
+        ("不是没有暗病，介意勿拍。", "暗病"),
+        ("屏幕维修过，目前可以正常使用。", "维修"),
+        ("卖家写无维修记录，但屏幕维修过。", "维修"),
+        ("无拆无维修，功能正常。", None),
+        ("平板本体，原装配件齐全。", None),
+        ("购机后使用较少，原盒配件和购机凭证都在。", None),
+        ("平板本体配件齐全，但另单出配件。", "配件"),
+    ],
+)
+def test_detail_exclusion_uses_all_public_text_with_negation_scope(
+    description: str,
+    expected_term: str | None,
+) -> None:
+    detail = parse_item_detail(
+        _network_detail_payload(description=description),
+        None,
+        expected_item_id="item-1",
+    )
+
+    decision = classify_item_detail_exclusion(
+        detail,
+        target_model=TARGET_MODEL,
+        exclude_terms=("暗病", "维修", "配件"),
+    )
+
+    if expected_term is None:
+        assert decision is None
+    else:
+        assert decision is not None
+        assert (decision.relevance, decision.exclusion_reason, decision.evidence) == (
+            "excluded",
+            "detail_user_exclude_term",
+            (expected_term,),
+        )
+
+
+def test_detail_title_can_confirm_an_explicit_wrong_model() -> None:
+    detail = parse_item_detail(
+        _network_detail_payload(title="小米 6S Pro 12+256 自用平板"),
+        None,
+        expected_item_id="item-1",
+    )
+
+    decision = classify_item_detail_exclusion(
+        detail,
+        target_model=TARGET_MODEL,
+        exclude_terms=(),
+    )
+
+    assert decision is not None
+    assert (decision.relevance, decision.exclusion_reason) == ("excluded", "wrong_model")
 
 
 def test_network_detail_is_primary_and_parses_complete_public_evidence() -> None:

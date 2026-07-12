@@ -81,6 +81,105 @@ def _powershell_parse(path: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _run_reparse_tree_guard(path: Path, candidate: Path) -> subprocess.CompletedProcess[str]:
+    assert POWERSHELL is not None, "重解析点回归仅支持 Windows PowerShell"
+    escaped_path = str(path).replace("'", "''")
+    escaped_candidate = str(candidate).replace("'", "''")
+    command = (
+        "$tokens = $null; $errors = $null; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{escaped_path}', "
+        "[ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { exit 21 }; "
+        "$guard = $ast.Find({ param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and "
+        "$node.Name -eq 'Assert-NoReparseTree' }, $true); "
+        "if ($null -eq $guard) { exit 22 }; "
+        "Invoke-Expression $guard.Extent.Text; "
+        f"try {{ Assert-NoReparseTree -Path '{escaped_candidate}' -Label '测试目录'; exit 0 }} "
+        "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 23 }"
+    )
+    return subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def _run_restore_function(
+    script_path: Path,
+    *,
+    live: Path,
+    backup: Path,
+    failed: Path,
+    root: Path,
+) -> subprocess.CompletedProcess[str]:
+    assert POWERSHELL is not None, "回滚函数回归仅支持 Windows PowerShell"
+
+    def quote(value: str | Path) -> str:
+        return str(value).replace("'", "''")
+
+    if script_path == INSTALL_PATH:
+        function_names = (
+            "Write-Check",
+            "Assert-NoReparseTree",
+            "Assert-PluginBundle",
+            "Restore-PluginFiles",
+        )
+        setup_and_invoke = (
+            f"$PluginName = '{PLUGIN_NAME}'; "
+            f"$PluginTarget = '{quote(live)}'; "
+            "$state = [pscustomobject]@{ "
+            "HadExistingPlugin = $true; BackupCreated = $true; NewActivated = $true; "
+            f"BackupPath = '{quote(backup)}'; FailedPath = '{quote(failed)}' }}; "
+            "Restore-PluginFiles -State $state"
+        )
+    else:
+        function_names = (
+            "Get-NormalizedPath",
+            "Assert-SafeFixedPath",
+            "Assert-NoReparseTree",
+            "Remove-SafeDirectory",
+            "Restore-FixedDirectory",
+        )
+        setup_and_invoke = (
+            f"Restore-FixedDirectory -LivePath '{quote(live)}' -BackupPath '{quote(backup)}' "
+            f"-FailedPath '{quote(failed)}' -Root '{quote(root)}' -Label '插件' "
+            "-NewActivated $true -RejectReparseTree"
+        )
+
+    names = ", ".join(f"'{name}'" for name in function_names)
+    command = (
+        "$tokens = $null; $errors = $null; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{quote(script_path)}', "
+        "[ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { exit 21 }; "
+        f"$definitions = foreach ($name in @({names})) {{ "
+        "$definition = $ast.Find({ param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and "
+        "$node.Name -eq $name }, $true); "
+        "if ($null -eq $definition) { exit 22 }; $definition.Extent.Text }; "
+        "Invoke-Expression ($definitions -join [Environment]::NewLine); "
+        "$ErrorActionPreference = 'Stop'; "
+        f"try {{ {setup_and_invoke}; exit 0 }} "
+        "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 23 }"
+    )
+    return subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
 def _set_environment_value(environment: dict[str, str], name: str, value: str) -> None:
     existing = next((key for key in environment if key.casefold() == name.casefold()), name)
     environment[existing] = value
@@ -383,6 +482,166 @@ def test_lifecycle_scripts_parse_and_use_only_fixed_user_paths() -> None:
     assert re.search(r"(?i)\[switch\]\s*\$Confirm\b", uninstall)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="重解析点回归仅适用于 Windows")
+@pytest.mark.parametrize("script_path", (INSTALL_PATH, UPDATE_PATH), ids=("install", "update"))
+def test_plugin_tree_guard_rejects_nested_junction(
+    tmp_path: Path,
+    script_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    guarded = tmp_path / "guarded"
+    junction = guarded / "nested" / "linked"
+    outside.mkdir()
+    junction.parent.mkdir(parents=True)
+    sentinel = outside / "sentinel.txt"
+    sentinel.write_text("不得读取或修改", encoding="utf-8")
+    created = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip("当前 Windows 环境无法创建目录 junction")
+    try:
+        result = _run_reparse_tree_guard(script_path, guarded)
+        assert result.returncode == 23, result.stdout + result.stderr
+        assert "重解析点" in result.stdout + result.stderr
+        assert sentinel.read_text(encoding="utf-8") == "不得读取或修改"
+    finally:
+        if junction.exists():
+            junction.rmdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="重解析点回归仅适用于 Windows")
+@pytest.mark.parametrize("script_path", (INSTALL_PATH, UPDATE_PATH), ids=("install", "update"))
+def test_plugin_tree_guard_rejects_project_root_junction_ancestor(
+    tmp_path: Path,
+    script_path: Path,
+) -> None:
+    real_project = tmp_path / "real-project"
+    plugin_source = real_project / "plugin" / PLUGIN_NAME
+    plugin_source.mkdir(parents=True)
+    project_link = tmp_path / "project-root"
+    created = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(project_link), str(real_project)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip("当前 Windows 环境无法创建目录 junction")
+    try:
+        linked_plugin_source = project_link / "plugin" / PLUGIN_NAME
+        assert not (linked_plugin_source.stat().st_file_attributes & 0x400)
+        result = _run_reparse_tree_guard(script_path, linked_plugin_source)
+        assert result.returncode == 23, result.stdout + result.stderr
+        assert "重解析点" in result.stdout + result.stderr
+    finally:
+        if project_link.exists():
+            project_link.rmdir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="回滚 junction 回归仅适用于 Windows")
+@pytest.mark.parametrize("script_path", (INSTALL_PATH, UPDATE_PATH), ids=("install", "update"))
+def test_restore_isolates_live_with_nested_junction_before_validating_tree(
+    tmp_path: Path,
+    script_path: Path,
+) -> None:
+    root = tmp_path / script_path.stem
+    live = root / "live"
+    backup = root / "backup"
+    failed = root / "failed"
+    outside = root / "outside"
+    junction = live / "nested" / "linked"
+    live.mkdir(parents=True)
+    outside.mkdir()
+    junction.parent.mkdir()
+    (live / "new-version.txt").write_text("失败的新版本", encoding="utf-8")
+    sentinel = outside / "sentinel.txt"
+    sentinel.write_text("不得读取或修改", encoding="utf-8")
+    if script_path == INSTALL_PATH:
+        shutil.copytree(PLUGIN_SOURCE, backup)
+    else:
+        backup.mkdir()
+    (backup / "old-version.txt").write_text("应恢复的旧版本", encoding="utf-8")
+
+    created = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip("当前 Windows 环境无法创建目录 junction")
+
+    try:
+        result = _run_restore_function(
+            script_path,
+            live=live,
+            backup=backup,
+            failed=failed,
+            root=root,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (live / "old-version.txt").read_text(encoding="utf-8") == "应恢复的旧版本"
+        assert not (live / "new-version.txt").exists()
+        assert not backup.exists()
+        assert failed.is_dir()
+        assert (failed / "new-version.txt").read_text(encoding="utf-8") == "失败的新版本"
+        moved_junction = failed / "nested" / "linked"
+        assert moved_junction.lstat().st_file_attributes & 0x400
+        assert sentinel.read_text(encoding="utf-8") == "不得读取或修改"
+    finally:
+        for junction_candidate in (failed / "nested" / "linked", junction):
+            if junction_candidate.exists():
+                junction_candidate.rmdir()
+
+
+def test_install_and_update_guard_plugin_source_stage_and_switch_trees() -> None:
+    install = _script_text(INSTALL_PATH)
+    update = _script_text(UPDATE_PATH)
+
+    install_copy = install.index(
+        "Get-ChildItem -LiteralPath $PluginSource -Force | Copy-Item -Destination $stagePath -Recurse -Force"
+    )
+    assert install.rfind("Assert-NoReparseTree -Path $PluginSource", 0, install_copy) >= 0
+    install_stage_guard = install.index("Assert-NoReparseTree -Path $stagePath", install_copy)
+    install_stage_read = install.index("Assert-PluginBundle -PluginRoot $stagePath", install_copy)
+    assert install_copy < install_stage_guard < install_stage_read
+    install_switch = install.index("[System.IO.Directory]::Move($stagePath, $PluginTarget)", install_copy)
+    assert install.rfind("Assert-NoReparseTree -Path $stagePath", install_copy, install_switch) >= 0
+    assert install.rfind("Assert-NoReparseTree -Path $PluginSource", install_copy, install_switch) >= 0
+
+    update_copy = update.index(
+        "Get-ChildItem -LiteralPath $PluginSource -Force | Copy-Item -Destination $pluginStage -Recurse -Force"
+    )
+    assert update.rfind("Assert-NoReparseTree -Path $PluginSource", 0, update_copy) >= 0
+    update_stage_guard = update.index("Assert-NoReparseTree -Path $pluginStage", update_copy)
+    update_stage_read = update.index("$stageManifestBefore = Read-JsonObject", update_copy)
+    assert update_copy < update_stage_guard < update_stage_read
+    switch_start = update.index("function Switch-FixedDirectory")
+    switch_end = update.index("function Restore-FixedDirectory", switch_start)
+    switch_body = update[switch_start:switch_end]
+    first_move = switch_body.index("[System.IO.Directory]::Move($LivePath, $BackupPath)")
+    second_move = switch_body.index("[System.IO.Directory]::Move($StagePath, $LivePath)")
+    assert switch_body.index("Assert-NoReparseTree -Path $LivePath") < first_move
+    assert switch_body.index("Assert-NoReparseTree -Path $StagePath") < first_move
+    assert switch_body.rfind("Assert-NoReparseTree -Path $StagePath", first_move, second_move) >= 0
+    plugin_switch = update.index("Switch-FixedDirectory -LivePath $PluginTarget", update_copy)
+    plugin_switch_end = update.index("$codexAddAttempted", plugin_switch)
+    assert "-RejectReparseTree" in update[plugin_switch:plugin_switch_end]
+
+
 def test_update_uses_official_helpers_and_direct_personal_marketplace_reinstall() -> None:
     update = _script_text(UPDATE_PATH)
 
@@ -549,6 +808,93 @@ def test_default_uninstall_atomically_replaces_existing_receipt(tmp_path: Path) 
     lines = receipt.read_text(encoding="utf-8").splitlines()
     assert lines[0] == "XIANYU-UNINSTALL-RECEIPT-V1"
     assert re.fullmatch(r"[a-f0-9]{64}", lines[1])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_default_uninstall_is_idempotent_while_preserving_user_data(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    runtime_before = _tree_snapshot(sandbox.runtime_root)
+
+    first = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+    second = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "卸载收据" in second.stdout
+    assert not sandbox.plugin_target.exists()
+    _assert_preserved_runtime_data(sandbox, runtime_before)
+    assert sandbox.other_plugin_target.joinpath("keep.txt").read_text(encoding="utf-8") == "保留其他插件"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_default_uninstall_resumes_after_hard_interrupt_during_runtime_cleanup(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    runtime_before = _tree_snapshot(sandbox.runtime_root)
+    fault_root = tmp_path / "faulting-uninstall"
+    helper_target = fault_root / "scripts" / "lifecycle_transaction.ps1"
+    helper_target.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "lifecycle_transaction.ps1", helper_target)
+    fault_script = fault_root / "uninstall.ps1"
+    source = _script_text(UNINSTALL_PATH)
+    cleanup_line = '    Remove-SafeDirectory -Path $runtimeCodePath -Root $env:LOCALAPPDATA -Label "运行代码目录"'
+    cleanup_index = source.rfind(cleanup_line)
+    assert cleanup_index >= 0
+    cleanup_end = cleanup_index + len(cleanup_line)
+    source = (
+        source[:cleanup_end]
+        + "\n"
+        + "    if ($runtimeCodePath -eq $VenvRoot) { [Environment]::Exit(97) }"
+        + source[cleanup_end:]
+    )
+    fault_script.write_text(source, encoding="utf-8-sig")
+
+    interrupted = _run_script(fault_script, [], environment=sandbox.environment)
+
+    assert interrupted.returncode == 97, interrupted.stdout + interrupted.stderr
+    assert not sandbox.plugin_target.exists()
+    assert not sandbox.runtime_root.joinpath("venv").exists()
+    assert sandbox.runtime_root.joinpath("python").is_dir()
+    assert sandbox.runtime_root.joinpath("data", "uninstall-receipt.v1").is_file()
+
+    resumed = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    for removable in ("venv", "python", "downloads", "build"):
+        assert not sandbox.runtime_root.joinpath(removable).exists()
+    _assert_preserved_runtime_data(sandbox, runtime_before)
+    assert sandbox.other_plugin_target.joinpath("keep.txt").read_text(encoding="utf-8") == "保留其他插件"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")
+def test_default_uninstall_recovers_hard_interrupt_before_marketplace_commit(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    runtime_before = _tree_snapshot(sandbox.runtime_root)
+    fault_root = tmp_path / "faulting-marketplace-commit"
+    helper_target = fault_root / "scripts" / "lifecycle_transaction.ps1"
+    helper_target.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts" / "lifecycle_transaction.ps1", helper_target)
+    fault_script = fault_root / "uninstall.ps1"
+    source = _script_text(UNINSTALL_PATH)
+    commit_guard = "    if ($marketplaceChanged -and $marketplaceResult.rollback_token) {"
+    commit_index = source.index(commit_guard)
+    source = source[:commit_index] + "    [Environment]::Exit(97)\n" + source[commit_index:]
+    fault_script.write_text(source, encoding="utf-8-sig")
+
+    interrupted = _run_script(fault_script, [], environment=sandbox.environment)
+
+    assert interrupted.returncode == 97, interrupted.stdout + interrupted.stderr
+    assert not sandbox.plugin_target.exists()
+    assert sandbox.runtime_root.joinpath("venv", "Scripts", "python.exe").is_file()
+    assert sandbox.runtime_root.joinpath("data", "uninstall-receipt.v1").is_file()
+    assert len(tuple(sandbox.marketplace.parent.glob(".xianyu-marketplace-*.rollback"))) == 1
+
+    resumed = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert not tuple(sandbox.marketplace.parent.glob(".xianyu-marketplace-*.rollback"))
+    assert _json_mapping(sandbox.marketplace) == _expected_marketplace_after_uninstall(sandbox.marketplace_before)
+    assert not sandbox.plugin_target.exists()
+    _assert_preserved_runtime_data(sandbox, runtime_before)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="生命周期脚本仅支持 Windows")

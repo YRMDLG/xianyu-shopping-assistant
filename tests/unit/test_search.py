@@ -12,13 +12,17 @@ from xianyu_shopping_assistant.models import StopReason, TaskState
 from xianyu_shopping_assistant.repository import ResearchRepository, ResearchRequest
 from xianyu_shopping_assistant.search import (
     PaginationDecision,
+    SearchContinuityError,
+    SearchPageContinuityProof,
     SearchPaginationState,
     SearchPersistenceError,
     advance_search_pagination,
     canonical_payload_fingerprint,
     commit_search_page_checkpoint,
     parse_search_page,
+    restore_search_continuity_proofs,
     restore_search_pagination_state,
+    validate_search_continuity_page,
 )
 from xianyu_shopping_assistant.storage import initialize_database
 
@@ -740,6 +744,19 @@ def test_two_search_pages_are_atomically_persisted_and_restored(
     assert resumed.next_cursor == "cursor-2"
     assert resumed.stopped is False
     assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 1
+    continuity_proofs = restore_search_continuity_proofs(connection, query_id)
+    assert continuity_proofs == (
+        SearchPageContinuityProof(
+            page_number=1,
+            cursor_in=None,
+            cursor_out="cursor-2",
+            content_fingerprint=first_page.fingerprint,
+            page_number_evidence=None,
+            has_more=True,
+            platform_item_count=3,
+        ),
+    )
+    validate_search_continuity_page(first_page, continuity_proofs[0])
 
     second_page = parse_search_page(
         _network_payload(
@@ -779,6 +796,7 @@ def test_two_search_pages_are_atomically_persisted_and_restored(
     assert connection.execute("SELECT count(*) FROM catalog_item").fetchone()[0] == 3
     assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 3
     assert connection.execute("SELECT count(*) FROM query_item").fetchone()[0] == 3
+
     assert connection.execute("SELECT count(*) FROM research_item").fetchone()[0] == 3
     query = connection.execute(
         """
@@ -816,6 +834,48 @@ def test_two_search_pages_are_atomically_persisted_and_restored(
     assert final_state.stopped is True
     assert final_state.next_cursor is None
     assert final_state.page_count == 2
+
+
+@pytest.mark.parametrize("drift", ["fingerprint", "cursor", "dom_page"])
+def test_search_continuity_proof_rejects_content_cursor_and_dom_page_drift(drift: str) -> None:
+    base_payload = _network_payload(
+        [{"item_id": "item-1", "title": "原始商品", "price_cents": 120000}],
+        cursor="cursor-2",
+        has_more=True,
+        total_count=3,
+    )
+    original = parse_search_page(base_payload, {"current_page": 1}, cursor_in=None)
+    proof = SearchPageContinuityProof(
+        page_number=1,
+        cursor_in=None,
+        cursor_out=original.cursor_out,
+        content_fingerprint=original.fingerprint,
+        page_number_evidence=original.page_number_evidence,
+        has_more=original.has_more,
+        platform_item_count=original.platform_item_count,
+    )
+
+    if drift == "fingerprint":
+        payload = _network_payload(
+            [{"item_id": "item-1", "title": "内容已经漂移", "price_cents": 120000}],
+            cursor="cursor-2",
+            has_more=True,
+            total_count=3,
+        )
+        page = parse_search_page(payload, {"current_page": 1}, cursor_in=None)
+    elif drift == "cursor":
+        payload = _network_payload(
+            [{"item_id": "item-1", "title": "原始商品", "price_cents": 120000}],
+            cursor="changed-cursor",
+            has_more=True,
+            total_count=3,
+        )
+        page = parse_search_page(payload, {"current_page": 1}, cursor_in=None)
+    else:
+        page = parse_search_page(base_payload, {"current_page": 2}, cursor_in=None)
+
+    with pytest.raises(SearchContinuityError):
+        validate_search_continuity_page(page, proof)
 
 
 def test_duplicate_item_persists_selected_snapshot_and_first_position_separately(

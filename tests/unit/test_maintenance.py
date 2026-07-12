@@ -24,6 +24,7 @@ from xianyu_shopping_assistant.platform import PageSession
 from xianyu_shopping_assistant.repository import CleanupResult, JobRecord, ResearchRepository, ResearchRequest
 from xianyu_shopping_assistant.runtime import RuntimeDependencies, create_runtime
 from xianyu_shopping_assistant.safety import NavigationResponse, WorkerLeaseLostError
+from xianyu_shopping_assistant.search import SearchPageContinuityProof
 from xianyu_shopping_assistant.service import AssistantService
 from xianyu_shopping_assistant.session import LoginOpenResult, LoginState
 from xianyu_shopping_assistant.storage import initialize_database
@@ -55,8 +56,9 @@ class NoCallPlatform:
         keyword: str,
         page_number: int,
         cursor: str | None,
+        continuity_proofs: tuple[SearchPageContinuityProof, ...] = (),
     ) -> NavigationResponse[SearchPageCapture]:
-        del keyword, page_number, cursor
+        del keyword, page_number, cursor, continuity_proofs
         raise AssertionError("启动维护不得访问搜索页面")
 
     async def fetch_item_detail(self, *, item_id: str) -> NavigationResponse[ItemDetailCapture]:

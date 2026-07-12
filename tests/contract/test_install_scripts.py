@@ -636,6 +636,70 @@ def test_doctor_reads_real_database_without_file_changes_and_clears_only_risk_ga
     assert job_count == (0,)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="junction 祖先回归仅支持 Windows")
+@pytest.mark.parametrize("linked_root", ("local_app_data", "profile"), ids=("localappdata", "userprofile"))
+def test_doctor_resume_risk_rejects_reparse_ancestor_without_database_changes(
+    tmp_path: Path,
+    linked_root: str,
+) -> None:
+    sandbox = _prepare_isolated_profile(tmp_path)
+    database_path = _prepare_doctor_runtime(sandbox)
+    connection = sqlite3.connect(database_path)
+    timestamp = "2026-07-12T04:00:00Z"
+    connection.execute(
+        """
+        UPDATE risk_state
+        SET paused = 1, reason_code = 'challenge', detected_at = ?,
+            cleared_at = NULL, clear_confirmation = NULL, updated_at = ?
+        WHERE singleton_id = 1
+        """,
+        (timestamp, timestamp),
+    )
+    connection.commit()
+    connection.close()
+
+    target = sandbox.local_app_data if linked_root == "local_app_data" else sandbox.profile
+    junction = sandbox.root / f"linked-{linked_root}"
+    created = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(target)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    if created.returncode != 0:
+        pytest.skip("当前 Windows 环境无法创建目录 junction")
+
+    environment = dict(sandbox.environment)
+    if linked_root == "local_app_data":
+        _set_environment_value(environment, "LOCALAPPDATA", str(junction))
+    else:
+        _set_environment_value(environment, "HOME", str(junction))
+        _set_environment_value(environment, "USERPROFILE", str(junction))
+        _set_environment_value(environment, "HOMEDRIVE", junction.drive or "F:")
+        _set_environment_value(environment, "HOMEPATH", str(junction)[2:] if junction.drive else str(junction))
+
+    try:
+        result = _run_script(
+            DOCTOR_PATH,
+            ["-ResumeRisk", "-Confirm"],
+            environment=environment,
+            timeout=30,
+        )
+
+        assert result.returncode != 0
+        assert "重解析点" in result.stdout + result.stderr
+        verify = sqlite3.connect(database_path)
+        risk = verify.execute("SELECT paused, reason_code, cleared_at, clear_confirmation FROM risk_state").fetchone()
+        verify.close()
+        assert risk == (1, "challenge", None, None)
+    finally:
+        if junction.exists():
+            junction.rmdir()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="诊断脚本仅支持 Windows")
 def test_doctor_refuses_exclusive_maintenance_lock_without_database_changes(tmp_path: Path) -> None:
     assert POWERSHELL is not None

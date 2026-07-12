@@ -22,6 +22,7 @@ _RESERVATION_TTL: Final = timedelta(minutes=5)
 RESEARCH_TRANSPORT_TIMEOUT_SECONDS: Final = 120.0
 _RESERVATION_ID_MAX_LENGTH: Final = 128
 _LOGIN_OPERATION_KIND: Final = "login"
+_STATIC_RESOURCE_OPERATION_KIND: Final = _LOGIN_OPERATION_KIND
 _ACTIVE_PLATFORM_STATES: Final = frozenset(
     {
         TaskState.QUEUED,
@@ -1134,6 +1135,7 @@ class SafetyRepository:
         job_id: str,
         signal: RiskSignal,
         *,
+        operation_id: str,
         expected_job_revision: int,
         worker_fence: WorkerFenceIdentity,
         failure_checkpoint: Callable[[sqlite3.Connection], None] | None = None,
@@ -1142,6 +1144,7 @@ class SafetyRepository:
         """持久暂停不占导航预算的静态资源 403/429，并收敛当前本地检查点。"""
         current_time = _ensure_utc(now)
         _validate_identifier(job_id, "任务 ID")
+        _validate_identifier(operation_id, "静态资源操作 ID")
         _validate_risk_signal(signal)
         if signal.kind not in {RiskKind.HTTP_403, RiskKind.HTTP_429}:
             raise SafetyInputError("静态资源只能提交 403 或 429 风险信号。")
@@ -1157,6 +1160,34 @@ class SafetyRepository:
             ).fetchone()
             if risk is None or job is None:
                 raise SafetyStorageError("静态资源风险缺少持久安全状态。")
+
+            if bool(risk["paused"]):
+                gate = self._connection.execute(
+                    "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+                ).fetchone()
+                if gate is None:
+                    raise SafetyStorageError("静态资源风险缺少平台单飞闸门。")
+                if gate["active_operation_id"] is None:
+                    return
+                if str(gate["active_operation_id"]) != operation_id:
+                    raise SafetyInputError("风险已暂停，当前静态资源操作不再拥有平台单飞槽。")
+                self._assert_active_operation(
+                    operation_id,
+                    _STATIC_RESOURCE_OPERATION_KIND,
+                    ReservationOutcome.PLATFORM_CALLED.value,
+                    job_id=None,
+                )
+                self._release_active_operation(
+                    operation_id,
+                    expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                )
+                return
+            self._assert_active_operation(
+                operation_id,
+                _STATIC_RESOURCE_OPERATION_KIND,
+                ReservationOutcome.PLATFORM_CALLED.value,
+                job_id=None,
+            )
 
             risk_cursor = self._connection.execute(
                 """
@@ -1202,6 +1233,11 @@ class SafetyRepository:
                 else:
                     self._connection.execute("RELEASE SAVEPOINT passive_risk_failure_checkpoint")
 
+            self._release_active_operation(
+                operation_id,
+                expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+            )
+
             placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
             pausable_values = tuple(state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str))
             self._connection.execute(
@@ -1226,6 +1262,72 @@ class SafetyRepository:
         if checkpoint_failed:
             self._process_latch.trip()
             raise SafetyStorageError("静态资源风险暂停已持久化，但图片失败检查点未能同步，当前进程已停止外呼。")
+
+    def begin_static_resource_call(
+        self,
+        operation_id: str,
+        job_id: str,
+        *,
+        expected_job_revision: int,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """原子复检持久安全状态，并占用与平台导航和登录共享的单飞槽。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(operation_id, "静态资源操作 ID")
+        _validate_identifier(job_id, "任务 ID")
+        self._raise_if_process_blocked()
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            self._raise_if_database_paused()
+            quarantine_until = self._quarantine_until()
+            if quarantine_until is not None and current_time < quarantine_until:
+                raise PlatformRecoveryWaitingError(quarantine_until)
+            job = self._connection.execute(
+                "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if (
+                job is None
+                or bool(job["cancel_requested"])
+                or int(job["revision"]) != expected_job_revision
+                or TaskState(str(job["state"])) is not TaskState.ENRICHING
+            ):
+                raise SafetyInputError("静态资源所属任务已变化，禁止发起网络请求。")
+            # 静态图片不消耗导航预算；复用登录形态的无预算槽，使旧版本数据库也能安全单飞。
+            # 若进程在请求中崩溃，worker 会按登录中断保守暂停，绝不会自动清除登录或风险状态。
+            self._acquire_active_operation(
+                operation_id,
+                _STATIC_RESOURCE_OPERATION_KIND,
+                ReservationOutcome.PLATFORM_CALLED.value,
+                job_id=None,
+                acquired_at=current_time,
+                called_at=current_time,
+            )
+
+    def finish_static_resource_call(
+        self,
+        operation_id: str,
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """释放一次静态资源调用；不会修改或清除登录、风险暂停。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(operation_id, "静态资源操作 ID")
+        self._raise_if_process_failed_closed()
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            self._assert_active_operation(
+                operation_id,
+                _STATIC_RESOURCE_OPERATION_KIND,
+                ReservationOutcome.PLATFORM_CALLED.value,
+                job_id=None,
+            )
+            self._release_active_operation(
+                operation_id,
+                expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+            )
 
     def begin_login_call(
         self,

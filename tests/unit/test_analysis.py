@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -13,9 +13,13 @@ import pytest
 from xianyu_shopping_assistant.analysis import (
     AnalysisPersistenceError,
     AnalysisStateError,
+    CandidateAnalysis,
+    EvidenceSource,
+    EvidenceValue,
     ResearchAnalyzer,
     ResearchReport,
     calculate_price_statistics,
+    select_candidate_frontier,
 )
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import ResearchRepository, ResearchRequest
@@ -158,7 +162,7 @@ def test_finalize_computes_market_quartiles_and_persists_stable_ranking(
     assert report.collected_from == COLLECTED_FROM
     assert report.collected_to == COLLECTED_TO
     assert report.cache_reused is False
-    assert report.analysis_version == CURRENT_ANALYSIS_VERSION == 2
+    assert report.analysis_version == CURRENT_ANALYSIS_VERSION == 3
     assert report.price_statistics.sample_size == 9
     _assert_close(report.price_statistics.minimum, 100.0)
     _assert_close(report.price_statistics.q1, 1_000.0)
@@ -233,6 +237,49 @@ def test_anomalously_low_price_is_labeled_and_never_becomes_best_automatically(
     assert winner.item_id != low.item_id
     assert winner.score > low.score
     assert [candidate.item_id for candidate in report.top_candidates].index(low.item_id) > 0
+
+
+def test_frontier_without_structured_preferences_rotates_score_price_and_uncertain_lanes(
+    analysis_context: AnalysisContext,
+) -> None:
+    _finalize(analysis_context.connection, analysis_context.analyzer, analysis_context.job_id, now=NOW)
+    ranked = analysis_context.analyzer.get_ranked_candidates(analysis_context.job_id)
+    assert ranked is not None
+    base = ranked[0]
+
+    def candidate(
+        item_id: str,
+        *,
+        rank: int,
+        score: float,
+        price_cents: int,
+        relevance: str = "relevant",
+    ) -> CandidateAnalysis:
+        evidence = dict(base.evidence)
+        evidence["relevance"] = EvidenceValue(relevance, EvidenceSource.DERIVED)
+        return replace(
+            base,
+            item_id=item_id,
+            price_cents=price_cents,
+            preference_match_ratio=None,
+            score=score,
+            rank_position=rank,
+            evidence=evidence,
+            risk_labels=(),
+        )
+
+    synthetic = (
+        candidate("score-first", rank=1, score=100.0, price_cents=120_000),
+        candidate("score-second", rank=2, score=99.0, price_cents=125_000),
+        candidate("score-third", rank=3, score=98.0, price_cents=130_000),
+        candidate("price-lane", rank=8, score=40.0, price_cents=90_000),
+        candidate("uncertain-lane", rank=9, score=30.0, price_cents=115_000, relevance="uncertain"),
+    )
+
+    frontier = select_candidate_frontier(synthetic, limit=3)
+
+    assert [item.item_id for item in frontier] == ["score-first", "price-lane", "uncertain-lane"]
+    assert len({item.item_id for item in frontier}) == 3
 
 
 def test_fully_matched_preferences_do_not_bypass_low_price_score_cap(tmp_path: Path) -> None:
@@ -437,6 +484,22 @@ def test_structured_preferences_add_deterministic_evidence_and_ranking(tmp_path:
         ("不含 95 新成色说明", "不含原盒和配件。"),
         ("95 新已经丢失", "原盒已经丢失。"),
         ("无 95 新", "无原盒，只有裸机。"),
+        ("未发现任何 95 新证据", "没有发现任何原盒。"),
+        ("不保证没有 95 新争议", "不保证没有原盒。"),
+        ("95 新情况不确定", "是否有原盒不确定。"),
+        ("95 新：有无未知", "原盒情况不确定。"),
+        ("可能有 95 新说明", "不能确认有原盒。"),
+        ("95 新并不存在", "原盒并不存在。"),
+        ("95 新也没有", "原盒也没有。"),
+        ("95 新都没有", "原盒都没有。"),
+        ("95 新已无", "原盒已无。"),
+        ("95 新明确不存在", "原盒明确不存在。"),
+        ("95 新确定没有", "原盒确定没有。"),
+        ("不能保证完全没有 95 新争议", "不能保证完全没有原盒。"),
+        ("不能百分百保证没有 95 新争议", "不能百分百保证没有原盒。"),
+        ("无法完全确认没有 95 新争议", "无法完全确认没有原盒。"),
+        ("可能真的没有 95 新说明", "可能真的没有原盒。"),
+        ("也许确实没有 95 新说明", "也许确实没有原盒。"),
     ],
 )
 def test_negated_structured_preferences_are_traceable_mismatches(
@@ -477,6 +540,48 @@ def test_negated_structured_preferences_are_traceable_mismatches(
         assert "preference_mismatch" in candidate.risk_labels
         assert "condition_preference_mismatch" in candidate.risk_labels
         assert "include_preference_mismatch" in candidate.risk_labels
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "不是没有原盒，包装仍在。",
+        "原盒明确存在，包装仍在。",
+        "原盒确定有，包装仍在。",
+        "原盒保证在，包装仍在。",
+        "原盒没有丢失，包装仍在。",
+        "原盒没有缺失，包装仍在。",
+    ],
+)
+def test_explicit_structured_preference_is_treated_as_present(
+    tmp_path: Path,
+    description: str,
+) -> None:
+    connection = initialize_database(tmp_path / "double-negated-preference-analysis.sqlite3")
+    repository = ResearchRepository(connection)
+    request = ResearchRequest(
+        original_keyword="小米7sPRO12+256",
+        alias_keyword="小米 7S Pro 12+256",
+        include_terms=("原盒",),
+    )
+    job_id = _seed_market(connection, repository, request=request)
+    try:
+        connection.execute(
+            """
+            UPDATE item_detail SET description = ?
+            WHERE job_id = ? AND item_id = 'item-balanced'
+            """,
+            (description, job_id),
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+
+        assert candidate.evidence["preference_include_matches"].value == ["原盒"]
+        assert candidate.evidence["preference_match_ratio"].value == 1.0
     finally:
         connection.close()
 

@@ -41,6 +41,7 @@ from xianyu_shopping_assistant.safety import (
     SafetyRepository,
     classify_risk,
 )
+from xianyu_shopping_assistant.search import SearchContinuityError, SearchPageContinuityProof
 from xianyu_shopping_assistant.service import AssistantService
 from xianyu_shopping_assistant.session import LoginOpenResult, LoginState
 from xianyu_shopping_assistant.storage import initialize_database
@@ -64,7 +65,7 @@ type Scenario = dict[str, object]
 
 @dataclass(frozen=True, slots=True)
 class PlatformCall:
-    kind: Literal["search", "detail", "seller"]
+    kind: Literal["search", "search_recovery", "detail", "seller"]
     keyword: str | None = None
     page_number: int | None = None
     cursor: str | None = None
@@ -174,29 +175,53 @@ class ScenarioPlatform:
         keyword: str,
         page_number: int,
         cursor: str | None,
+        continuity_proofs: tuple[SearchPageContinuityProof, ...] = (),
     ) -> NavigationResponse[SearchPageCapture]:
-        key = (keyword, page_number, cursor)
-        if page_number > 1 and (
-            self._search_keyword != keyword
-            or self._search_page_number != page_number - 1
-            or self._search_cursor != cursor
-        ):
-            raise RuntimeError("模拟生产平台分页上下文丢失")
+        direct_continuation = page_number == 1
+        if page_number > 1:
+            direct_continuation = (
+                self._search_keyword == keyword
+                and self._search_page_number == page_number - 1
+                and self._search_cursor == cursor
+            )
+        continuity_page_number: int | None = None
+        if page_number > 1 and not direct_continuation:
+            if len(continuity_proofs) != page_number - 1 or continuity_proofs[-1].cursor_out != cursor:
+                raise SearchContinuityError("模拟生产平台缺少完整连续性证明")
+            if (
+                self._search_keyword == keyword
+                and 1 <= self._search_page_number < len(continuity_proofs)
+                and self._search_cursor == continuity_proofs[self._search_page_number - 1].cursor_out
+            ):
+                proof = continuity_proofs[self._search_page_number]
+            else:
+                proof = continuity_proofs[0]
+            key = (keyword, proof.page_number, proof.cursor_in)
+            continuity_page_number = proof.page_number
+        else:
+            key = (keyword, page_number, cursor)
         self.calls.append(
             PlatformCall(
-                kind="search",
+                kind="search_recovery" if continuity_page_number is not None else "search",
                 keyword=keyword,
-                page_number=page_number,
-                cursor=cursor,
+                page_number=key[1],
+                cursor=key[2],
             )
         )
         capture, evidence = self.search_pages[key]
         await _yield_platform()
         if classify_risk(evidence) is None:
             self._search_keyword = keyword
-            self._search_page_number = page_number
+            self._search_page_number = key[1]
             self._search_cursor = self._next_search_cursors[key]
-        return NavigationResponse(value=capture, evidence=evidence)
+        return NavigationResponse(
+            value=SearchPageCapture(
+                network_payload=capture.network_payload,
+                dom_payload=capture.dom_payload,
+                continuity_page_number=continuity_page_number,
+            ),
+            evidence=evidence,
+        )
 
     async def fetch_item_detail(self, *, item_id: str) -> NavigationResponse[ItemDetailCapture]:
         self.calls.append(PlatformCall(kind="detail", item_id=item_id))
@@ -719,7 +744,7 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
 
 
 @pytest.mark.asyncio
-async def test_mid_query_process_restart_marks_partial_without_replaying_first_page(
+async def test_mid_query_process_restart_revalidates_each_committed_page_then_continues_without_recollecting(
     tmp_path: Path,
     research_scenarios: dict[str, Scenario],
 ) -> None:
@@ -729,35 +754,72 @@ async def test_mid_query_process_restart_marks_partial_without_replaying_first_p
         job_id = await harness.start(_json_mapping(_object(scenario.get("request"), "market.request")))
         await harness.step()
         await harness.step()
+        await harness.step()
         first_call = PlatformCall(kind="search", keyword=ORIGINAL_KEYWORD, page_number=1)
-        assert harness.platform.calls == [first_call]
+        second_call = PlatformCall(
+            kind="search",
+            keyword=ORIGINAL_KEYWORD,
+            page_number=2,
+            cursor="market-original-page-2",
+        )
+        assert harness.platform.calls == [first_call, second_call]
 
         harness.crash_and_reopen_worker("mid-query-worker-b")
         await harness.step()
-        assert harness.platform.calls == [first_call]
-        assert _called_budget_count(harness.worker_connection) == 2
+        first_recovery = PlatformCall(
+            kind="search_recovery",
+            keyword=ORIGINAL_KEYWORD,
+            page_number=1,
+        )
+        assert harness.platform.calls == [first_call, second_call, first_recovery]
+        assert _called_budget_count(harness.worker_connection) == 3
         original_query = harness.worker_connection.execute(
             """
-            SELECT state, page_count, stop_reason FROM query_variant
+            SELECT state, page_count, raw_item_count, stop_reason FROM query_variant
             WHERE job_id = ? AND position = 1
             """,
             (job_id,),
         ).fetchone()
         assert original_query is not None
-        assert tuple(original_query) == ("partial", 1, "fetch_error")
-        failed_attempt = harness.worker_connection.execute(
-            """
-            SELECT outcome, platform_called_at FROM budget_event
-            WHERE job_id = ? AND outcome = 'failed'
-            """,
+        assert tuple(original_query) == ("collecting", 2, 6, None)
+        assert _sql_count(harness.worker_connection, "search_page", job_id) == 2
+        assert _sql_count(harness.worker_connection, "query_item", job_id) == 6
+        assert (
+            harness.worker_connection.execute(
+                "SELECT outcome FROM budget_event WHERE job_id = ? ORDER BY budget_event_id DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()[0]
+            == "completed"
+        )
+
+        await harness.step()
+        second_recovery = PlatformCall(
+            kind="search_recovery",
+            keyword=ORIGINAL_KEYWORD,
+            page_number=2,
+            cursor="market-original-page-2",
+        )
+        assert harness.platform.calls == [first_call, second_call, first_recovery, second_recovery]
+        assert _called_budget_count(harness.worker_connection) == 4
+        assert _sql_count(harness.worker_connection, "search_page", job_id) == 2
+        assert _sql_count(harness.worker_connection, "query_item", job_id) == 6
+        unchanged_counts = harness.worker_connection.execute(
+            "SELECT page_count, raw_item_count FROM query_variant WHERE job_id = ? AND position = 1",
             (job_id,),
         ).fetchone()
-        assert failed_attempt is not None and failed_attempt["platform_called_at"] is not None
+        assert unchanged_counts is not None and tuple(unchanged_counts) == (2, 6)
 
         await harness.drive_to_scored_shortlist()
         search_calls = [call for call in harness.platform.calls if call.kind == "search"]
         assert search_calls == [
             first_call,
+            second_call,
+            PlatformCall(
+                kind="search",
+                keyword=ORIGINAL_KEYWORD,
+                page_number=3,
+                cursor="market-original-page-3",
+            ),
             PlatformCall(kind="search", keyword=ALIAS_KEYWORD, page_number=1),
             PlatformCall(
                 kind="search",
@@ -766,7 +828,19 @@ async def test_mid_query_process_restart_marks_partial_without_replaying_first_p
                 cursor="market-alias-page-2",
             ),
         ]
+        assert [call for call in harness.platform.calls if call.kind == "search_recovery"] == [
+            first_recovery,
+            second_recovery,
+        ]
         assert sum(call == first_call for call in search_calls) == 1
+        assert sum(call == second_call for call in search_calls) == 1
+        assert (
+            harness.worker_connection.execute(
+                "SELECT count(*) FROM budget_event WHERE job_id = ? AND navigation_kind = 'search'",
+                (job_id,),
+            ).fetchone()[0]
+            == len(search_calls) + 2
+        )
         alias_query = harness.worker_connection.execute(
             """
             SELECT state, page_count, stop_reason FROM query_variant
@@ -775,11 +849,131 @@ async def test_mid_query_process_restart_marks_partial_without_replaying_first_p
             (job_id,),
         ).fetchone()
         assert alias_query is not None and tuple(alias_query) == ("completed", 2, "natural_end")
+        original_query = harness.worker_connection.execute(
+            """
+            SELECT state, page_count, stop_reason FROM query_variant
+            WHERE job_id = ? AND position = 1
+            """,
+            (job_id,),
+        ).fetchone()
+        assert original_query is not None and tuple(original_query) == ("partial", 3, "natural_end")
 
         await harness.submit_ranked_shortlist(include_images=False)
         terminal = await harness.drive_to_terminal()
         assert terminal.state is TaskState.PARTIAL
         assert terminal.coverage_state == "partial"
+    finally:
+        await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_query_restart_with_drifted_recovery_page_marks_continuity_partial(
+    tmp_path: Path,
+    research_scenarios: dict[str, Scenario],
+) -> None:
+    scenario = research_scenarios["market"]
+    harness = E2EHarness(tmp_path, scenario)
+    try:
+        job_id = await harness.start(_json_mapping(_object(scenario.get("request"), "market.request")))
+        await harness.step()
+        await harness.step()
+        harness.crash_and_reopen_worker("drifted-recovery-worker")
+
+        original_key = (ORIGINAL_KEYWORD, 1, None)
+        alias_key = (ALIAS_KEYWORD, 1, None)
+        _, original_evidence = harness.platform.search_pages[original_key]
+        drifted_capture, _ = harness.platform.search_pages[alias_key]
+        harness.platform.search_pages[original_key] = (drifted_capture, original_evidence)
+
+        await harness.step()
+
+        query = harness.worker_connection.execute(
+            """
+            SELECT state, coverage_state, page_count, stop_reason
+            FROM query_variant WHERE job_id = ? AND position = 1
+            """,
+            (job_id,),
+        ).fetchone()
+        job = harness.job()
+        assert query is not None and tuple(query) == ("partial", "partial", 1, "parse_error")
+        assert job.coverage_state == "partial"
+        assert "跨进程搜索连续性证明校验失败" in (job.coverage_conclusion or "")
+        assert _sql_count(harness.worker_connection, "search_page", job_id) == 1
+        assert _sql_count(harness.worker_connection, "query_item", job_id) == 3
+        assert [call.kind for call in harness.platform.calls] == ["search", "search_recovery"]
+        failed = harness.worker_connection.execute(
+            """
+            SELECT outcome, platform_called_at FROM budget_event
+            WHERE job_id = ? ORDER BY budget_event_id DESC LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+        assert failed is not None and failed["outcome"] == "failed" and failed["platform_called_at"] is not None
+
+        await harness.step()
+        assert harness.platform.calls[-1] == PlatformCall(kind="search", keyword=ALIAS_KEYWORD, page_number=1)
+        assert len([call for call in harness.platform.calls if call.kind == "search_recovery"]) == 1
+        unchanged = harness.worker_connection.execute(
+            "SELECT state, page_count, stop_reason FROM query_variant WHERE job_id = ? AND position = 1",
+            (job_id,),
+        ).fetchone()
+        assert unchanged is not None and tuple(unchanged) == ("partial", 1, "parse_error")
+    finally:
+        await harness.close()
+
+
+@pytest.mark.parametrize(
+    "risk_evidence",
+    [
+        ResponseEvidence(http_status=403),
+        ResponseEvidence(http_status=429),
+        ResponseEvidence(visible_challenge=ChallengeMarker.BAXIA_DIALOG),
+    ],
+    ids=("http-403", "http-429", "visible-challenge"),
+)
+@pytest.mark.asyncio
+async def test_risk_during_search_recovery_persists_pause_and_prevents_later_calls(
+    tmp_path: Path,
+    research_scenarios: dict[str, Scenario],
+    risk_evidence: ResponseEvidence,
+) -> None:
+    scenario = research_scenarios["market"]
+    harness = E2EHarness(tmp_path, scenario)
+    try:
+        job_id = await harness.start(_json_mapping(_object(scenario.get("request"), "market.request")))
+        await harness.step()
+        await harness.step()
+        harness.crash_and_reopen_worker("risk-recovery-worker")
+
+        key = (ORIGINAL_KEYWORD, 1, None)
+        capture, _ = harness.platform.search_pages[key]
+        harness.platform.search_pages[key] = (capture, risk_evidence)
+        await harness.step()
+
+        paused = harness.job()
+        assert paused.state is TaskState.PAUSED_RISK
+        assert paused.blocked_from_state is TaskState.COLLECTING_SEARCH
+        query = harness.worker_connection.execute(
+            """
+            SELECT state, page_count, raw_item_count, stop_reason
+            FROM query_variant WHERE job_id = ? AND position = 1
+            """,
+            (job_id,),
+        ).fetchone()
+        assert query is not None and tuple(query) == ("partial", 1, 3, "fetch_error")
+        assert _sql_count(harness.worker_connection, "search_page", job_id) == 1
+        assert _sql_count(harness.worker_connection, "query_item", job_id) == 3
+        assert (
+            harness.worker_connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()[0] == 1
+        )
+        calls_after_pause = tuple(harness.platform.calls)
+
+        await harness.step()
+        assert tuple(harness.platform.calls) == calls_after_pause
+        harness.crash_and_reopen_worker("risk-recovery-worker-b")
+        await harness.step()
+        assert tuple(harness.platform.calls) == calls_after_pause
+        assert [call.kind for call in calls_after_pause] == ["search", "search_recovery"]
     finally:
         await harness.close()
 
@@ -1166,7 +1360,7 @@ def _assert_query_summaries(report: Mapping[str, JsonValue], expected: Mapping[s
 
 
 def _sql_count(connection: sqlite3.Connection, table: str, job_id: str) -> int:
-    allowed = {"search_page", "research_item", "detail_attempt", "item_detail"}
+    allowed = {"search_page", "query_item", "research_item", "detail_attempt", "item_detail"}
     assert table in allowed
     if table == "search_page":
         row = connection.execute(

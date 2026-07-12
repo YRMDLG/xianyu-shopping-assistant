@@ -99,7 +99,7 @@ paths:
                 requirement:
                   type: string
                   maxLength: 1000
-                  description: 用户的购买偏好摘要，仅用于本地筛选和报告
+                  description: 仅作为有界调查前沿内的人工语义核对摘要和最终报告证据，不参与完整候选集自动资格或排序
                 min_price:
                   type: [number, "null"]
                   minimum: 0
@@ -156,7 +156,7 @@ paths:
     post:
       tags: [research]
       operationId: xianyu_get_research_progress
-      summary: 获取持久研究任务的阶段、覆盖和采集计数
+      summary: 获取持久研究任务的阶段、计数和已提交短名单
       requestBody:
         required: true
         content:
@@ -250,7 +250,7 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_list_candidates
-      summary: 按稳定游标分页读取完整紧凑候选数据集
+      summary: 分页读取完整紧凑候选或生成本地有界多样前沿
       requestBody:
         required: true
         content:
@@ -269,23 +269,23 @@ paths:
                   minLength: 1
                   maxLength: 512
                   pattern: "^[A-Za-z0-9_-]{1,512}$"
-                  description: 服务端生成的不透明稳定分页游标
+                  description: 服务端生成的不透明稳定分页游标；frontier 模式必须为 null
                 limit:
                   type: integer
                   minimum: 1
                   maximum: 50
                   default: 50
-                  description: 本页最多返回 50 个候选，不限制数据集总量
+                  description: 普通分页最多返回 50 个；frontier 模式最多返回 20 个
                 relevance:
                   type: string
                   enum: [all, relevant, uncertain, excluded]
                   default: all
-                  description: 按本地可解释相关性分类过滤
+                  description: 按本地可解释相关性分类过滤；frontier 模式不接受 excluded
                 order_by:
                   type: string
-                  enum: [stable, score_desc, price_asc, price_desc]
+                  enum: [stable, score_desc, price_asc, price_desc, frontier]
                   default: stable
-                  description: 使用固定允许值控制本地排序
+                  description: frontier 仅在 awaiting_shortlist、completed 或 partial 且当前分析快照有效时可读，否则返回可重试的 analysis_not_ready；有效时在完整已评分集合上先按价格审查和结构化条件满足度分层，再归并总分、正常价格及不确定候选；它不是自由文本语义全覆盖
       responses:
         "200":
           description: 候选分页
@@ -487,7 +487,7 @@ paths:
                 include_excluded:
                   type: boolean
                   default: true
-                  description: 是否包含被初筛明确排除的原始列表项
+                  description: 是否包含由列表或详情证据明确排除的原始列表项
       responses:
         "200":
           description: 固定导出目录中的文件信息
@@ -721,17 +721,45 @@ components:
         uncertain_items: {type: integer, minimum: 0}
         excluded_items: {type: integer, minimum: 0}
         details_attempted: {type: integer, minimum: 0}
-        details_succeeded: {type: integer, minimum: 0}
-        scored_items: {type: integer, minimum: 0}
+        details_succeeded:
+          type: integer
+          minimum: 0
+          description: 成功落盘的详情数，包含随后因详情证据转为排除的商品
+        scored_items:
+          type: integer
+          minimum: 0
+          description: 详情成功且最终仍为相关或不确定、已进入本地评分的商品数
         sellers_attempted: {type: integer, minimum: 0}
         sellers_succeeded: {type: integer, minimum: 0}
         images_attempted: {type: integer, minimum: 0}
         images_succeeded: {type: integer, minimum: 0}
 
+    EnrichmentStatus:
+      type: string
+      enum: [not_requested, pending, collecting, succeeded, failed, skipped]
+
+    CandidateEnrichment:
+      type: object
+      additionalProperties: false
+      required:
+        - candidate_id
+        - rank
+        - seller_requested
+        - image_requested
+        - seller_status
+        - image_status
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        rank: {type: integer, minimum: 1, maximum: 20}
+        seller_requested: {type: boolean}
+        image_requested: {type: boolean}
+        seller_status: {$ref: "#/components/schemas/EnrichmentStatus"}
+        image_status: {$ref: "#/components/schemas/EnrichmentStatus"}
+
     ResearchProgress:
       type: object
       additionalProperties: false
-      required: [job_id, state, revision, cache_reused, created_at, updated_at, queries, counts]
+      required: [job_id, state, revision, cache_reused, created_at, updated_at, queries, counts, shortlist]
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
         state: {$ref: "#/components/schemas/TaskState"}
@@ -761,6 +789,12 @@ components:
             $ref: "#/components/schemas/QueryProgress"
         counts:
           $ref: "#/components/schemas/ResearchCounts"
+        shortlist:
+          type: array
+          maxItems: 20
+          description: 当前任务按提交顺序持久化的调查短名单；未提交时为空
+          items:
+            $ref: "#/components/schemas/CandidateEnrichment"
 
     ResearchJobPage:
       type: object
@@ -869,11 +903,14 @@ components:
             $ref: "#/components/schemas/CandidateSummary"
         next_cursor:
           type: [string, "null"]
+          description: 普通分页的下一页游标；frontier 为不可翻页投影，始终返回 null
         has_more:
           type: boolean
+          description: 是否仍有未包含的数据；frontier 为 true 时表示完整筛选集大于有界前沿，不提供后续游标
         total:
           type: integer
           minimum: 0
+          description: 与 relevance 过滤后完整本地候选集同口径的总数，包含排除项和详情失败项
 
     SellerSnapshot:
       type: object

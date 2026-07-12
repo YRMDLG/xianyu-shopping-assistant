@@ -13,13 +13,15 @@ from urllib.parse import urlsplit
 from xianyu_shopping_assistant.details import (
     DetailParseError,
     ParsedItemDetail,
+    classify_item_detail_exclusion,
     classify_search_item,
     parse_item_detail,
 )
-from xianyu_shopping_assistant.models import TaskState
+from xianyu_shopping_assistant.models import StopReason, TaskState
 from xianyu_shopping_assistant.repository import (
     JobRecord,
     QueryCheckpoint,
+    RepositoryError,
     ResearchRepository,
     ResearchRequest,
 )
@@ -34,13 +36,18 @@ from xianyu_shopping_assistant.safety import (
     RiskPausedError,
     SafetyInputError,
     SafetyRepository,
+    classify_risk,
 )
 from xianyu_shopping_assistant.search import (
     ParsedSearchItem,
     ParsedSearchPage,
+    SearchContinuityError,
+    SearchPageContinuityProof,
     apply_search_page_checkpoint,
     parse_search_page,
+    restore_search_continuity_proofs,
     restore_search_pagination_state,
+    validate_search_continuity_page,
 )
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
@@ -77,6 +84,7 @@ class SearchPageCapture:
 
     network_payload: object | None
     dom_payload: object | None
+    continuity_page_number: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +104,7 @@ class CollectorPlatform(Protocol):
         keyword: str,
         page_number: int,
         cursor: str | None,
+        continuity_proofs: tuple[SearchPageContinuityProof, ...] = (),
     ) -> NavigationResponse[SearchPageCapture]: ...
 
     async def fetch_item_detail(
@@ -109,6 +118,12 @@ class CollectorPlatform(Protocol):
 class _DetailCollectionResult:
     detail: ParsedItemDetail | None
     error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SearchCollectionResult:
+    page: ParsedSearchPage | None
+    continuity_proof: SearchPageContinuityProof | None = None
 
 
 class ResearchCollector:
@@ -172,8 +187,10 @@ class ResearchCollector:
             return
 
         pagination = restore_search_pagination_state(self._connection, query.query_id)
+        continuity_proofs = restore_search_continuity_proofs(self._connection, query.query_id)
         page_number = pagination.page_count + 1
         cursor = None if pagination.page_count == 0 else pagination.next_cursor
+        continuity_failure = False
         attempt_number = (
             int(
                 self._connection.execute(
@@ -185,27 +202,67 @@ class ResearchCollector:
         )
         operation_key = f"search-{job.job_id}-{query.query_id}-{page_number}-{attempt_number}"
 
-        async def fetch_and_parse() -> NavigationResponse[ParsedSearchPage]:
-            response = await self._platform.fetch_search_page(
-                keyword=query.keyword,
-                page_number=page_number,
-                cursor=cursor,
-            )
+        async def fetch_and_parse() -> NavigationResponse[_SearchCollectionResult]:
+            nonlocal continuity_failure
+            try:
+                response = await self._platform.fetch_search_page(
+                    keyword=query.keyword,
+                    page_number=page_number,
+                    cursor=cursor,
+                    continuity_proofs=continuity_proofs,
+                )
+            except SearchContinuityError:
+                continuity_failure = True
+                raise
+            if classify_risk(response.evidence) is not None:
+                return NavigationResponse(
+                    value=_SearchCollectionResult(page=None, continuity_proof=None),
+                    evidence=response.evidence,
+                )
+            recovery_page_number = response.value.continuity_page_number
+            recovery_proof: SearchPageContinuityProof | None = None
+            parse_cursor = cursor
+            if recovery_page_number is not None:
+                if not 1 <= recovery_page_number <= len(continuity_proofs):
+                    continuity_failure = True
+                    raise SearchContinuityError("平台返回了未持久化的恢复页码。")
+                recovery_proof = continuity_proofs[recovery_page_number - 1]
+                parse_cursor = recovery_proof.cursor_in
             parsed = parse_search_page(
                 response.value.network_payload,
                 response.value.dom_payload,
-                cursor_in=cursor,
+                cursor_in=parse_cursor,
             )
-            return NavigationResponse(value=parsed, evidence=response.evidence)
+            if recovery_proof is not None and classify_risk(response.evidence) is None:
+                try:
+                    validate_search_continuity_page(parsed, recovery_proof)
+                except SearchContinuityError:
+                    continuity_failure = True
+                    raise
+            result = _SearchCollectionResult(
+                page=None if recovery_proof is not None else parsed,
+                continuity_proof=recovery_proof,
+            )
+            return NavigationResponse(value=result, evidence=response.evidence)
 
-        def commit_page(connection: sqlite3.Connection, page: ParsedSearchPage) -> None:
+        def commit_page(connection: sqlite3.Connection, result: _SearchCollectionResult) -> None:
+            if result.continuity_proof is not None:
+                _commit_search_continuity_checkpoint(
+                    connection,
+                    job=job,
+                    query=query,
+                    proof=result.continuity_proof,
+                )
+                return
+            if result.page is None:
+                raise CollectorPersistenceError("搜索导航既没有新页面，也没有连续性恢复证明。")
             apply_search_page_checkpoint(
                 connection,
                 job_id=job.job_id,
                 query_id=query.query_id,
                 expected_job_revision=job.revision,
                 expected_query_revision=query.revision,
-                page=page,
+                page=result.page,
                 observed_at=_ensure_utc(self._clock()),
             )
 
@@ -228,6 +285,7 @@ class ResearchCollector:
                     job=job,
                     query=query,
                     observed_at=_ensure_utc(self._clock()),
+                    continuity_failure=continuity_failure,
                 ),
                 cancelled_checkpoint=lambda connection, budget_event_id: _commit_search_cancelled(
                     connection,
@@ -239,7 +297,10 @@ class ResearchCollector:
             ),
             job_id=job.job_id,
             operation_key=operation_key,
-            failure_checkpoint_is_settled=lambda: self._search_failure_is_settled(query),
+            failure_checkpoint_is_settled=lambda: self._search_failure_is_settled(
+                query,
+                continuity_failure=continuity_failure,
+            ),
             cancellation_checkpoint_is_settled=lambda: self._search_cancellation_is_settled(query),
         )
 
@@ -577,15 +638,21 @@ class ResearchCollector:
             and gate["active_operation_id"] is None
         )
 
-    def _search_failure_is_settled(self, query: QueryCheckpoint) -> bool:
+    def _search_failure_is_settled(
+        self,
+        query: QueryCheckpoint,
+        *,
+        continuity_failure: bool,
+    ) -> bool:
         row = self._connection.execute(
             "SELECT state, stop_reason, revision FROM query_variant WHERE query_id = ? AND job_id = ?",
             (query.query_id, query.job_id),
         ).fetchone()
+        expected_reason = StopReason.PARSE_ERROR if continuity_failure else StopReason.FETCH_ERROR
         return bool(
             row is not None
             and str(row["state"]) == "partial"
-            and str(row["stop_reason"]) == "fetch_error"
+            and str(row["stop_reason"]) == expected_reason.value
             and int(row["revision"]) == query.revision + 1
         )
 
@@ -672,6 +739,7 @@ class ResearchCollector:
             )
             if pending:
                 raise CollectorStateError("仍有相关或不确定商品等待详情，禁止结束详情阶段。")
+            _refresh_query_relevant_counts(self._connection, job.job_id)
             failed = int(
                 self._connection.execute(
                     "SELECT count(*) FROM research_item WHERE job_id = ? AND detail_status = 'failed'",
@@ -744,6 +812,38 @@ def _classification_rows(connection: sqlite3.Connection, job_id: str) -> tuple[s
     return tuple(rows)
 
 
+def _commit_search_continuity_checkpoint(
+    connection: sqlite3.Connection,
+    *,
+    job: JobRecord,
+    query: QueryCheckpoint,
+    proof: SearchPageContinuityProof,
+) -> None:
+    """校验恢复证明仍属于当前版本，但不重复累计已提交搜索页。"""
+    stored_job = connection.execute(
+        "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
+        (job.job_id,),
+    ).fetchone()
+    stored_query = connection.execute(
+        "SELECT job_id, state, revision FROM query_variant WHERE query_id = ?",
+        (query.query_id,),
+    ).fetchone()
+    if (
+        stored_job is None
+        or str(stored_job["state"]) != TaskState.COLLECTING_SEARCH.value
+        or int(stored_job["revision"]) != job.revision
+        or bool(stored_job["cancel_requested"])
+        or stored_query is None
+        or str(stored_query["job_id"]) != job.job_id
+        or str(stored_query["state"]) not in {"pending", "collecting"}
+        or int(stored_query["revision"]) != query.revision
+    ):
+        raise CollectorPersistenceError("搜索连续性恢复时任务或关键词检查点已经变化。")
+    proofs = restore_search_continuity_proofs(connection, query.query_id)
+    if proof.page_number > len(proofs) or proofs[proof.page_number - 1] != proof:
+        raise CollectorPersistenceError("搜索连续性恢复证明与当前数据库检查点不一致。")
+
+
 def _commit_search_failure(
     connection: sqlite3.Connection,
     *,
@@ -751,6 +851,7 @@ def _commit_search_failure(
     job: JobRecord,
     query: QueryCheckpoint,
     observed_at: datetime,
+    continuity_failure: bool = False,
 ) -> None:
     event = connection.execute(
         "SELECT job_id, navigation_kind, outcome FROM budget_event WHERE budget_event_id = ?",
@@ -797,27 +898,33 @@ def _commit_search_failure(
     if str(stored_query["state"]) not in {"pending", "collecting"} or int(stored_query["revision"]) != query.revision:
         raise CollectorPersistenceError("搜索失败事件与关键词检查点不一致。")
     timestamp = _format_time(observed_at)
+    stop_reason = StopReason.PARSE_ERROR if continuity_failure else StopReason.FETCH_ERROR
     query_cursor = connection.execute(
         """
         UPDATE query_variant
-        SET state = 'partial', coverage_state = 'partial', stop_reason = 'fetch_error',
+        SET state = 'partial', coverage_state = 'partial', stop_reason = ?,
             started_at = COALESCE(started_at, ?), finished_at = ?, revision = revision + 1
         WHERE query_id = ? AND job_id = ? AND revision = ?
           AND state IN ('pending', 'collecting')
         """,
-        (timestamp, timestamp, query.query_id, job.job_id, query.revision),
+        (stop_reason.value, timestamp, timestamp, query.query_id, job.job_id, query.revision),
     )
     if job_is_active:
+        coverage_conclusion = (
+            "至少一个关键词的跨进程搜索连续性证明校验失败，当前结果仅为部分覆盖。"
+            if continuity_failure
+            else "至少一个关键词平台访问失败，当前结果仅为部分覆盖。"
+        )
         job_cursor = connection.execute(
             """
             UPDATE research_job
             SET coverage_state = 'partial',
-                coverage_conclusion = '至少一个关键词平台访问失败，当前结果仅为部分覆盖。',
+                coverage_conclusion = ?,
                 updated_at = ?, revision = revision + 1
             WHERE job_id = ? AND state = 'collecting_search' AND revision = ?
               AND cancel_requested = 0
             """,
-            (timestamp, job.job_id, job.revision),
+            (coverage_conclusion, timestamp, job.job_id, job.revision),
         )
         job_updated = job_cursor.rowcount == 1
     else:
@@ -1043,15 +1150,91 @@ def _commit_detail_result(
             """,
             (int(detail_id), job.job_id, item_id, position, image_url, host.lower(), timestamp),
         )
-    connection.execute(
-        "UPDATE research_item SET detail_status = 'succeeded', last_seen_at = max(last_seen_at, ?) WHERE job_id = ? AND item_id = ?",
-        (timestamp, job.job_id, item_id),
+    try:
+        request = ResearchRepository(connection).get_research_request(job.job_id)
+    except RepositoryError as error:
+        raise CollectorPersistenceError("详情提交时研究条件无法通过完整性校验。") from error
+    exclusion = classify_item_detail_exclusion(
+        detail,
+        target_model=request.original_keyword,
+        exclude_terms=request.exclude_terms,
     )
+    if exclusion is None:
+        item_cursor = connection.execute(
+            """
+            UPDATE research_item
+            SET detail_status = 'succeeded', last_seen_at = max(last_seen_at, ?)
+            WHERE job_id = ? AND item_id = ? AND relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'pending'
+            """,
+            (timestamp, job.job_id, item_id),
+        )
+    else:
+        item_cursor = connection.execute(
+            """
+            UPDATE research_item
+            SET relevance = 'excluded', exclusion_reason = ?, detail_status = 'succeeded',
+                last_seen_at = max(last_seen_at, ?)
+            WHERE job_id = ? AND item_id = ? AND relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'pending'
+            """,
+            (exclusion.exclusion_reason, timestamp, job.job_id, item_id),
+        )
+    if item_cursor.rowcount != 1:
+        raise CollectorPersistenceError("详情提交时候选分类或状态已变化。")
+    if exclusion is not None:
+        _refresh_query_relevant_counts(connection, job.job_id, item_id=item_id)
     connection.execute(
         "UPDATE catalog_item SET last_seen_at = max(last_seen_at, ?) WHERE item_id = ?",
         (timestamp, item_id),
     )
     _bump_detail_job(connection, job, observed_at)
+
+
+def _refresh_query_relevant_counts(
+    connection: sqlite3.Connection,
+    job_id: str,
+    *,
+    item_id: str | None = None,
+) -> None:
+    parameters: tuple[object, ...] = (job_id,)
+    scope = ""
+    if item_id is not None:
+        scope = """
+          AND EXISTS (
+                SELECT 1 FROM query_item changed
+                WHERE changed.query_id = query.query_id
+                  AND changed.job_id = query.job_id AND changed.item_id = ?
+              )
+        """
+        parameters = (job_id, item_id)
+    query_rows = connection.execute(
+        f"""
+        SELECT query.query_id, query.revision, query.relevant_item_count,
+               count(CASE WHEN item.relevance = 'relevant' THEN 1 END) AS final_relevant_count
+        FROM query_variant query
+        LEFT JOIN query_item relation ON relation.query_id = query.query_id
+        LEFT JOIN research_item item
+          ON item.job_id = relation.job_id AND item.item_id = relation.item_id
+        WHERE query.job_id = ? {scope}
+        GROUP BY query.query_id, query.revision, query.relevant_item_count
+        """,
+        parameters,
+    ).fetchall()
+    for query_row in query_rows:
+        final_count = int(query_row["final_relevant_count"])
+        if final_count == int(query_row["relevant_item_count"]):
+            continue
+        query_cursor = connection.execute(
+            """
+            UPDATE query_variant
+            SET relevant_item_count = ?, revision = revision + 1
+            WHERE query_id = ? AND job_id = ? AND revision = ?
+            """,
+            (final_count, int(query_row["query_id"]), job_id, int(query_row["revision"])),
+        )
+        if query_cursor.rowcount != 1:
+            raise CollectorPersistenceError("详情排除更新关键词计数时检查点已变化。")
 
 
 def _commit_detail_failure(

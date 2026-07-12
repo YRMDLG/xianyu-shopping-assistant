@@ -1109,6 +1109,60 @@ def test_expired_login_is_paused_and_quarantined_at_exact_240_second_boundary(
     assert recovered_job.blocked_from_state is TaskState.COLLECTING_SEARCH
 
 
+def test_expired_static_image_slot_recovers_as_login_pause_without_clearing_risk(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 10, 53, tzinfo=UTC)
+    leases = WorkerLeaseRepository(connection)
+    first = leases.acquire_or_takeover("worker-image-a", now=now)
+    collecting = _create_active_job(connection, "图片中断保守恢复", now)
+    job = ResearchRepository(connection).compare_and_set_job_state(
+        collecting.job_id,
+        expected_state=TaskState.COLLECTING_SEARCH,
+        expected_revision=collecting.revision,
+        target_state=TaskState.ENRICHING,
+        coverage_state="partial",
+        now=now,
+    )
+    operation_id = f"image-{job.job_id}-crash"
+    SafetyRepository(connection).begin_static_resource_call(
+        operation_id,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=first.fence,
+        now=now,
+    )
+    connection.execute(
+        """
+        UPDATE risk_state
+        SET paused = 1, reason_code = 'challenge', detected_at = ?, updated_at = ?
+        WHERE singleton_id = 1
+        """,
+        (_format_time(now), _format_time(now)),
+    )
+
+    second = leases.acquire_or_takeover("worker-image-b", now=first.expires_at)
+    recovery_at = now + WORKER_RECOVERY_QUARANTINE
+    assert second.recovery == RecoveryReport(login_wait_until=recovery_at)
+    third = leases.acquire_or_takeover("worker-image-c", now=recovery_at)
+
+    recovered = ResearchRepository(connection).get_job(job.job_id)
+    gate = connection.execute(
+        "SELECT login_paused, reason_code, active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    risk = connection.execute("SELECT paused, reason_code FROM risk_state WHERE singleton_id = 1").fetchone()
+    assert third.recovery.login_aborted == 1
+    assert recovered is not None and recovered.state is TaskState.PAUSED_LOGIN
+    assert recovered.blocked_from_state is TaskState.ENRICHING
+    assert gate is not None and (int(gate["login_paused"]), str(gate["reason_code"])) == (
+        1,
+        "login_operation_interrupted",
+    )
+    assert gate["active_operation_id"] is None
+    assert risk is not None and (int(risk["paused"]), str(risk["reason_code"])) == (1, "challenge")
+
+
 def test_prepare_run_recovers_expired_active_login_even_when_login_already_paused(
     database: tuple[sqlite3.Connection, Path],
 ) -> None:

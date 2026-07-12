@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -11,6 +13,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 OPENAPI_PATH = ROOT / "contracts" / "openapi.yaml"
 MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
+MANIFEST_GENERATOR_PATH = ROOT / "scripts" / "generate_tool_manifest.py"
 
 EXPECTED_TOOLS = {
     "xianyu_get_status",
@@ -174,6 +177,18 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     progress = _request_schema(by_name["xianyu_get_research_progress"])
     assert jobs["properties"]["limit"]["maximum"] == 50
     assert candidates["properties"]["limit"]["maximum"] == 50
+    assert candidates["properties"]["order_by"]["enum"] == [
+        "stable",
+        "score_desc",
+        "price_asc",
+        "price_desc",
+        "frontier",
+    ]
+    assert "完整已评分集合" in candidates["properties"]["order_by"]["description"]
+    assert "analysis_not_ready" in candidates["properties"]["order_by"]["description"]
+    assert "frontier" in candidates["properties"]["cursor"]["description"]
+    assert "frontier" in candidates["properties"]["limit"]["description"]
+    assert "frontier" in candidates["properties"]["relevance"]["description"]
     assert progress["required"] == ["job_id"]
     assert progress["properties"]["after_revision"] == {
         "type": ["integer", "null"],
@@ -221,7 +236,32 @@ def test_task_states_and_error_envelope_are_stable() -> None:
     assert set(schemas["StopReason"]["enum"]) == EXPECTED_STOP_REASONS
     assert "relevant_items" in schemas["QueryProgress"]["required"]
     assert "revision" in schemas["ResearchProgress"]["required"]
+    assert "shortlist" in schemas["ResearchProgress"]["required"]
     assert schemas["ResearchProgress"]["properties"]["revision"] == {"type": "integer", "minimum": 0}
+    assert schemas["ResearchProgress"]["properties"]["shortlist"] == {
+        "type": "array",
+        "maxItems": 20,
+        "description": schemas["ResearchProgress"]["properties"]["shortlist"]["description"],
+        "items": {"$ref": "#/components/schemas/CandidateEnrichment"},
+    }
+    enrichment = schemas["CandidateEnrichment"]
+    assert enrichment["required"] == [
+        "candidate_id",
+        "rank",
+        "seller_requested",
+        "image_requested",
+        "seller_status",
+        "image_status",
+    ]
+    assert enrichment["properties"]["rank"] == {"type": "integer", "minimum": 1, "maximum": 20}
+    assert schemas["EnrichmentStatus"]["enum"] == [
+        "not_requested",
+        "pending",
+        "collecting",
+        "succeeded",
+        "failed",
+        "skipped",
+    ]
     assert error["additionalProperties"] is False
     assert error["required"] == ["code", "message", "retryable", "details"]
     assert error["properties"]["message"]["description"].startswith("不含秘密信息的中文")
@@ -247,6 +287,7 @@ def test_all_contract_references_resolve_locally() -> None:
 def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields() -> None:
     schemas = _load_yaml()["components"]["schemas"]
     candidate = schemas["CandidateSummary"]
+    candidate_page = schemas["CandidatePage"]
     report = schemas["ResearchReport"]
     counts = schemas["ResearchCounts"]
 
@@ -262,6 +303,10 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert report["properties"]["image_success_rate"]["type"] == ["number", "null"]
     assert schemas["CandidateDetail"]["properties"]["images"]["maxItems"] == 5
     assert "format" not in schemas["CandidateDetail"]["properties"]["published_at"]
+    assert "frontier" in candidate_page["properties"]["next_cursor"]["description"]
+    assert "frontier" in candidate_page["properties"]["has_more"]["description"]
+    assert "排除项" in candidate_page["properties"]["total"]["description"]
+    assert "详情失败项" in candidate_page["properties"]["total"]["description"]
 
 
 def test_generated_manifest_matches_openapi_without_validator_warnings() -> None:
@@ -288,3 +333,18 @@ def test_generated_manifest_matches_openapi_without_validator_warnings() -> None
         assert generated_schema["properties"]
         assert len(tool["description"].strip()) >= 10
         _assert_concrete_schema(generated_schema)
+
+
+def test_generated_manifest_is_reproducible_from_openapi() -> None:
+    result = subprocess.run(
+        [sys.executable, str(MANIFEST_GENERATOR_PATH), "--check"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr

@@ -22,6 +22,8 @@ $PluginSource = Join-Path $ProjectRoot "plugin\xianyu-shopping-assistant"
 $LockFile = Join-Path $ProjectRoot "requirements.lock"
 $RuntimeRoot = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant"
 $LifecycleLockPath = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle.lock"
+$LifecycleDirectory = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle"
+$LifecycleHelper = Join-Path $ProjectRoot "scripts\lifecycle_transaction.ps1"
 $PythonHome = Join-Path $RuntimeRoot "python"
 $PythonExe = Join-Path $PythonHome "python.exe"
 $VenvRoot = Join-Path $RuntimeRoot "venv"
@@ -87,6 +89,43 @@ function Assert-SafeFixedPath {
             $item = Get-Item -LiteralPath $pathToInspect -Force
             if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 throw "$Label 包含重解析点，已拒绝继续：$pathToInspect"
+            }
+        }
+    }
+}
+
+function Assert-NoReparseTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $pathComponent = $fullPath
+    while ($null -ne $pathComponent) {
+        if (Test-Path -LiteralPath $pathComponent) {
+            $componentItem = Get-Item -LiteralPath $pathComponent -Force
+            if (($componentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "$Label 路径包含重解析点，已拒绝安装：$pathComponent"
+            }
+        }
+        $parent = [System.IO.Directory]::GetParent($pathComponent)
+        $pathComponent = if ($null -eq $parent) { $null } else { $parent.FullName }
+    }
+    $pending = New-Object System.Collections.Generic.Stack[string]
+    $pending.Push($fullPath)
+    while ($pending.Count -gt 0) {
+        $current = $pending.Pop()
+        $item = Get-Item -LiteralPath $current -Force
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "$Label 包含重解析点，已拒绝安装：$current"
+        }
+        if ($item.PSIsContainer) {
+            foreach ($child in Get-ChildItem -LiteralPath $current -Force) {
+                $pending.Push($child.FullName)
             }
         }
     }
@@ -190,6 +229,7 @@ function Test-PythonDownloadEndpoint {
 function Assert-PluginBundle {
     param([Parameter(Mandatory = $true)][string]$PluginRoot)
 
+    Assert-NoReparseTree -Path $PluginRoot -Label "插件目录"
     $manifestPath = Join-Path $PluginRoot ".codex-plugin\plugin.json"
     $mcpPath = Join-Path $PluginRoot ".mcp.json"
     $skillPath = Join-Path $PluginRoot "skills\xianyu-buying-assistant\SKILL.md"
@@ -474,13 +514,19 @@ function Install-IsolatedPython {
 }
 
 function Install-PluginFiles {
-    param([Parameter(Mandatory = $true)][ref]$State)
+    param(
+        [Parameter(Mandatory = $true)][ref]$State,
+        [Parameter(Mandatory = $true)][psobject]$Journal
+    )
 
     New-Item -ItemType Directory -Path $PluginParent -Force | Out-Null
-    $stagePath = Join-Path $PluginParent (".$PluginName.install-{0}" -f [guid]::NewGuid().ToString("N"))
-    $backupPath = Join-Path $PluginParent (".$PluginName.backup-{0}" -f [guid]::NewGuid().ToString("N"))
-    $failedPath = Join-Path $PluginParent (".$PluginName.failed-{0}" -f [guid]::NewGuid().ToString("N"))
+    $stagePath = [string]$Journal.plugin_stage
+    $backupPath = [string]$Journal.plugin_backup
+    $failedPath = [string]$Journal.plugin_failed
     $hadExistingPlugin = Test-Path -LiteralPath $PluginTarget -PathType Container
+    if ($hadExistingPlugin -ne [bool]$Journal.plugin_had_live) {
+        throw "插件 live 状态与已发布 lifecycle journal 不一致。"
+    }
     Assert-SafeFixedPath -Candidate $stagePath -Root $env:USERPROFILE -Label "插件暂存目录"
     Assert-SafeFixedPath -Candidate $backupPath -Root $env:USERPROFILE -Label "插件备份目录"
     Assert-SafeFixedPath -Candidate $failedPath -Root $env:USERPROFILE -Label "插件失败版本目录"
@@ -493,15 +539,29 @@ function Install-PluginFiles {
     }
     $State.Value = $installState
 
+    Assert-NoReparseTree -Path $PluginSource -Label "插件源码"
     New-Item -ItemType Directory -Path $stagePath | Out-Null
     try {
+        Assert-NoReparseTree -Path $PluginSource -Label "插件源码"
         Get-ChildItem -LiteralPath $PluginSource -Force | Copy-Item -Destination $stagePath -Recurse -Force
+        Assert-NoReparseTree -Path $stagePath -Label "插件暂存目录"
         Assert-PluginBundle -PluginRoot $stagePath
         if ($hadExistingPlugin) {
             Assert-SafeFixedPath -Candidate $PluginTarget -Root $env:USERPROFILE -Label "插件安装目录"
+            Assert-NoReparseTree -Path $PluginSource -Label "插件源码"
+            Assert-NoReparseTree -Path $stagePath -Label "插件暂存目录"
+            Assert-NoReparseTree -Path $PluginTarget -Label "现有插件目录"
+            Set-LifecycleTransactionPhase -Journal $Journal -Phase "plugin_live_to_backup" `
+                -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+                -UserProfile $env:USERPROFILE -PluginName $PluginName
             [System.IO.Directory]::Move($PluginTarget, $backupPath)
             $installState.BackupCreated = $true
         }
+        Assert-NoReparseTree -Path $PluginSource -Label "插件源码"
+        Assert-NoReparseTree -Path $stagePath -Label "插件暂存目录"
+        Set-LifecycleTransactionPhase -Journal $Journal -Phase "plugin_stage_to_live" `
+            -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+            -UserProfile $env:USERPROFILE -PluginName $PluginName
         [System.IO.Directory]::Move($stagePath, $PluginTarget)
         $installState.NewActivated = $true
         Assert-PluginBundle -PluginRoot $PluginTarget
@@ -509,6 +569,7 @@ function Install-PluginFiles {
     finally {
         if (Test-Path -LiteralPath $stagePath -PathType Container) {
             try {
+                Assert-NoReparseTree -Path $stagePath -Label "插件暂存清理目录"
                 [System.IO.Directory]::Delete($stagePath, $true)
             }
             catch {
@@ -524,6 +585,7 @@ function Complete-PluginFileInstall {
     $backupPath = [string]$State.BackupPath
     if (Test-Path -LiteralPath $backupPath -PathType Container) {
         try {
+            Assert-NoReparseTree -Path $backupPath -Label "旧插件备份"
             [System.IO.Directory]::Delete($backupPath, $true)
         }
         catch {
@@ -541,6 +603,7 @@ function Restore-PluginFiles {
         if (-not (Test-Path -LiteralPath $backupPath -PathType Container)) {
             throw "插件备份目录不存在，已保留当前可用插件目录。"
         }
+        Assert-NoReparseTree -Path $backupPath -Label "插件回滚备份"
         Assert-PluginBundle -PluginRoot $backupPath
     }
     $newVersionMoved = $false
@@ -559,8 +622,8 @@ function Restore-PluginFiles {
     }
     try {
         if ([bool]$State.HadExistingPlugin -and [bool]$State.BackupCreated) {
+            Assert-NoReparseTree -Path $backupPath -Label "插件回滚备份"
             [System.IO.Directory]::Move($backupPath, $PluginTarget)
-            Assert-PluginBundle -PluginRoot $PluginTarget
         }
     }
     catch {
@@ -571,6 +634,7 @@ function Restore-PluginFiles {
     }
     if ($newVersionMoved -and (Test-Path -LiteralPath $failedPath -PathType Container)) {
         try {
+            Assert-NoReparseTree -Path $failedPath -Label "插件失败版本清理目录"
             [System.IO.Directory]::Delete($failedPath, $true)
         }
         catch {
@@ -594,42 +658,66 @@ function Get-CodexPluginList {
     }
 }
 
+function Get-InstallPrerequisiteState {
+    param([AllowNull()][string]$ExistingCodexCommandPath)
+
+    if (-not (Test-Path -LiteralPath $LockFile -PathType Leaf)) {
+        throw "项目缺少 requirements.lock。"
+    }
+    $lockContent = Get-Content -Raw -Encoding UTF8 -LiteralPath $LockFile
+    if ($lockContent -notmatch "--hash=sha256:") {
+        throw "requirements.lock 未包含依赖哈希。"
+    }
+    Assert-PluginBundle -PluginRoot $PluginSource
+    if (Test-Path -LiteralPath $MarketplacePath -PathType Leaf) {
+        $existingMarketplace = Read-PersonalMarketplace
+        Assert-CompatiblePluginEntry -Marketplace $existingMarketplace
+        Write-Check "现有个人 marketplace 结构与同名来源检查通过。"
+    }
+    else {
+        Write-Check "尚无个人 marketplace，实际安装时将创建 personal 清单。"
+    }
+    $codexPath = if ([string]::IsNullOrEmpty($ExistingCodexCommandPath)) {
+        Get-CodexCommandPath
+    }
+    else {
+        $ExistingCodexCommandPath
+    }
+    $chromePath = Get-ChromeExecutable
+    Test-PythonDownloadEndpoint
+    return [pscustomobject]@{
+        CodexCommandPath = $codexPath
+        ChromeExecutable = $chromePath
+    }
+}
+
 if (-not $env:LOCALAPPDATA -or -not [System.IO.Path]::IsPathRooted($env:LOCALAPPDATA)) {
     throw "LOCALAPPDATA 缺失或不是绝对路径。"
 }
 if (-not $env:USERPROFILE -or -not [System.IO.Path]::IsPathRooted($env:USERPROFILE)) {
     throw "USERPROFILE 缺失或不是绝对路径。"
 }
+if (-not (Test-Path -LiteralPath $LifecycleHelper -PathType Leaf)) {
+    throw "项目缺少生命周期事务 helper：$LifecycleHelper"
+}
+Assert-NoReparseTree -Path $LifecycleHelper -Label "生命周期事务 helper"
+. $LifecycleHelper
 
 Assert-SafeFixedPath -Candidate $RuntimeRoot -Root $env:LOCALAPPDATA -Label "运行目录"
 Assert-SafeFixedPath -Candidate $LifecycleLockPath -Root $env:LOCALAPPDATA -Label "生命周期锁"
+Assert-SafeFixedPath -Candidate $LifecycleDirectory -Root $env:LOCALAPPDATA -Label "生命周期 journal 目录"
 Assert-SafeFixedPath -Candidate $PythonHome -Root $env:LOCALAPPDATA -Label "Python 安装目录"
 Assert-SafeFixedPath -Candidate $PythonExe -Root $env:LOCALAPPDATA -Label "Python 解释器"
 Assert-SafeFixedPath -Candidate $VenvRoot -Root $env:LOCALAPPDATA -Label "venv 目录"
 Assert-SafeFixedPath -Candidate $VenvPython -Root $env:LOCALAPPDATA -Label "venv 解释器"
 Assert-SafeFixedPath -Candidate $PluginTarget -Root $env:USERPROFILE -Label "插件安装目录"
 Assert-SafeFixedPath -Candidate $MarketplacePath -Root $env:USERPROFILE -Label "个人 marketplace"
-if (-not (Test-Path -LiteralPath $LockFile -PathType Leaf)) {
-    throw "项目缺少 requirements.lock。"
-}
-$lockContent = Get-Content -Raw -Encoding UTF8 -LiteralPath $LockFile
-if ($lockContent -notmatch "--hash=sha256:") {
-    throw "requirements.lock 未包含依赖哈希。"
-}
-Assert-PluginBundle -PluginRoot $PluginSource
-if (Test-Path -LiteralPath $MarketplacePath -PathType Leaf) {
-    $existingMarketplace = Read-PersonalMarketplace
-    Assert-CompatiblePluginEntry -Marketplace $existingMarketplace
-    Write-Check "现有个人 marketplace 结构与同名来源检查通过。"
-}
-else {
-    Write-Check "尚无个人 marketplace，实际安装时将创建 personal 清单。"
-}
-$CodexCommandPath = Get-CodexCommandPath
-$ChromeExecutable = Get-ChromeExecutable
-Test-PythonDownloadEndpoint
-
 if ($CheckOnly) {
+    Assert-NoPendingLifecycleTransaction -LifecycleDirectory $LifecycleDirectory `
+        -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName
+    $prerequisites = Get-InstallPrerequisiteState
+    $CodexCommandPath = [string]$prerequisites.CodexCommandPath
+    $ChromeExecutable = [string]$prerequisites.ChromeExecutable
     Write-Host "[完成] 只读检查通过；未下载、未创建目录、未修改 marketplace，也未安装插件。"
     Write-Host "[信息] 实际安装将使用 Chrome：$ChromeExecutable"
     exit 0
@@ -637,6 +725,22 @@ if ($CheckOnly) {
 
 $lifecycleLock = Enter-ExclusiveLifecycleLock -Path $LifecycleLockPath
 try {
+$pendingLifecycle = Read-LifecycleJournalObject -LifecycleDirectory $LifecycleDirectory `
+    -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName
+$CodexCommandPath = $null
+if ($null -ne $pendingLifecycle -and [string]$pendingLifecycle.operation_kind -ne "install-venv") {
+    $CodexCommandPath = Get-CodexCommandPath
+}
+$recoveredLifecycle = Invoke-LifecycleTransactionRecovery -LifecycleDirectory $LifecycleDirectory `
+    -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `
+    -CodexCommandPath $CodexCommandPath -MarketplacePython $VenvPython `
+    -MarketplaceModule "xianyu_shopping_assistant.marketplace"
+if ($null -ne $recoveredLifecycle) {
+    Write-Host "[恢复] 已收敛生命周期事务 $($recoveredLifecycle.operation_id)：$($recoveredLifecycle.resolution)"
+}
+$prerequisites = Get-InstallPrerequisiteState -ExistingCodexCommandPath $CodexCommandPath
+$CodexCommandPath = [string]$prerequisites.CodexCommandPath
+$ChromeExecutable = [string]$prerequisites.ChromeExecutable
 New-Item -ItemType Directory -Path $RuntimeRoot -Force | Out-Null
 $DownloadDirectory = Join-Path $RuntimeRoot "downloads"
 Assert-SafeFixedPath -Candidate $DownloadDirectory -Root $env:LOCALAPPDATA -Label "下载目录"
@@ -680,44 +784,88 @@ if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
 }
 Assert-PythonVersion -Executable $PythonExe
 
-if (-not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
-    if (Test-Path -LiteralPath $VenvRoot) {
-        throw "venv 目录已存在但不完整，请先运行 doctor.ps1 检查本地安装。"
+$venvOperationId = [guid]::NewGuid().ToString("N")
+$venvPaths = Get-LifecycleTransactionPaths -OperationKind "install-venv" `
+    -OperationId $venvOperationId -RuntimeRoot $RuntimeRoot -PluginLive $PluginTarget -PluginName $PluginName
+$venvStage = [string]$venvPaths.venv_stage
+$venvBackup = [string]$venvPaths.venv_backup
+$venvStagePython = Join-Path $venvStage "Scripts\python.exe"
+$venvHadLive = Test-Path -LiteralPath $VenvRoot -PathType Container
+if ((Test-Path -LiteralPath $VenvRoot) -and -not $venvHadLive) {
+    throw "venv 固定路径存在但不是目录，请先运行 doctor.ps1。"
+}
+if ($venvHadLive -and -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+    throw "venv 目录已存在但不完整，请先运行 doctor.ps1 检查本地安装。"
+}
+if ($venvHadLive) {
+    Assert-NoReparseTree -Path $VenvRoot -Label "现有 venv"
+    Assert-PythonVersion -Executable $VenvPython
+    $oldVenvMarkerHash = (Get-FileHash -LiteralPath (Join-Path $VenvRoot "pyvenv.cfg") -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+else {
+    $oldVenvMarkerHash = $null
+}
+Assert-SafeFixedPath -Candidate $venvStage -Root $env:LOCALAPPDATA -Label "venv 暂存目录"
+Assert-SafeFixedPath -Candidate $venvBackup -Root $env:LOCALAPPDATA -Label "venv 备份目录"
+$BuildOutput = Join-Path $RuntimeRoot ("build\install-$venvOperationId")
+Assert-SafeFixedPath -Candidate $BuildOutput -Root $env:LOCALAPPDATA -Label "构建目录"
+$venvLifecycleJournal = $null
+try {
+    Invoke-CheckedCommand -FilePath $PythonExe -Arguments @("-m", "venv", $venvStage) `
+        -FailureMessage "创建隔离 venv 失败"
+    Assert-NoReparseTree -Path $venvStage -Label "venv 暂存目录"
+    Assert-PythonVersion -Executable $venvStagePython
+    Write-Host "[安装] 正在 stage 中按哈希锁文件安装依赖。"
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-m", "pip", "install", "--disable-pip-version-check", "--require-hashes", "-r", $LockFile
+    ) -FailureMessage "依赖安装失败"
+    New-Item -ItemType Directory -Path $BuildOutput -Force | Out-Null
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-m", "build", "--wheel", "--no-isolation", "--outdir", $BuildOutput, $ProjectRoot
+    ) -FailureMessage "项目 wheel 构建失败"
+    $wheels = @(Get-ChildItem -LiteralPath $BuildOutput -Filter "*.whl" -File)
+    if ($wheels.Count -ne 1) {
+        throw "wheel 构建产物数量异常：$($wheels.Count)"
     }
-    $venvStage = Join-Path $RuntimeRoot ("venv.install-{0}" -f [guid]::NewGuid().ToString("N"))
-    $venvStagePython = Join-Path $venvStage "Scripts\python.exe"
-    Assert-SafeFixedPath -Candidate $venvStage -Root $env:LOCALAPPDATA -Label "venv 暂存目录"
-    try {
-        Invoke-CheckedCommand -FilePath $PythonExe -Arguments @("-m", "venv", $venvStage) -FailureMessage "创建隔离 venv 失败"
-        Assert-PythonVersion -Executable $venvStagePython
-        Move-Item -LiteralPath $venvStage -Destination $VenvRoot
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--force-reinstall", $wheels[0].FullName
+    ) -FailureMessage "项目 wheel 安装失败"
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @("-m", "pip", "check") `
+        -FailureMessage "stage venv 依赖检查失败"
+    Invoke-CheckedCommand -FilePath $venvStagePython -Arguments @(
+        "-c", "import xianyu_shopping_assistant.doctor"
+    ) -FailureMessage "stage venv 项目导入检查失败"
+    Assert-NoReparseTree -Path $venvStage -Label "已验证 venv 暂存目录"
+    $newVenvMarkerHash = (Get-FileHash -LiteralPath (Join-Path $venvStage "pyvenv.cfg") -Algorithm SHA256).Hash.ToLowerInvariant()
+    $venvLifecycleJournal = New-LifecycleTransactionJournal -LifecycleDirectory $LifecycleDirectory `
+        -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `
+        -OperationKind "install-venv" -OperationId $venvOperationId -RuntimeRoot $RuntimeRoot `
+        -PluginLive $PluginTarget -VenvHadLive $venvHadLive -PluginHadLive $false `
+        -OldCodexInstalled $false -OldVenvMarkerSha256 $oldVenvMarkerHash `
+        -NewVenvMarkerSha256 $newVenvMarkerHash
+    if ($venvHadLive) {
+        Set-LifecycleTransactionPhase -Journal $venvLifecycleJournal -Phase "venv_live_to_backup" `
+            -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+            -UserProfile $env:USERPROFILE -PluginName $PluginName
+        Assert-NoReparseTree -Path $VenvRoot -Label "待备份现有 venv"
+        Assert-NoReparseTree -Path $venvStage -Label "待激活 venv stage"
+        [System.IO.Directory]::Move($VenvRoot, $venvBackup)
     }
-    finally {
-        if (Test-Path -LiteralPath $venvStage -PathType Container) {
-            [System.IO.Directory]::Delete($venvStage, $true)
-        }
+    Set-LifecycleTransactionPhase -Journal $venvLifecycleJournal -Phase "venv_stage_to_live" `
+        -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+        -UserProfile $env:USERPROFILE -PluginName $PluginName
+    Assert-NoReparseTree -Path $venvStage -Label "待激活 venv stage"
+    [System.IO.Directory]::Move($venvStage, $VenvRoot)
+    Complete-LifecycleInstallVenv -Journal $venvLifecycleJournal -LifecycleDirectory $LifecycleDirectory `
+        -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName
+}
+finally {
+    if ($null -eq $venvLifecycleJournal -and (Test-Path -LiteralPath $venvStage -PathType Container)) {
+        Assert-NoReparseTree -Path $venvStage -Label "未发布事务的 venv 暂存目录"
+        [System.IO.Directory]::Delete($venvStage, $true)
     }
 }
 Assert-PythonVersion -Executable $VenvPython
-
-Write-Host "[安装] 正在按哈希锁文件安装依赖。"
-Invoke-CheckedCommand -FilePath $VenvPython -Arguments @(
-    "-m", "pip", "install", "--disable-pip-version-check", "--require-hashes", "-r", $LockFile
-) -FailureMessage "依赖安装失败"
-
-$BuildOutput = Join-Path $RuntimeRoot ("build\{0}" -f [guid]::NewGuid().ToString("N"))
-Assert-SafeFixedPath -Candidate $BuildOutput -Root $env:LOCALAPPDATA -Label "构建目录"
-New-Item -ItemType Directory -Path $BuildOutput -Force | Out-Null
-Invoke-CheckedCommand -FilePath $VenvPython -Arguments @(
-    "-m", "build", "--wheel", "--no-isolation", "--outdir", $BuildOutput, $ProjectRoot
-) -FailureMessage "项目 wheel 构建失败"
-$wheels = @(Get-ChildItem -LiteralPath $BuildOutput -Filter "*.whl" -File)
-if ($wheels.Count -ne 1) {
-    throw "wheel 构建产物数量异常：$($wheels.Count)"
-}
-Invoke-CheckedCommand -FilePath $VenvPython -Arguments @(
-    "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--force-reinstall", $wheels[0].FullName
-) -FailureMessage "项目 wheel 安装失败"
 
 $marketplaceTransactionId = [guid]::NewGuid().ToString("N")
 $marketplaceResult = $null
@@ -726,6 +874,7 @@ $PluginReference = $null
 $pluginWasInstalled = $false
 $previousCodexVersion = $null
 $codexAddAttempted = $false
+$pluginLifecycleJournal = $null
 try {
     New-Item -ItemType Directory -Path $MarketplaceDirectory -Force | Out-Null
     $marketplaceResult = Merge-PersonalMarketplace -TransactionId $marketplaceTransactionId
@@ -740,12 +889,25 @@ try {
         throw "Codex 返回重复的精确插件安装记录。"
     }
     $pluginWasInstalled = $beforeMatches.Count -eq 1
+    $pluginHadLive = Test-Path -LiteralPath $PluginTarget -PathType Container
+    if ((Test-Path -LiteralPath $PluginTarget) -and -not $pluginHadLive) {
+        throw "插件固定路径存在但不是目录。"
+    }
+    if ($pluginHadLive) {
+        Assert-PluginBundle -PluginRoot $PluginTarget
+        $previousManifestPath = Join-Path $PluginTarget ".codex-plugin\plugin.json"
+        $previousManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $previousManifestPath | ConvertFrom-Json
+        $previousPluginVersion = [string]$previousManifest.version
+        $previousPluginManifestHash = (Get-FileHash -LiteralPath $previousManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    else {
+        $previousPluginVersion = $null
+        $previousPluginManifestHash = $null
+    }
     if ($pluginWasInstalled) {
-        if (-not (Test-Path -LiteralPath $PluginTarget -PathType Container)) {
+        if (-not $pluginHadLive) {
             throw "Codex 已安装插件，但固定源码目录不存在。"
         }
-        $previousManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath `
-            (Join-Path $PluginTarget ".codex-plugin\plugin.json") | ConvertFrom-Json
         $previousCodexVersion = [string]$beforeMatches[0].version
         if (-not $previousCodexVersion -or [string]$previousManifest.version -ne $previousCodexVersion -or
             [string]$beforeMatches[0].source.source -ne "local" -or
@@ -756,12 +918,31 @@ try {
             throw "Codex 旧安装记录的版本或源码路径与固定安装不一致。"
         }
     }
-    Install-PluginFiles -State ([ref]$pluginFileState)
+    $sourceManifestPath = Join-Path $PluginSource ".codex-plugin\plugin.json"
+    $sourceManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $sourceManifestPath | ConvertFrom-Json
+    $newVersion = [string]$sourceManifest.version
+    $newPluginManifestHash = (Get-FileHash -LiteralPath $sourceManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $pluginOperationId = [guid]::NewGuid().ToString("N")
+    $pluginLifecycleJournal = New-LifecycleTransactionJournal -LifecycleDirectory $LifecycleDirectory `
+        -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `
+        -OperationKind "install-plugin" -OperationId $pluginOperationId -RuntimeRoot $RuntimeRoot `
+        -PluginLive $PluginTarget -VenvHadLive $false -PluginHadLive $pluginHadLive `
+        -OldCodexInstalled $pluginWasInstalled -OldPluginVersion $previousPluginVersion `
+        -NewPluginVersion $newVersion -OldPluginManifestSha256 $previousPluginManifestHash `
+        -NewPluginManifestSha256 $newPluginManifestHash -PluginReference $PluginReference `
+        -MarketplaceTransactionId ([string]$marketplaceResult.rollback_token) `
+        -MarketplaceSha256 $(if ($marketplaceResult.rollback_token) { [string]$marketplaceResult.sha256 } else { $null })
+    Install-PluginFiles -State ([ref]$pluginFileState) -Journal $pluginLifecycleJournal
     Assert-PluginBundle -PluginRoot $PluginTarget
     $installedManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath `
         (Join-Path $PluginTarget ".codex-plugin\plugin.json") | ConvertFrom-Json
-    $newVersion = [string]$installedManifest.version
+    if ([string]$installedManifest.version -cne $newVersion) {
+        throw "激活后的插件版本与 lifecycle journal 不一致。"
+    }
     $codexAddAttempted = $true
+    Set-LifecycleTransactionPhase -Journal $pluginLifecycleJournal -Phase "codex_add_started" `
+        -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+        -UserProfile $env:USERPROFILE -PluginName $PluginName
     $addOutput = & $CodexCommandPath "plugin" "add" $PluginReference 2>&1
     $addExitCode = $LASTEXITCODE
     $pluginList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
@@ -776,17 +957,30 @@ try {
         )) {
         throw "Codex 未确认插件版本与固定源码路径已安装；add 退出码：$addExitCode；输出：$addOutput"
     }
-    if ($marketplaceResult.rollback_token) {
-        Complete-MarketplaceTransaction -TransactionId ([string]$marketplaceResult.rollback_token) `
-            -ExpectedHash ([string]$marketplaceResult.sha256)
-    }
-    Complete-PluginFileInstall -State $pluginFileState
+    Set-LifecycleTransactionPhase -Journal $pluginLifecycleJournal -Phase "codex_add_completed" `
+        -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+        -UserProfile $env:USERPROFILE -PluginName $PluginName
+    Complete-LifecyclePluginTransaction -Journal $pluginLifecycleJournal `
+        -LifecycleDirectory $LifecycleDirectory -LocalAppData $env:LOCALAPPDATA `
+        -UserProfile $env:USERPROFILE -PluginName $PluginName -CodexCommandPath $CodexCommandPath `
+        -MarketplacePython $VenvPython -MarketplaceModule "xianyu_shopping_assistant.marketplace"
 }
 catch {
     $installationError = $_.Exception.Message
     $rollbackErrors = New-Object System.Collections.Generic.List[string]
 
-    if ($codexAddAttempted -and $PluginReference -and -not $pluginWasInstalled) {
+    if ($null -ne $pluginLifecycleJournal) {
+        try {
+            $null = Invoke-LifecycleTransactionRecovery -LifecycleDirectory $LifecycleDirectory `
+                -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `
+                -CodexCommandPath $CodexCommandPath -MarketplacePython $VenvPython `
+                -MarketplaceModule "xianyu_shopping_assistant.marketplace" -ForceRollback
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
+        }
+    }
+    elseif ($codexAddAttempted -and $PluginReference -and -not $pluginWasInstalled) {
         try {
             $currentList = Get-CodexPluginList -CodexCommandPath $CodexCommandPath
             $partialMatches = @(
@@ -811,7 +1005,7 @@ catch {
             $rollbackErrors.Add($_.Exception.Message) | Out-Null
         }
     }
-    if ($null -ne $pluginFileState) {
+    if ($null -eq $pluginLifecycleJournal -and $null -ne $pluginFileState) {
         try {
             Restore-PluginFiles -State $pluginFileState
         }
@@ -819,13 +1013,16 @@ catch {
             $rollbackErrors.Add($_.Exception.Message) | Out-Null
         }
     }
-    try {
-        Recover-MarketplaceTransaction -TransactionId $marketplaceTransactionId
+    if ($null -eq $pluginLifecycleJournal) {
+        try {
+            Recover-MarketplaceTransaction -TransactionId $marketplaceTransactionId
+        }
+        catch {
+            $rollbackErrors.Add($_.Exception.Message) | Out-Null
+        }
     }
-    catch {
-        $rollbackErrors.Add($_.Exception.Message) | Out-Null
-    }
-    if ($codexAddAttempted -and $PluginReference -and $pluginWasInstalled -and $rollbackErrors.Count -eq 0) {
+    if ($null -eq $pluginLifecycleJournal -and $codexAddAttempted -and $PluginReference -and
+        $pluginWasInstalled -and $rollbackErrors.Count -eq 0) {
         $restoreOutput = & $CodexCommandPath "plugin" "add" $PluginReference 2>&1
         $restoreExitCode = $LASTEXITCODE
         try {

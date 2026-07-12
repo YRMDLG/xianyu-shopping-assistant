@@ -10,6 +10,7 @@ from typing import Final, cast
 from urllib.parse import urlsplit
 
 from xianyu_shopping_assistant.search import ParsedSearchItem
+from xianyu_shopping_assistant.text_matching import contains_exclusion_evidence, contains_unnegated_term
 
 POLICY_VERSION: Final = "2026-07-11"
 _MAX_PRICE_CENTS: Final = 1_000_000_000_00
@@ -73,7 +74,13 @@ _RENTAL_PATTERNS: Final = (
     re.compile(r"按天租"),
 )
 _RENTAL_NEGATION_PATTERN = re.compile(r"(?:不租|非租赁|拒绝租赁|只卖不租)")
-_BUNDLED_GENERIC_ACCESSORY_PATTERN = re.compile(r"(?:全套|全部|原装)?配件(?:齐全|完整|全|都在)")
+_BUNDLED_GENERIC_ACCESSORY_PATTERN = re.compile(
+    r"(?:(?:送|带|含|附|附带|搭配)(?:全套|全部|原装)?配件|"
+    r"(?:全套|全部|原装)配件(?:齐全|完整|全|都在|都有)?|配件(?:齐全|完整|全|都在|都有))"
+    r"|配件(?:(?:和|及|与|、)(?:原盒|包装|购机凭证|购买凭证|发票|说明书)){1,3}(?:齐全|完整|全|都在|都有)"
+)
+_ACCESSORY_SEPARATE_SALE_PATTERN = re.compile(r"(?:(?:另|仅|只)?(?:单出|单卖|只卖|仅售)|专拍).{0,8}配件|配件.{0,8}专拍")
+_USER_EXCLUSION_CLAUSE_PATTERN = re.compile(r"[,，。；;！!？?\r\n]+|(?:但是|不过|然而|但)")
 
 
 class DetailParseError(ValueError):
@@ -153,7 +160,7 @@ def classify_search_item(
         if (
             normalized_term
             and normalized_term in compact_title
-            and not _category_exclusion_is_negated(title, normalized_term)
+            and _has_unnegated_user_exclusion(title, normalized_term)
         ):
             return ClassificationDecision(
                 Relevance.EXCLUDED,
@@ -202,6 +209,46 @@ def classify_search_item(
     if conflicting_model:
         return ClassificationDecision(Relevance.EXCLUDED, "wrong_model")
     return ClassificationDecision(Relevance.UNCERTAIN)
+
+
+def classify_item_detail_exclusion(
+    detail: ParsedItemDetail,
+    *,
+    target_model: str,
+    exclude_terms: tuple[str, ...] = (),
+) -> ClassificationDecision | None:
+    """用详情公开文本补做硬排除；未形成明确证据时保留原列表分类。"""
+    fields = tuple(
+        value
+        for value in (detail.title, detail.condition_text, detail.description)
+        if value is not None and value.strip()
+    )
+    for term in exclude_terms:
+        normalized_term = _normalize_text(term)
+        if normalized_term and any(_has_unnegated_user_exclusion(field, normalized_term) for field in fields):
+            return ClassificationDecision(
+                Relevance.EXCLUDED,
+                "detail_user_exclude_term",
+                (term,),
+            )
+
+    if detail.title is None or not detail.title.strip():
+        return None
+    title_decision = classify_search_item(
+        ParsedSearchItem(
+            item_id=detail.item_id,
+            title=detail.title,
+            price_cents=detail.price_cents,
+            original_price_cents=detail.original_price_cents,
+            region=None,
+            thumbnail_url=None,
+            raw_position=1,
+            first_position=1,
+            list_snapshot={"item_id": detail.item_id, "title": detail.title},
+        ),
+        target_model=target_model,
+    )
+    return title_decision if title_decision.relevance is Relevance.EXCLUDED else None
 
 
 def parse_item_detail(
@@ -752,6 +799,36 @@ def _category_exclusion_is_negated(title: str, normalized_term: str) -> bool:
             _RENTAL_NEGATION_PATTERN.search(title)
             and _first_unnegated_pattern_match(title, _RENTAL_PATTERNS, _RENTAL_NEGATION_PATTERN) is None
         )
+    return False
+
+
+def _category_has_positive_evidence(clause: str, normalized_term: str) -> bool:
+    if normalized_term == "维修":
+        return _first_unnegated_pattern_match(clause, _REPAIR_SERVICE_PATTERNS, _REPAIR_NEGATION_PATTERN) is not None
+    if normalized_term == "求购":
+        return _first_unnegated_pattern_match(clause, _WANTED_PATTERNS, _WANTED_NEGATION_PATTERN) is not None
+    if normalized_term in {"租赁", "出租", "租"}:
+        return _first_unnegated_pattern_match(clause, _RENTAL_PATTERNS, _RENTAL_NEGATION_PATTERN) is not None
+    return False
+
+
+def _has_unnegated_user_exclusion(title: str, normalized_term: str) -> bool:
+    """只有至少一个未被明确否定的用户排除词命中时才排除。"""
+    if normalized_term not in {"配件", "维修", "求购", "租赁", "出租", "租"}:
+        return contains_exclusion_evidence(title, normalized_term)
+    main_unit_with_accessories = normalized_term == "配件" and _MAIN_UNIT_PATTERN.search(title) is not None
+    for clause in _USER_EXCLUSION_CLAUSE_PATTERN.split(title):
+        if _category_has_positive_evidence(clause, normalized_term):
+            return True
+        if normalized_term not in _normalize_text(clause):
+            continue
+        if contains_unnegated_term(clause, normalized_term):
+            if main_unit_with_accessories and _ACCESSORY_SEPARATE_SALE_PATTERN.search(clause) is None:
+                continue
+            if not _category_exclusion_is_negated(clause, normalized_term):
+                return True
+        elif contains_exclusion_evidence(clause, normalized_term):
+            return True
     return False
 
 

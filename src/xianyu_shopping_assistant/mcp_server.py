@@ -45,6 +45,7 @@ _READ_ONLY_TOOLS: Final = frozenset(
         "xianyu_get_research_report",
     }
 )
+_DESTRUCTIVE_TOOLS: Final = frozenset({"xianyu_cancel_research"})
 
 
 class ContractFastMCP:
@@ -241,7 +242,7 @@ def _manifest_tools(manifest: Mapping[str, object], registry: ToolRegistry) -> t
                 inputSchema=cast(dict[str, Any], typed_schema),
                 annotations=ToolAnnotations(
                     readOnlyHint=name in _READ_ONLY_TOOLS,
-                    destructiveHint=False,
+                    destructiveHint=name in _DESTRUCTIVE_TOOLS,
                     idempotentHint=name not in {"xianyu_open_login", "xianyu_start_research"},
                     openWorldHint=name in {"xianyu_open_login", "xianyu_start_research", "xianyu_enrich_candidates"},
                 ),

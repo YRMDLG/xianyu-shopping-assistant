@@ -11,8 +11,11 @@ $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
 
 $PluginName = "xianyu-shopping-assistant"
+$ProjectRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $RuntimeRoot = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant"
 $LifecycleLockPath = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle.lock"
+$LifecycleDirectory = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle"
+$LifecycleHelper = Join-Path $ProjectRoot "scripts\lifecycle_transaction.ps1"
 $PythonHome = Join-Path $RuntimeRoot "python"
 $VenvRoot = Join-Path $RuntimeRoot "venv"
 $VenvPython = Join-Path $VenvRoot "Scripts\python.exe"
@@ -22,7 +25,8 @@ $UninstallReceiptPath = Join-Path $DataDirectory "uninstall-receipt.v1"
 $PluginParent = Join-Path $env:USERPROFILE "plugins"
 $PluginTarget = Join-Path $PluginParent $PluginName
 $ManifestPath = Join-Path $PluginTarget ".codex-plugin\plugin.json"
-$MarketplacePath = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".agents") "plugins") "marketplace.json"
+$MarketplaceDirectory = Join-Path (Join-Path $env:USERPROFILE ".agents") "plugins"
+$MarketplacePath = Join-Path $MarketplaceDirectory "marketplace.json"
 
 function Get-NormalizedPath {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -79,6 +83,17 @@ function Assert-NoReparseTree {
 
     if (-not (Test-Path -LiteralPath $Path)) {
         return
+    }
+    $pathComponent = [System.IO.Path]::GetFullPath($Path)
+    while ($null -ne $pathComponent) {
+        if (Test-Path -LiteralPath $pathComponent) {
+            $componentItem = Get-Item -LiteralPath $pathComponent -Force
+            if (($componentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "$Label 路径包含重解析点，已拒绝卸载：$pathComponent"
+            }
+        }
+        $parent = [System.IO.Directory]::GetParent($pathComponent)
+        $pathComponent = if ($null -eq $parent) { $null } else { $parent.FullName }
     }
     $pending = New-Object System.Collections.Generic.Stack[string]
     $pending.Push([System.IO.Path]::GetFullPath($Path))
@@ -343,6 +358,25 @@ function Test-ValidUninstallReceipt {
     return $true
 }
 
+function Test-ActiveMarketplaceJournal {
+    if (-not (Test-Path -LiteralPath $MarketplaceDirectory)) {
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $MarketplaceDirectory -PathType Container)) {
+        throw "个人 marketplace 目录路径不是目录，已拒绝按卸载收据续跑。"
+    }
+    Assert-SafeFixedPath -Candidate $MarketplaceDirectory -Root $env:USERPROFILE -Label "个人 marketplace 目录"
+    $pending = @(
+        Get-ChildItem -LiteralPath $MarketplaceDirectory -File -Force | Where-Object {
+            $_.Name -cmatch '^\.xianyu-marketplace-[a-f0-9]{32}\.rollback$'
+        }
+    )
+    if ($pending.Count -ne 0) {
+        return $true
+    }
+    return $false
+}
+
 function Assert-NoInstalledAssistantRecord {
     param([Parameter(Mandatory = $true)][string]$CodexCommandPath)
 
@@ -423,19 +457,34 @@ if (-not $env:LOCALAPPDATA -or -not [System.IO.Path]::IsPathRooted($env:LOCALAPP
 if (-not $env:USERPROFILE -or -not [System.IO.Path]::IsPathRooted($env:USERPROFILE)) {
     throw "USERPROFILE 缺失或不是绝对路径。"
 }
+if (-not (Test-Path -LiteralPath $LifecycleHelper -PathType Leaf)) {
+    throw "项目缺少生命周期事务 helper：$LifecycleHelper"
+}
+Assert-NoReparseTree -Path $LifecycleHelper -Label "生命周期事务 helper"
+. $LifecycleHelper
 
 Assert-SafeFixedPath -Candidate $RuntimeRoot -Root $env:LOCALAPPDATA -Label "运行目录"
 Assert-SafeFixedPath -Candidate $LifecycleLockPath -Root $env:LOCALAPPDATA -Label "生命周期锁"
+Assert-SafeFixedPath -Candidate $LifecycleDirectory -Root $env:LOCALAPPDATA -Label "生命周期 journal 目录"
 Assert-SafeFixedPath -Candidate $PluginTarget -Root $env:USERPROFILE -Label "插件源码目录"
+Assert-SafeFixedPath -Candidate $MarketplaceDirectory -Root $env:USERPROFILE -Label "个人 marketplace 目录"
 Assert-SafeFixedPath -Candidate $MarketplacePath -Root $env:USERPROFILE -Label "个人 marketplace"
 $lifecycleLock = Enter-ExclusiveLifecycleLock -Path $LifecycleLockPath
 try {
+Assert-NoPendingLifecycleTransaction -LifecycleDirectory $LifecycleDirectory `
+    -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName
 if ((Test-Path -LiteralPath $PluginTarget) -and -not (Test-Path -LiteralPath $PluginTarget -PathType Container)) {
     throw "插件固定路径存在但不是目录，已拒绝卸载。"
 }
 if ((Test-Path -LiteralPath $RuntimeRoot) -and -not (Test-Path -LiteralPath $RuntimeRoot -PathType Container)) {
     throw "固定运行路径存在但不是目录，已拒绝卸载。"
 }
+$runtimeCodePaths = @(
+    $VenvRoot,
+    $PythonHome,
+    (Join-Path $RuntimeRoot "downloads"),
+    (Join-Path $RuntimeRoot "build")
+)
 if ($PurgeData) {
     $removedQuarantines = Remove-OwnedPurgeQuarantines
     if (-not (Test-Path -LiteralPath $RuntimeRoot) -and -not (Test-Path -LiteralPath $PluginTarget)) {
@@ -466,6 +515,23 @@ if ($PurgeData) {
         exit 0
     }
 }
+if (-not $PurgeData -and -not (Test-Path -LiteralPath $PluginTarget) -and (Test-ValidUninstallReceipt)) {
+    $hasActiveMarketplaceJournal = Test-ActiveMarketplaceJournal
+    if ($hasActiveMarketplaceJournal -and -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+        throw "检测到未提交 marketplace 事务且恢复 venv 不可用，已拒绝猜测卸载状态。"
+    }
+    if (-not $hasActiveMarketplaceJournal) {
+        $CodexCommandPath = Get-CodexCommandPath
+        Assert-NoInstalledAssistantRecord -CodexCommandPath $CodexCommandPath
+        Assert-NoFixedRuntimeProcess
+        foreach ($runtimeCodePath in $runtimeCodePaths) {
+            Remove-SafeDirectory -Path $runtimeCodePath -Root $env:LOCALAPPDATA -Label "运行代码目录"
+        }
+        Remove-OwnedPythonRegistration
+        Write-Host "[完成] 已按卸载收据收敛运行代码清理；登录态、SQLite、图片、日志和导出仍保留在 $RuntimeRoot。"
+        exit 0
+    }
+}
 if (-not (Test-Path -LiteralPath $MarketplacePath -PathType Leaf)) {
     throw "个人 marketplace 不存在，无法确认插件来源。"
 }
@@ -485,12 +551,6 @@ if (Test-Path -LiteralPath $PluginTarget -PathType Container) {
     }
 }
 
-$runtimeCodePaths = @(
-    $VenvRoot,
-    $PythonHome,
-    (Join-Path $RuntimeRoot "downloads"),
-    (Join-Path $RuntimeRoot "build")
-)
 if ($PurgeData) {
     Assert-SafeFixedPath -Candidate $RuntimeRoot -Root $RuntimeRoot -Label "完整运行目录" -RequireExact
     Assert-NoReparseTree -Path $RuntimeRoot -Label "完整运行目录"

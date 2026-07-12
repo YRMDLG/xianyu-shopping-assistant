@@ -12,11 +12,33 @@ $env:PYTHONUTF8 = "1"
 
 $RuntimeRoot = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant"
 $LifecycleLockPath = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle.lock"
+$LifecycleDirectory = Join-Path $env:LOCALAPPDATA "XianyuShoppingAssistant.lifecycle"
+$LifecycleJournalPath = Join-Path $LifecycleDirectory "transaction.json"
 $VenvRoot = Join-Path $RuntimeRoot "venv"
 $VenvScripts = Join-Path $VenvRoot "Scripts"
 $PythonExe = Join-Path $VenvScripts "python.exe"
 $DataDirectory = Join-Path $RuntimeRoot "data"
 $DatabasePath = Join-Path $DataDirectory "research.sqlite3"
+$PluginRoot = Join-Path (Join-Path $env:USERPROFILE "plugins") "xianyu-shopping-assistant"
+$MarketplaceDirectory = Join-Path (Join-Path $env:USERPROFILE ".agents") "plugins"
+$MarketplacePath = Join-Path $MarketplaceDirectory "marketplace.json"
+
+function Get-ReparsePathComponent {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $current = [System.IO.Path]::GetFullPath($Path)
+    while ($null -ne $current) {
+        if (Test-Path -LiteralPath $current) {
+            $item = Get-Item -LiteralPath $current -Force
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return $current
+            }
+        }
+        $parent = [System.IO.Directory]::GetParent($current)
+        $current = if ($null -eq $parent) { $null } else { $parent.FullName }
+    }
+    return $null
+}
 
 if ($ResumeRisk -and -not $Confirm) {
     Write-Error "恢复风险暂停必须同时提供 -ResumeRisk 和 -Confirm。"
@@ -31,6 +53,10 @@ if (-not $env:LOCALAPPDATA -or -not [System.IO.Path]::IsPathRooted($env:LOCALAPP
     Write-Error "LOCALAPPDATA 缺失或不是绝对路径，无法诊断。"
     exit 2
 }
+if (-not $env:USERPROFILE -or -not [System.IO.Path]::IsPathRooted($env:USERPROFILE)) {
+    Write-Error "USERPROFILE 缺失或不是绝对路径，无法诊断。"
+    exit 2
+}
 $normalizedRoot = [System.IO.Path]::GetFullPath($env:LOCALAPPDATA).TrimEnd("\", "/")
 $normalizedRuntime = [System.IO.Path]::GetFullPath($RuntimeRoot).TrimEnd("\", "/")
 $separator = [System.IO.Path]::DirectorySeparatorChar
@@ -38,14 +64,36 @@ if (-not $normalizedRuntime.StartsWith("$normalizedRoot$separator", [System.Stri
     Write-Error "固定运行目录越过 LOCALAPPDATA，已拒绝诊断。"
     exit 2
 }
-foreach ($fixedPath in ($RuntimeRoot, $LifecycleLockPath, $VenvRoot, $VenvScripts, $PythonExe, $DataDirectory, $DatabasePath)) {
-    if (Test-Path -LiteralPath $fixedPath) {
-        $item = Get-Item -LiteralPath $fixedPath -Force
-        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            Write-Error "诊断路径包含重解析点，已拒绝继续：$fixedPath"
-            exit 2
-        }
+foreach ($fixedPath in (
+    $env:LOCALAPPDATA,
+    $env:USERPROFILE,
+    $RuntimeRoot,
+    $LifecycleLockPath,
+    $LifecycleDirectory,
+    $LifecycleJournalPath,
+    $VenvRoot,
+    $VenvScripts,
+    $PythonExe,
+    $DataDirectory,
+    $DatabasePath,
+    $PluginRoot,
+    $MarketplaceDirectory,
+    $MarketplacePath
+)) {
+    $reparseComponent = Get-ReparsePathComponent -Path $fixedPath
+    if ($null -ne $reparseComponent) {
+        Write-Error "诊断路径或祖先包含重解析点，已拒绝继续：$reparseComponent"
+        exit 2
     }
+}
+
+if (Test-Path -LiteralPath $LifecycleJournalPath) {
+    if (-not (Test-Path -LiteralPath $LifecycleJournalPath -PathType Leaf)) {
+        Write-Error "生命周期 journal 固定路径不是普通文件，安装状态不健康。"
+        exit 2
+    }
+    Write-Error "检测到未收敛 lifecycle journal；请运行 install.ps1 或 update.ps1 完成恢复后再诊断。"
+    exit 2
 }
 
 if (-not (Test-Path -LiteralPath $DatabasePath -PathType Leaf)) {

@@ -134,6 +134,14 @@ def test_passive_http_risk_rejects_stale_worker_without_database_mutation(
     now = datetime(2026, 7, 11, 18, 0, tzinfo=UTC)
     stale = WorkerLeaseRepository(connection).acquire_or_takeover("worker-stale", now=now).fence
     job = _create_active_job(connection, "静态风险旧 fence", now=now, state=TaskState.ENRICHING)
+    operation_id = f"image-{job.job_id}-stale"
+    SafetyRepository(connection).begin_static_resource_call(
+        operation_id,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=stale,
+        now=now,
+    )
     WorkerLeaseRepository(connection).acquire_or_takeover(
         "worker-current",
         now=now + timedelta(seconds=46),
@@ -145,6 +153,7 @@ def test_passive_http_risk_rejects_stale_worker_without_database_mutation(
         SafetyRepository(connection).trip_passive_http_risk(
             job.job_id,
             RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+            operation_id=operation_id,
             expected_job_revision=job.revision,
             worker_fence=stale,
             now=now + timedelta(seconds=46),
@@ -166,10 +175,19 @@ def test_passive_http_risk_is_idempotent_after_pause(
     job = _create_active_job(connection, "静态风险幂等", now=now, state=TaskState.ENRICHING)
     safety = SafetyRepository(connection)
     signal = RiskSignal(kind=RiskKind.HTTP_403, http_status=403)
+    operation_id = f"image-{job.job_id}-idempotent"
+    safety.begin_static_resource_call(
+        operation_id,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
 
     safety.trip_passive_http_risk(
         job.job_id,
         signal,
+        operation_id=operation_id,
         expected_job_revision=job.revision,
         worker_fence=fence,
         now=now,
@@ -179,6 +197,7 @@ def test_passive_http_risk_is_idempotent_after_pause(
     safety.trip_passive_http_risk(
         job.job_id,
         signal,
+        operation_id=operation_id,
         expected_job_revision=job.revision,
         worker_fence=fence,
         now=now + timedelta(seconds=1),
@@ -198,6 +217,14 @@ def test_passive_http_risk_keeps_pause_when_failure_checkpoint_raises(
     job = _create_active_job(connection, "静态风险检查点失败", now=now, state=TaskState.ENRICHING)
     process_latch = ProcessSafetyLatch()
     safety = SafetyRepository(connection, process_latch=process_latch)
+    operation_id = f"image-{job.job_id}-checkpoint"
+    safety.begin_static_resource_call(
+        operation_id,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
 
     def fail_checkpoint(_connection: sqlite3.Connection) -> None:
         raise RuntimeError("模拟图片检查点失败")
@@ -206,6 +233,7 @@ def test_passive_http_risk_keeps_pause_when_failure_checkpoint_raises(
         safety.trip_passive_http_risk(
             job.job_id,
             RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+            operation_id=operation_id,
             expected_job_revision=job.revision,
             worker_fence=fence,
             failure_checkpoint=fail_checkpoint,
@@ -1110,6 +1138,167 @@ async def test_login_and_research_calls_share_one_persistent_platform_slot(
     gate = connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()
     assert gate is not None and gate["active_operation_id"] is None
     assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 1
+
+
+def test_static_image_calls_share_the_persistent_slot_with_research_and_login(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 30, tzinfo=UTC)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-image-slot", now=now).fence
+    job = _create_active_job(connection, "图片共享单飞", now=now, state=TaskState.ENRICHING)
+    safety = SafetyRepository(connection)
+    image_operation = f"image-{job.job_id}-slot"
+
+    safety.begin_static_resource_call(
+        image_operation,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
+    with pytest.raises(PlatformCallBusyError):
+        safety.reserve(
+            job.job_id,
+            NavigationKind.SELLER,
+            "seller-blocked-by-image",
+            expected_job_revision=job.revision,
+            worker_fence=fence,
+            now=now,
+        )
+    with pytest.raises(PlatformCallBusyError):
+        safety.begin_login_call("login-blocked-by-image", now=now)
+    safety.finish_static_resource_call(image_operation, worker_fence=fence, now=now)
+
+    decision = safety.reserve(
+        job.job_id,
+        NavigationKind.SELLER,
+        "seller-holds-image-slot",
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
+    assert decision.status is ReservationStatus.GRANTED
+    with pytest.raises(PlatformCallBusyError):
+        safety.begin_static_resource_call(
+            f"image-{job.job_id}-blocked-by-seller",
+            job.job_id,
+            expected_job_revision=job.revision,
+            worker_fence=fence,
+            now=now,
+        )
+    safety.cancel_without_call("seller-holds-image-slot", worker_fence=fence, now=now)
+
+    safety.begin_login_call("login-holds-image-slot", now=now)
+    with pytest.raises(PlatformCallBusyError):
+        safety.begin_static_resource_call(
+            f"image-{job.job_id}-blocked-by-login",
+            job.job_id,
+            expected_job_revision=job.revision,
+            worker_fence=fence,
+            now=now,
+        )
+    safety.abort_login_call("login-holds-image-slot")
+
+    gate = connection.execute(
+        "SELECT login_paused, active_operation_id FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+    risk = connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
+    assert gate is not None and risk is not None
+    assert (int(gate["login_paused"]), gate["active_operation_id"], int(risk["paused"])) == (0, None, 0)
+
+
+@pytest.mark.parametrize(
+    ("gate", "expected_error"),
+    (("risk", RiskPausedError), ("login", LoginPausedError)),
+)
+def test_static_image_authorization_atomically_rechecks_persistent_pause_before_call(
+    safety_database: tuple[sqlite3.Connection, Path],
+    gate: str,
+    expected_error: type[Exception],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 40, tzinfo=UTC)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-image-pause", now=now).fence
+    job = _create_active_job(connection, f"图片复检-{gate}", now=now, state=TaskState.ENRICHING)
+    timestamp = now.isoformat(timespec="milliseconds")
+    if gate == "risk":
+        connection.execute(
+            """
+            UPDATE risk_state
+            SET paused = 1, reason_code = 'http_429', detected_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+    else:
+        connection.execute(
+            """
+            UPDATE platform_gate
+            SET login_paused = 1, reason_code = 'login_required', detected_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+
+    with pytest.raises(expected_error):
+        SafetyRepository(connection).begin_static_resource_call(
+            f"image-{job.job_id}-paused",
+            job.job_id,
+            expected_job_revision=job.revision,
+            worker_fence=fence,
+            now=now,
+        )
+
+    active = connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()
+    assert active is not None and active["active_operation_id"] is None
+
+
+@pytest.mark.parametrize("gate", ("risk", "login"))
+def test_static_image_release_never_clears_pause_persisted_after_authorization(
+    safety_database: tuple[sqlite3.Connection, Path],
+    gate: str,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 45, tzinfo=UTC)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-image-release", now=now).fence
+    job = _create_active_job(connection, f"图片释放保留-{gate}", now=now, state=TaskState.ENRICHING)
+    safety = SafetyRepository(connection)
+    operation_id = f"image-{job.job_id}-preserve"
+    safety.begin_static_resource_call(
+        operation_id,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
+    timestamp = now.isoformat(timespec="milliseconds")
+    if gate == "risk":
+        connection.execute(
+            """
+            UPDATE risk_state
+            SET paused = 1, reason_code = 'challenge', detected_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+    else:
+        connection.execute(
+            """
+            UPDATE platform_gate
+            SET login_paused = 1, reason_code = 'login_required', detected_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+
+    safety.finish_static_resource_call(operation_id, worker_fence=fence, now=now)
+
+    state = safety.get_pause_snapshot()
+    assert state.risk_paused is (gate == "risk")
+    assert state.login_paused is (gate == "login")
+    active = connection.execute("SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1").fetchone()
+    assert active is not None and active["active_operation_id"] is None
 
 
 @pytest.mark.parametrize("status", [403, 429])

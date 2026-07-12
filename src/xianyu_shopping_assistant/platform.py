@@ -17,6 +17,7 @@ from xianyu_shopping_assistant.safety import (
     extract_known_business_codes,
     login_route_from_url,
 )
+from xianyu_shopping_assistant.search import SearchContinuityError, SearchPageContinuityProof
 from xianyu_shopping_assistant.session import Page, Request, Response, detect_visible_challenge
 
 _WEB_HOST: Final = "www.goofish.com"
@@ -32,6 +33,7 @@ _MAX_REQUEST_IDENTITY_BYTES: Final = 64 * 1024
 _NATURAL_RESPONSE_WAIT_SECONDS: Final = 10.0
 _CHALLENGE_POLL_SECONDS: Final = 0.05
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _NEXT_PAGE_SELECTOR: Final = (
     "button[class*='search-pagination-arrow-container']:has([class*='search-pagination-arrow-right']):not([disabled])"
 )
@@ -266,7 +268,7 @@ class PlatformIdentityError(PlatformError):
     """表示页面最终地址没有绑定到请求中的关键词或公开 ID。"""
 
 
-class PlatformContinuityError(PlatformError):
+class PlatformContinuityError(PlatformError, SearchContinuityError):
     """表示搜索页面上下文无法证明与持久分页连续。"""
 
 
@@ -298,6 +300,7 @@ class GoofishPagePlatform:
         keyword: str,
         page_number: int,
         cursor: str | None,
+        continuity_proofs: tuple[SearchPageContinuityProof, ...] = (),
     ) -> NavigationResponse[SearchPageCapture]:
         """首次打开关键词页，之后每次授权只点击一次下一页。"""
         normalized_keyword = _validate_keyword(keyword)
@@ -305,11 +308,17 @@ class GoofishPagePlatform:
             raise PlatformInputError("搜索页码必须在 1 到 200 之间。")
         if cursor is not None and not 1 <= len(cursor) <= 512:
             raise PlatformInputError("搜索游标无效。")
-        if page_number > 1 and (
-            self._search_keyword != normalized_keyword
-            or self._search_page_number != page_number - 1
-            or self._search_cursor != cursor
-        ):
+        proofs = _validate_search_continuity_proofs(
+            continuity_proofs,
+            requested_page_number=page_number,
+            requested_cursor=cursor,
+        )
+        in_memory_predecessor = (
+            self._search_keyword == normalized_keyword
+            and self._search_page_number == page_number - 1
+            and self._search_cursor == cursor
+        )
+        if page_number > 1 and not in_memory_predecessor and not proofs:
             raise PlatformContinuityError("搜索页面上下文已丢失，禁止暗中重放或跳页。")
 
         async with self._operation_lock:
@@ -319,6 +328,7 @@ class GoofishPagePlatform:
             async def operation(page: Page) -> NavigationResponse[SearchPageCapture]:
                 nonlocal page_identity
                 page_identity = id(page)
+                continuity_page_number: int | None = None
                 if page_number == 1:
                     document, response, payload, dom, visible_challenge = await self._goto_capture(
                         page,
@@ -334,9 +344,12 @@ class GoofishPagePlatform:
                             cursor=cursor,
                         ),
                     )
-                else:
-                    if self._search_page_identity != page_identity:
-                        raise PlatformContinuityError("专用页面已经重建，禁止在未知页面继续翻页。")
+                elif (
+                    self._search_keyword == normalized_keyword
+                    and self._search_page_number == page_number - 1
+                    and self._search_cursor == cursor
+                    and self._search_page_identity == page_identity
+                ):
                     document, response, payload, dom, visible_challenge = await self._next_search_capture(
                         page,
                         dom_argument={"expectedPage": page_number},
@@ -347,6 +360,39 @@ class GoofishPagePlatform:
                             cursor=cursor,
                         ),
                     )
+                else:
+                    proof = self._next_search_recovery_proof(
+                        normalized_keyword,
+                        proofs,
+                        page_identity=page_identity,
+                    )
+                    continuity_page_number = proof.page_number
+                    if proof.page_number == 1:
+                        document, response, payload, dom, visible_challenge = await self._goto_capture(
+                            page,
+                            target_url=target_url,
+                            api_path=_SEARCH_API_PATH,
+                            dom_script=_SEARCH_DOM_SCRIPT,
+                            dom_argument={"expectedPage": proof.page_number},
+                            response_identity=_is_search_payload,
+                            request_identity=lambda candidate: _search_request_matches(
+                                candidate,
+                                keyword=normalized_keyword,
+                                page_number=proof.page_number,
+                                cursor=proof.cursor_in,
+                            ),
+                        )
+                    else:
+                        document, response, payload, dom, visible_challenge = await self._next_search_capture(
+                            page,
+                            dom_argument={"expectedPage": proof.page_number},
+                            request_identity=lambda candidate: _search_request_matches(
+                                candidate,
+                                keyword=normalized_keyword,
+                                page_number=proof.page_number,
+                                cursor=proof.cursor_in,
+                            ),
+                        )
                 evidence = await _build_evidence(
                     page,
                     document=document,
@@ -356,8 +402,15 @@ class GoofishPagePlatform:
                 )
                 if classify_risk(evidence) is None:
                     _validate_search_final_url(page.url, normalized_keyword)
+                else:
+                    payload = None
+                    dom = None
                 return NavigationResponse(
-                    value=SearchPageCapture(network_payload=payload, dom_payload=dom),
+                    value=SearchPageCapture(
+                        network_payload=payload,
+                        dom_payload=dom,
+                        continuity_page_number=continuity_page_number,
+                    ),
                     evidence=evidence,
                 )
 
@@ -366,11 +419,31 @@ class GoofishPagePlatform:
                 discard_when=_navigation_has_risk,
             )
             if classify_risk(result.evidence) is None:
+                captured_page_number = result.value.continuity_page_number or page_number
                 self._search_keyword = normalized_keyword
-                self._search_page_number = page_number
+                self._search_page_number = captured_page_number
                 self._search_cursor = _next_cursor(result.value.network_payload, result.value.dom_payload)
                 self._search_page_identity = page_identity
             return result
+
+    def _next_search_recovery_proof(
+        self,
+        keyword: str,
+        proofs: tuple[SearchPageContinuityProof, ...],
+        *,
+        page_identity: int,
+    ) -> SearchPageContinuityProof:
+        if not proofs:
+            raise PlatformContinuityError("专用页面已经重建，且缺少已持久化的连续性证明。")
+        if (
+            self._search_keyword == keyword
+            and self._search_page_identity == page_identity
+            and 1 <= self._search_page_number < len(proofs)
+        ):
+            current = proofs[self._search_page_number - 1]
+            if self._search_cursor == current.cursor_out:
+                return proofs[self._search_page_number]
+        return proofs[0]
 
     async def fetch_item_detail(
         self,
@@ -409,6 +482,9 @@ class GoofishPagePlatform:
                 )
                 if classify_risk(evidence) is None:
                     _validate_id_final_url(page.url, path=_DETAIL_PATH, key="id", expected=normalized_id)
+                else:
+                    payload = None
+                    dom = None
                 return NavigationResponse(
                     value=ItemDetailCapture(network_payload=payload, dom_payload=dom),
                     evidence=evidence,
@@ -459,6 +535,9 @@ class GoofishPagePlatform:
                 )
                 if classify_risk(evidence) is None:
                     _validate_id_final_url(page.url, path=_SELLER_PATH, key="userId", expected=normalized_id)
+                else:
+                    payload = None
+                    dom = None
                 return NavigationResponse(
                     value=SellerProfileCapture(
                         final_url=page.url,
@@ -500,26 +579,37 @@ class GoofishPagePlatform:
         request_identity: Callable[[Request], bool],
     ) -> tuple[Response | None, Response | None, object | None, object | None, ChallengeMarker | None]:
         responses: list[Response] = []
+        risk_responses: list[Response] = []
+        payload_cache: dict[int, object | None] = {}
         document_risks: list[Response] = []
         response_seen = asyncio.Event()
         page_risk_seen = asyncio.Event()
         visible_challenges: list[ChallengeMarker] = []
-        operation_requests: set[int] = set()
+        action_target_requests: set[int] = set()
+        identity_requests: set[int] = set()
         action_started = False
 
         def observe_request(request: Request) -> None:
-            if action_started and _is_target_api_request(request, api_path=api_path) and request_identity(request):
-                operation_requests.add(id(request))
+            if not action_started or not _is_target_api_request(request, api_path=api_path):
+                return
+            request_id = id(request)
+            action_target_requests.add(request_id)
+            if request_identity(request):
+                identity_requests.add(request_id)
 
         def observe(response: Response) -> None:
+            if not action_started:
+                return
             if _is_target_document_risk(response, page=page):
                 document_risks.append(response)
                 page_risk_seen.set()
             elif (
                 _is_target_api_response(response, page=page, api_path=api_path)
-                and id(response.request) in operation_requests
+                and id(response.request) in action_target_requests
             ):
-                responses.append(response)
+                risk_responses.append(response)
+                if id(response.request) in identity_requests:
+                    responses.append(response)
                 response_seen.set()
 
         page.on("request", observe_request)
@@ -531,11 +621,13 @@ class GoofishPagePlatform:
             risk_document = _first_risk_document(document_risks, document)
             if risk_document is not None:
                 return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
-            response, payload = await _wait_for_selected_response(
+            response, payload, response_risk = await _wait_for_selected_response(
                 page,
                 response_seen=response_seen,
                 page_risk_seen=page_risk_seen,
                 responses=responses,
+                risk_responses=risk_responses,
+                payload_cache=payload_cache,
                 identity=response_identity,
             )
             risk_document = _first_risk_document(document_risks, None)
@@ -544,6 +636,8 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return document, None, None, None, visible_challenge
+            if response_risk:
+                return document, response, payload, None, None
             dom = await _read_dom_payload(page, dom_script, dom_argument)
             risk_document = _first_risk_document(document_risks, None)
             if risk_document is not None:
@@ -551,9 +645,11 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return document, None, None, None, visible_challenge
-            final_response, final_payload, final_matched = await _select_target_response(
+            final_response, final_payload, final_matched, final_risk = await _select_action_response(
+                risk_responses,
                 responses,
                 response_identity,
+                payload_cache,
             )
             if final_matched:
                 response, payload = final_response, final_payload
@@ -563,6 +659,8 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return document, None, None, None, visible_challenge
+            if final_risk:
+                return document, response, payload, None, None
             return document, response, payload, dom, None
         finally:
             await _cancel_task(challenge_task)
@@ -577,22 +675,27 @@ class GoofishPagePlatform:
         request_identity: Callable[[Request], bool],
     ) -> tuple[Response | None, Response | None, object | None, object | None, ChallengeMarker | None]:
         responses: list[Response] = []
+        risk_responses: list[Response] = []
+        payload_cache: dict[int, object | None] = {}
         document_risks: list[Response] = []
         response_seen = asyncio.Event()
         page_risk_seen = asyncio.Event()
         visible_challenges: list[ChallengeMarker] = []
-        operation_requests: set[int] = set()
+        action_target_requests: set[int] = set()
+        identity_requests: set[int] = set()
         action_started = False
 
         def observe_request(request: Request) -> None:
-            if (
-                action_started
-                and _is_target_api_request(request, api_path=_SEARCH_API_PATH)
-                and request_identity(request)
-            ):
-                operation_requests.add(id(request))
+            if not action_started or not _is_target_api_request(request, api_path=_SEARCH_API_PATH):
+                return
+            request_id = id(request)
+            action_target_requests.add(request_id)
+            if request_identity(request):
+                identity_requests.add(request_id)
 
         def observe(response: Response) -> None:
+            if not action_started:
+                return
             if _is_target_document_risk(response, page=page):
                 document_risks.append(response)
                 page_risk_seen.set()
@@ -602,9 +705,11 @@ class GoofishPagePlatform:
                     page=page,
                     api_path=_SEARCH_API_PATH,
                 )
-                and id(response.request) in operation_requests
+                and id(response.request) in action_target_requests
             ):
-                responses.append(response)
+                risk_responses.append(response)
+                if id(response.request) in identity_requests:
+                    responses.append(response)
                 response_seen.set()
 
         page.on("request", observe_request)
@@ -619,11 +724,13 @@ class GoofishPagePlatform:
             risk_document = _first_risk_document(document_risks, None)
             if risk_document is not None:
                 return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
-            response, payload = await _wait_for_selected_response(
+            response, payload, response_risk = await _wait_for_selected_response(
                 page,
                 response_seen=response_seen,
                 page_risk_seen=page_risk_seen,
                 responses=responses,
+                risk_responses=risk_responses,
+                payload_cache=payload_cache,
                 identity=_is_search_payload,
             )
             risk_document = _first_risk_document(document_risks, None)
@@ -632,6 +739,8 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return None, None, None, None, visible_challenge
+            if response_risk:
+                return None, response, payload, None, None
             dom = await _read_dom_payload(page, _SEARCH_DOM_SCRIPT, dom_argument)
             risk_document = _first_risk_document(document_risks, None)
             if risk_document is not None:
@@ -639,9 +748,11 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return None, None, None, None, visible_challenge
-            final_response, final_payload, final_matched = await _select_target_response(
+            final_response, final_payload, final_matched, final_risk = await _select_action_response(
+                risk_responses,
                 responses,
                 _is_search_payload,
+                payload_cache,
             )
             if final_matched:
                 response, payload = final_response, final_payload
@@ -651,6 +762,8 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return None, None, None, None, visible_challenge
+            if final_risk:
+                return None, response, payload, None, None
             return None, response, payload, dom, None
         finally:
             await _cancel_task(challenge_task)
@@ -693,23 +806,30 @@ async def _wait_for_selected_response(
     response_seen: asyncio.Event,
     page_risk_seen: asyncio.Event,
     responses: list[Response],
+    risk_responses: list[Response],
+    payload_cache: dict[int, object | None],
     identity: Callable[[object], bool],
-) -> tuple[Response | None, object | None]:
+) -> tuple[Response | None, object | None, bool]:
     can_wait = callable(getattr(page, "wait_for_timeout", None))
     deadline = asyncio.get_running_loop().time() + _NATURAL_RESPONSE_WAIT_SECONDS
     while True:
         if page_risk_seen.is_set():
-            return None, None
-        observed_count = len(responses)
-        response, payload, matched = await _select_target_response(responses, identity)
+            return None, None, False
+        observed_count = len(risk_responses)
+        response, payload, matched, risk = await _select_action_response(
+            risk_responses,
+            responses,
+            identity,
+            payload_cache,
+        )
         if matched or not can_wait:
-            return response, payload
+            return response, payload, risk
         response_seen.clear()
-        if len(responses) != observed_count:
+        if len(risk_responses) != observed_count:
             continue
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
-            return response, payload
+            return response, payload, risk
         response_task = asyncio.create_task(response_seen.wait())
         risk_task = asyncio.create_task(page_risk_seen.wait())
         try:
@@ -724,28 +844,65 @@ async def _wait_for_selected_response(
                     task.cancel()
             await asyncio.gather(response_task, risk_task, return_exceptions=True)
         if risk_task in done and page_risk_seen.is_set():
-            return None, None
+            return None, None, False
         if response_task not in done or not response_seen.is_set():
-            return response, payload
+            return response, payload, risk
+
+
+async def _select_action_response(
+    risk_responses: list[Response],
+    responses: list[Response],
+    identity: Callable[[object], bool],
+    payload_cache: dict[int, object | None],
+) -> tuple[Response | None, object | None, bool, bool]:
+    risk_response, risk_payload, risk_matched = await _select_target_risk_response(
+        risk_responses,
+        payload_cache,
+    )
+    if risk_matched:
+        return risk_response, risk_payload, True, True
+    response, payload, matched = await _select_target_response(responses, identity, payload_cache)
+    return response, payload, matched, False
+
+
+async def _select_target_risk_response(
+    responses: list[Response],
+    payload_cache: dict[int, object | None],
+) -> tuple[Response | None, object | None, bool]:
+    for response in responses:
+        if response.status in {403, 429}:
+            return response, None, True
+    for response in responses:
+        payload = await _read_cached_target_payload(response, payload_cache)
+        root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
+        if root is not None and extract_known_business_codes(root.get("ret")):
+            return response, cast(object, payload), True
+    return None, None, False
 
 
 async def _select_target_response(
     responses: list[Response],
     identity: Callable[[object], bool],
+    payload_cache: dict[int, object | None],
 ) -> tuple[Response | None, object | None, bool]:
     parsed: list[tuple[Response, object | None]] = []
     for response in responses:
-        payload = await _read_target_payload(response)
+        payload = await _read_cached_target_payload(response, payload_cache)
         parsed.append((response, payload))
-        if response.status in {403, 429}:
-            return response, None, True
-        root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
-        if root is not None and extract_known_business_codes(root.get("ret")):
-            return response, cast(object, payload), True
     for response, payload in parsed:
         if payload is not None and identity(payload):
             return response, payload, True
     return (responses[-1], None, False) if responses else (None, None, False)
+
+
+async def _read_cached_target_payload(
+    response: Response,
+    payload_cache: dict[int, object | None],
+) -> object | None:
+    response_id = id(response)
+    if response_id not in payload_cache:
+        payload_cache[response_id] = await _read_target_payload(response)
+    return payload_cache[response_id]
 
 
 async def _monitor_visible_challenge(
@@ -882,6 +1039,35 @@ def _search_request_matches(
         if keywords == {keyword} and pages == {str(page_number)} and cursor_matches:
             return True
     return False
+
+
+def _validate_search_continuity_proofs(
+    proofs: tuple[SearchPageContinuityProof, ...],
+    *,
+    requested_page_number: int,
+    requested_cursor: str | None,
+) -> tuple[SearchPageContinuityProof, ...]:
+    if not proofs:
+        return ()
+    if requested_page_number == 1 or len(proofs) != requested_page_number - 1:
+        raise PlatformContinuityError("搜索连续性证明没有完整覆盖全部已提交页。")
+
+    previous_cursor: str | None = None
+    for expected_page_number, proof in enumerate(proofs, start=1):
+        if type(proof) is not SearchPageContinuityProof or proof.page_number != expected_page_number:
+            raise PlatformContinuityError("搜索连续性证明存在页码孔洞。")
+        if proof.cursor_in != previous_cursor:
+            raise PlatformContinuityError("搜索连续性证明的游标链不连续。")
+        if proof.has_more is not True:
+            raise PlatformContinuityError("搜索连续性证明包含已经自然结束的页面。")
+        if _SHA256.fullmatch(proof.content_fingerprint) is None:
+            raise PlatformContinuityError("搜索连续性证明的内容指纹无效。")
+        if proof.page_number_evidence is not None and proof.page_number_evidence != proof.page_number:
+            raise PlatformContinuityError("搜索连续性证明的 DOM 页码不一致。")
+        previous_cursor = proof.cursor_out
+    if previous_cursor != requested_cursor:
+        raise PlatformContinuityError("搜索连续性证明没有连接到请求的下一页游标。")
+    return proofs
 
 
 def _id_request_matches(

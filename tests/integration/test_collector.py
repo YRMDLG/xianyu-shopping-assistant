@@ -11,6 +11,7 @@ from typing import Literal
 
 import pytest
 
+from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.collector import (
     ItemDetailCapture,
     ResearchCollector,
@@ -28,6 +29,7 @@ from xianyu_shopping_assistant.safety import (
     SafetyRepository,
     WorkerLeaseLostError,
 )
+from xianyu_shopping_assistant.search import SearchPageContinuityProof
 from xianyu_shopping_assistant.storage import initialize_database
 from xianyu_shopping_assistant.worker import (
     WORKER_LEASE_TTL,
@@ -92,6 +94,9 @@ class FakeCollectorPort:
     def set_item_detail(self, item_id: str, capture: ItemDetailCapture) -> None:
         self._item_details[item_id] = capture
 
+    def set_search_page(self, key: SearchKey, capture: SearchPageCapture) -> None:
+        self._search_pages[key] = capture
+
     def block_next_call(self) -> None:
         self._block_first_call = True
         self._blocked_once = False
@@ -104,7 +109,9 @@ class FakeCollectorPort:
         keyword: str,
         page_number: int,
         cursor: str | None,
+        continuity_proofs: tuple[SearchPageContinuityProof, ...] = (),
     ) -> NavigationResponse[SearchPageCapture]:
+        del continuity_proofs
         key = (keyword, page_number, cursor)
         capture = self._search_pages[key]
         self.calls.append(
@@ -280,6 +287,98 @@ async def test_two_phase_collection_preserves_queries_deduplicates_and_persists_
             (context.job_id,),
         )
     ] == [(1, 1), (2, 2)]
+
+
+@pytest.mark.asyncio
+async def test_detail_exclusion_is_persisted_and_refreshes_query_counts(
+    collector_context: CollectorContext,
+) -> None:
+    context = collector_context
+    await _run_until_state(context, TaskState.COLLECTING_DETAILS)
+    context.port.set_item_detail(
+        "item-a",
+        _detail_capture(
+            "item-a",
+            "1599",
+            description="屏幕维修过，目前可以正常使用。",
+        ),
+    )
+
+    revisions_before = {
+        int(row["position"]): int(row["revision"])
+        for row in context.connection.execute(
+            "SELECT position, revision FROM query_variant WHERE job_id = ?",
+            (context.job_id,),
+        )
+    }
+    await _run_one_step(context, context.collector)
+    collecting = context.repository.get_job(context.job_id)
+    assert collecting is not None and collecting.state is TaskState.COLLECTING_DETAILS
+    counts_after_detail = [
+        tuple(row)
+        for row in context.connection.execute(
+            """
+            SELECT position, relevant_item_count, revision
+            FROM query_variant WHERE job_id = ? ORDER BY position
+            """,
+            (context.job_id,),
+        )
+    ]
+    assert [(position, relevant) for position, relevant, _revision in counts_after_detail] == [(1, 0), (2, 1)]
+    assert all(revision == revisions_before[position] + 1 for position, _relevant, revision in counts_after_detail)
+
+    await _run_until_state(context, TaskState.AWAITING_SHORTLIST)
+
+    item = context.connection.execute(
+        """
+        SELECT relevance, exclusion_reason, detail_status
+        FROM research_item WHERE job_id = ? AND item_id = 'item-a'
+        """,
+        (context.job_id,),
+    ).fetchone()
+    assert item is not None
+    assert tuple(item) == ("excluded", "detail_user_exclude_term", "succeeded")
+    final_query_counts = [
+        tuple(row)
+        for row in context.connection.execute(
+            """
+            SELECT position, relevant_item_count, revision
+            FROM query_variant WHERE job_id = ? ORDER BY position
+            """,
+            (context.job_id,),
+        )
+    ]
+    assert final_query_counts == counts_after_detail
+    assert (
+        context.connection.execute(
+            """
+            SELECT count(*) FROM research_item
+            WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'succeeded'
+            """,
+            (context.job_id,),
+        ).fetchone()[0]
+        == 2
+    )
+    ResearchAnalyzer(context.connection).ensure_scored(
+        context.job_id,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM detail_attempt WHERE job_id = ? AND status = 'succeeded'",
+            (context.job_id,),
+        ).fetchone()[0]
+        == 3
+    )
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM research_item WHERE job_id = ? AND score IS NOT NULL",
+            (context.job_id,),
+        ).fetchone()[0]
+        == 2
+    )
 
 
 @pytest.mark.asyncio
@@ -472,6 +571,36 @@ async def test_login_risk_finishes_search_checkpoint_before_persistent_pause(
             (first_query.query_id,),
         ).fetchone()[0]
         == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_risk_with_discarded_payload_pauses_before_parsing(
+    collector_context: CollectorContext,
+) -> None:
+    context = collector_context
+    first_key = (ORIGINAL_KEYWORD, 1, None)
+    context.port.set_search_page(first_key, SearchPageCapture(network_payload=None, dom_payload=None))
+    context.port.search_evidence[first_key] = ResponseEvidence(http_status=403)
+    job = context.repository.get_job(context.job_id)
+    assert job is not None
+
+    await context.collector.run_step(
+        job,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+
+    paused = context.repository.get_job(context.job_id)
+    query = context.repository.get_query_checkpoints(context.job_id)[0]
+    assert paused is not None and paused.state is TaskState.PAUSED_RISK
+    assert (query.state, query.stop_reason, query.page_count) == ("partial", StopReason.FETCH_ERROR, 0)
+    assert (
+        context.connection.execute(
+            "SELECT outcome FROM budget_event WHERE job_id = ? AND navigation_kind = 'search'",
+            (context.job_id,),
+        ).fetchone()[0]
+        == "failed"
     )
 
 
@@ -1376,14 +1505,19 @@ def _item_details() -> dict[str, ItemDetailCapture]:
     }
 
 
-def _detail_capture(item_id: str, price: str) -> ItemDetailCapture:
+def _detail_capture(
+    item_id: str,
+    price: str,
+    *,
+    description: str | None = None,
+) -> ItemDetailCapture:
     return ItemDetailCapture(
         network_payload={
             "data": {
                 "itemDO": {
                     "itemId": item_id,
                     "title": "小米 7S Pro 12+256 自用平板",
-                    "desc": f"{item_id} 个人自用，功能正常，无拆无修。",
+                    "desc": description or f"{item_id} 个人自用，功能正常，无拆无修。",
                     "soldPrice": price,
                     "originalPrice": "2299",
                     "publishedAt": "2026-07-10T08:30:00+08:00",

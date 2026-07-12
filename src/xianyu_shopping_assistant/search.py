@@ -37,6 +37,10 @@ class SearchStateError(SearchError):
     """表示分页状态已经停止或数据库检查点不一致。"""
 
 
+class SearchContinuityError(SearchError):
+    """表示恢复导航无法与已提交搜索页形成可证明的连续链。"""
+
+
 class SearchPersistenceError(SearchError):
     """表示搜索页无法原子写入本地数据库。"""
 
@@ -149,6 +153,19 @@ class SearchPaginationState:
     def initial(cls) -> SearchPaginationState:
         """创建尚未读取任何页面的初始状态。"""
         return cls()
+
+
+@dataclass(frozen=True, slots=True)
+class SearchPageContinuityProof:
+    """从已提交搜索页恢复出的只读连续性证明。"""
+
+    page_number: int
+    cursor_in: str | None
+    cursor_out: str | None
+    content_fingerprint: str
+    page_number_evidence: int | None
+    has_more: bool | None
+    platform_item_count: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -624,6 +641,93 @@ def restore_search_pagination_state(
         has_gaps=has_gaps,
         stopped=query_state in {"completed", "partial"},
     )
+
+
+def restore_search_continuity_proofs(
+    connection: sqlite3.Connection,
+    query_id: int,
+) -> tuple[SearchPageContinuityProof, ...]:
+    """读取已提交页的连续性证明，并拒绝不一致的持久快照。"""
+    state = restore_search_pagination_state(connection, query_id)
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT page_number, cursor_in, cursor_out, content_fingerprint,
+                   platform_item_count, parsed_snapshot_json
+            FROM search_page WHERE query_id = ? ORDER BY page_number
+            """,
+            (query_id,),
+        )
+    )
+    if len(rows) != state.page_count:
+        raise SearchStateError("搜索连续性证明数量与关键词检查点不一致。")
+
+    proofs: list[SearchPageContinuityProof] = []
+    for row in rows:
+        try:
+            decoded: object = json.loads(str(row["parsed_snapshot_json"]))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raise SearchStateError("搜索页连续性快照不是有效 JSON。") from None
+        if not isinstance(decoded, dict):
+            raise SearchStateError("搜索页连续性快照不是结构化对象。")
+        snapshot = cast(Mapping[str, object], decoded)
+        page_number = int(row["page_number"])
+        cursor_in = None if row["cursor_in"] is None else str(row["cursor_in"])
+        cursor_out = None if row["cursor_out"] is None else str(row["cursor_out"])
+        if snapshot.get("cursor_in") != cursor_in or snapshot.get("cursor_out") != cursor_out:
+            raise SearchStateError("搜索页连续性快照与已提交游标链不一致。")
+
+        raw_page_evidence = snapshot.get("page_number_evidence")
+        if raw_page_evidence is None:
+            page_number_evidence = None
+        elif type(raw_page_evidence) is int and raw_page_evidence > 0:
+            page_number_evidence = raw_page_evidence
+        else:
+            raise SearchStateError("搜索页连续性快照包含无效页码证据。")
+        if page_number_evidence is not None and page_number_evidence != page_number:
+            raise SearchStateError("搜索页连续性快照页码与已提交页码不一致。")
+
+        raw_has_more = snapshot.get("has_more")
+        if raw_has_more is not None and type(raw_has_more) is not bool:
+            raise SearchStateError("搜索页连续性快照包含无效分页状态。")
+        raw_platform_count = snapshot.get("platform_item_count")
+        if raw_platform_count is not None and (type(raw_platform_count) is not int or raw_platform_count < 0):
+            raise SearchStateError("搜索页连续性快照包含无效平台计数。")
+        stored_platform_count = None if row["platform_item_count"] is None else int(row["platform_item_count"])
+        if raw_platform_count != stored_platform_count:
+            raise SearchStateError("搜索页连续性快照与已提交平台计数不一致。")
+
+        proofs.append(
+            SearchPageContinuityProof(
+                page_number=page_number,
+                cursor_in=cursor_in,
+                cursor_out=cursor_out,
+                content_fingerprint=str(row["content_fingerprint"]),
+                page_number_evidence=page_number_evidence,
+                has_more=raw_has_more,
+                platform_item_count=stored_platform_count,
+            )
+        )
+    return tuple(proofs)
+
+
+def validate_search_continuity_page(
+    page: ParsedSearchPage,
+    proof: SearchPageContinuityProof,
+) -> None:
+    """证明一次恢复导航仍指向此前提交的同一搜索页。"""
+    if not page.pagination_safe:
+        raise SearchContinuityError("恢复页缺少安全分页证据。")
+    if page.cursor_in != proof.cursor_in or page.cursor_out != proof.cursor_out:
+        raise SearchContinuityError("恢复页游标与已提交证明不一致。")
+    if page.fingerprint != proof.content_fingerprint:
+        raise SearchContinuityError("恢复页内容指纹与已提交证明不一致。")
+    if page.has_more != proof.has_more or page.platform_item_count != proof.platform_item_count:
+        raise SearchContinuityError("恢复页分页元数据与已提交证明不一致。")
+    if page.page_number_evidence is not None and page.page_number_evidence != proof.page_number:
+        raise SearchContinuityError("恢复页当前页码与已提交页码不一致。")
+    if proof.page_number_evidence is not None and page.page_number_evidence != proof.page_number_evidence:
+        raise SearchContinuityError("恢复页缺少此前已提交的 DOM 页码证据。")
 
 
 def _network_entries(

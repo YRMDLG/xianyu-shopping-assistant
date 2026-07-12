@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import sqlite3
-import unicodedata
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -20,22 +18,16 @@ from xianyu_shopping_assistant.repository import (
     ResearchRepository,
     ResearchRequest,
 )
+from xianyu_shopping_assistant.text_matching import matching_unnegated_terms, normalize_match_text
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
 MINIMUM_PRICE_SAMPLE_SIZE: Final = 8
 LOW_PRICE_SCORE_CAP: Final = 55.0
 REPORT_TOP_CANDIDATE_LIMIT: Final = 20
+FRONTIER_CANDIDATE_LIMIT: Final = 20
 REQUIREMENT_MATCH_SCORE_MAX: Final = 12.0
 REQUIREMENT_DETAIL_SUMMARY_LIMIT: Final = 1000
 _TERMINAL_EVIDENCE_STATES: Final = frozenset({"not_requested", "succeeded", "failed", "skipped"})
-_MATCH_CLAUSE_SEPARATORS: Final = frozenset(",，。；;！!？?\r\n")
-_TERM_PREFIX_NEGATION_PATTERN: Final = re.compile(
-    r"(?:没有(?:附带|达到|提供|保留)?|不含|不带|无|缺少|未配|不提供|不附|(?:已经|已)?(?:丢失|遗失))"
-    r"(?:任何|原装|随附|对应|相关|完整|配套|可用)?$"
-)
-_TERM_SUFFIX_NEGATION_PATTERN: Final = re.compile(
-    r"^(?:(?:已经|已|被|也)?(?:丢失|遗失|缺失|丢了|没了|找不到|不存在)|(?:没有|不含|不带|不在))"
-)
 
 
 class AnalysisError(RuntimeError):
@@ -143,6 +135,7 @@ class CandidateAnalysis:
     seller_signal: str | None
     description_completeness: float
     price_percentile: float | None
+    preference_match_ratio: float | None
     score: float
     rank_position: int
     score_components: tuple[ScoreComponent, ...]
@@ -184,6 +177,7 @@ class _PreferenceEvaluation:
     """结构化购买偏好的确定性命中结果。"""
 
     points: float
+    ratio: float
     evidence: dict[str, EvidenceValue]
     evidence_keys: tuple[str, ...]
     risk_labels: tuple[str, ...]
@@ -216,6 +210,30 @@ def calculate_price_statistics(prices_cents: Sequence[int]) -> PriceStatistics:
         maximum=prices[-1] / 100,
         low_outlier_threshold=None if threshold_cents is None else threshold_cents / 100,
     )
+
+
+def select_candidate_frontier(
+    candidates: Sequence[CandidateAnalysis],
+    *,
+    limit: int = FRONTIER_CANDIDATE_LIMIT,
+) -> tuple[CandidateAnalysis, ...]:
+    """从完整本地分析集归并一个结构化条件优先的多样调查前沿。"""
+    if type(limit) is not int or not 1 <= limit <= FRONTIER_CANDIDATE_LIMIT:
+        raise AnalysisInputError(f"调查前沿上限必须是 1 到 {FRONTIER_CANDIDATE_LIMIT} 的整数。")
+
+    buckets: dict[tuple[bool, float], list[CandidateAnalysis]] = {}
+    for candidate in candidates:
+        ratio = candidate.preference_match_ratio or 0.0
+        key = (_price_requires_review(candidate), -ratio)
+        buckets.setdefault(key, []).append(candidate)
+
+    selected: list[CandidateAnalysis] = []
+    for key in sorted(buckets):
+        remaining = limit - len(selected)
+        if remaining == 0:
+            break
+        selected.extend(_diversified_frontier_bucket(buckets[key], limit=remaining))
+    return tuple(selected)
 
 
 def is_analysis_snapshot_current(connection: sqlite3.Connection, job_id: str) -> bool:
@@ -861,6 +879,7 @@ def _analyze_candidate(
         ),
         description_completeness=description_completeness,
         price_percentile=percentile,
+        preference_match_ratio=None if preference is None else preference.ratio,
         score=score,
         rank_position=0,
         score_components=components,
@@ -870,8 +889,65 @@ def _analyze_candidate(
 
 
 def _candidate_sort_key(candidate: CandidateAnalysis) -> tuple[bool, float, int, str]:
-    price_requires_review = bool({"price_low_outlier", "price_not_comparable"}.intersection(candidate.risk_labels))
-    return (price_requires_review, -candidate.score, candidate.price_cents, candidate.item_id)
+    return (_price_requires_review(candidate), -candidate.score, candidate.price_cents, candidate.item_id)
+
+
+def _price_requires_review(candidate: CandidateAnalysis) -> bool:
+    return bool({"price_low_outlier", "price_not_comparable"}.intersection(candidate.risk_labels))
+
+
+def _diversified_frontier_bucket(
+    candidates: Sequence[CandidateAnalysis],
+    *,
+    limit: int,
+) -> tuple[CandidateAnalysis, ...]:
+    """在相同安全层和偏好满足度层内轮转总分、价格与不确定项。"""
+    by_score = sorted(candidates, key=lambda candidate: (candidate.rank_position, candidate.item_id))
+    by_price = sorted(
+        candidates,
+        key=lambda candidate: (
+            candidate.price_cents <= 0,
+            candidate.price_cents,
+            candidate.rank_position,
+            candidate.item_id,
+        ),
+    )
+    uncertain = sorted(
+        (candidate for candidate in candidates if _candidate_relevance(candidate) == "uncertain"),
+        key=lambda candidate: (candidate.rank_position, candidate.item_id),
+    )
+    lanes = (by_score, by_price, uncertain)
+    positions = [0] * len(lanes)
+    selected: list[CandidateAnalysis] = []
+    selected_ids: set[str] = set()
+
+    while len(selected) < min(limit, len(candidates)):
+        progressed = False
+        for lane_index, lane in enumerate(lanes):
+            position = positions[lane_index]
+            while position < len(lane) and lane[position].item_id in selected_ids:
+                position += 1
+            positions[lane_index] = position
+            if position >= len(lane):
+                continue
+            candidate = lane[position]
+            positions[lane_index] += 1
+            selected.append(candidate)
+            selected_ids.add(candidate.item_id)
+            progressed = True
+            if len(selected) == min(limit, len(candidates)):
+                break
+        if not progressed:
+            raise AnalysisPersistenceError("调查前沿归并未能覆盖当前确定性分层。")
+    return tuple(selected)
+
+
+def _candidate_relevance(candidate: CandidateAnalysis) -> str:
+    evidence = candidate.evidence.get("relevance")
+    value = None if evidence is None else evidence.value
+    if value not in {"relevant", "uncertain"}:
+        raise AnalysisPersistenceError("评分候选缺少有效相关性证据。")
+    return str(value)
 
 
 def _candidate_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite3.Row, ...]:
@@ -1232,7 +1308,7 @@ def _evaluate_preferences(
 
     searchable_detail = (title, condition or "", description)
     if request.condition_terms:
-        condition_matches = _matching_terms(request.condition_terms, searchable_detail)
+        condition_matches = matching_unnegated_terms(request.condition_terms, searchable_detail)
         condition_ratio = len(condition_matches) / len(request.condition_terms)
         evidence["preference_condition_terms"] = EvidenceValue(list(request.condition_terms), EvidenceSource.DERIVED)
         evidence["preference_condition_matches"] = EvidenceValue(list(condition_matches), EvidenceSource.DERIVED)
@@ -1242,7 +1318,7 @@ def _evaluate_preferences(
             mismatch_labels.append("condition_preference_mismatch")
 
     if request.include_terms:
-        include_matches = _matching_terms(request.include_terms, searchable_detail)
+        include_matches = matching_unnegated_terms(request.include_terms, searchable_detail)
         include_ratio = len(include_matches) / len(request.include_terms)
         evidence["preference_include_terms"] = EvidenceValue(list(request.include_terms), EvidenceSource.DERIVED)
         evidence["preference_include_matches"] = EvidenceValue(list(include_matches), EvidenceSource.DERIVED)
@@ -1261,6 +1337,7 @@ def _evaluate_preferences(
         risk_labels = ("preference_mismatch", *risk_labels)
     return _PreferenceEvaluation(
         points=round(REQUIREMENT_MATCH_SCORE_MAX * ratio, 4),
+        ratio=ratio,
         evidence=evidence,
         evidence_keys=tuple(evidence_keys),
         risk_labels=risk_labels,
@@ -1268,49 +1345,10 @@ def _evaluate_preferences(
     )
 
 
-def _matching_terms(terms: Sequence[str], fields: Sequence[str]) -> tuple[str, ...]:
-    return tuple(
-        term
-        for term in terms
-        if (normalized := _normalize_match_text(term))
-        and any(_field_contains_unnegated_term(field, normalized) for field in fields)
-    )
-
-
-def _field_contains_unnegated_term(field: str, normalized_term: str) -> bool:
-    context = _normalize_match_context(field)
-    search_from = 0
-    while (start := context.find(normalized_term, search_from)) >= 0:
-        end = start + len(normalized_term)
-        clause_start = max((context.rfind(separator, 0, start) for separator in _MATCH_CLAUSE_SEPARATORS), default=-1)
-        following_separators = tuple(
-            position for separator in _MATCH_CLAUSE_SEPARATORS if (position := context.find(separator, end)) >= 0
-        )
-        clause_end = min(following_separators, default=len(context))
-        prefix = context[clause_start + 1 : start]
-        suffix = context[end:clause_end]
-        if not _TERM_PREFIX_NEGATION_PATTERN.search(prefix) and not _TERM_SUFFIX_NEGATION_PATTERN.search(suffix):
-            return True
-        search_from = end
-    return False
-
-
 def _normalized_contains(actual: str | None, requested: str) -> bool:
-    normalized_actual = _normalize_match_text(actual or "")
-    normalized_requested = _normalize_match_text(requested)
+    normalized_actual = normalize_match_text(actual or "")
+    normalized_requested = normalize_match_text(requested)
     return bool(normalized_requested and normalized_requested in normalized_actual)
-
-
-def _normalize_match_text(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    return "".join(character for character in normalized if character.isalnum())
-
-
-def _normalize_match_context(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    return "".join(
-        character for character in normalized if character.isalnum() or character in _MATCH_CLAUSE_SEPARATORS
-    )
 
 
 def _requirement_detail_summary(
