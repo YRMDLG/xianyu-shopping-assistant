@@ -485,6 +485,26 @@ class E2EHarness:
         assert lease.recovery.platform_called_failed == 0
         self.fence = lease.fence
 
+    def reopen_service(self) -> None:
+        """模拟新 Codex 任务重新建立 MCP 服务和只读分析缓存。"""
+        self.service.close()
+        self.service_connection = initialize_database(self.config.paths.database_path)
+        service_enricher = ResearchEnricher(
+            self.service_connection,
+            self.platform,
+            self.image_fetcher,
+            ImageStore(self.config.paths.images_dir),
+            clock=self.clock,
+            login_available=self._login_available,
+        )
+        self.service = AssistantService(
+            self.service_connection,
+            self.login,
+            exports_dir=self.config.paths.exports_dir,
+            images_dir=self.config.paths.images_dir,
+            enrichment_submitter=service_enricher,
+        )
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -633,10 +653,45 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         terminal = await harness.drive_to_terminal()
         assert terminal.state is TaskState.PARTIAL
 
+        harness.reopen_service()
+        resumed = await harness.invoke(
+            "xianyu_get_research_progress",
+            {"job_id": job_id, "wait_seconds": 0},
+        )
+        replay_request = _object(resumed.get("research_request"), "可重放研究请求")
+        assert replay_request == {
+            "original_keyword": ORIGINAL_KEYWORD,
+            "alias_keyword": ALIAS_KEYWORD,
+            "requirement": "",
+            "min_price": None,
+            "max_price": None,
+            "region": None,
+            "condition_terms": [],
+            "include_terms": [],
+            "exclude_terms": ["求购", "租赁", "维修", "配件"],
+        }
+        request_fingerprint = _required_text(resumed.get("request_fingerprint"), "请求指纹")
+        assert len(request_fingerprint) == 64
+        assert all(character in "0123456789abcdef" for character in request_fingerprint)
+        resumed_shortlist = _object_list(resumed.get("shortlist"), "持久短名单")
+        assert tuple(_required_text(item.get("candidate_id"), "短名单候选 ID") for item in resumed_shortlist) == (
+            shortlist_ids
+        )
+
         report = await harness.invoke(
             "xianyu_get_research_report",
             {"job_id": job_id, "include_top_candidates": True},
         )
+        assert _object(report.get("research_request"), "报告研究请求") == replay_request
+        assert report.get("request_fingerprint") == request_fingerprint
+        navigation_counts = _object(report.get("platform_navigation_counts"), "平台导航计数")
+        expected_navigation_counts = {
+            "search": sum(call.kind == "search" for call in harness.platform.calls),
+            "detail": sum(call.kind == "detail" for call in harness.platform.calls),
+            "seller": sum(call.kind == "seller" for call in harness.platform.calls),
+        }
+        expected_navigation_counts["total"] = sum(expected_navigation_counts.values())
+        assert navigation_counts == expected_navigation_counts
         _assert_query_summaries(report, expected)
         counts = _object(report.get("counts"), "report.counts")
         expected_count_keys = (
@@ -695,7 +750,16 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
             "xianyu_get_candidate_details",
             {"job_id": job_id, "candidate_ids": list(shortlist_ids)},
         )
-        assert len(_object_list(details.get("items"), "candidate_details")) == len(shortlist_ids)
+        detail_items = _object_list(details.get("items"), "candidate_details")
+        assert len(detail_items) == len(shortlist_ids)
+        for detail_item in detail_items:
+            summary = _object(detail_item.get("summary"), "详情候选摘要")
+            assert summary.get("candidate_id") == detail_item.get("candidate_id")
+            assert _required_text(summary.get("item_url"), "候选链接").startswith("https://www.goofish.com/item?")
+            assert summary.get("price_percentile") is not None
+            assert _object_list(summary.get("score_components"), "评分组成")
+            assert isinstance(summary.get("risk_labels"), list)
+            assert _object(summary.get("evidence"), "候选证据")
         image_ids = tuple(
             item_id
             for item_id in shortlist_ids
@@ -733,6 +797,9 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         cached = await harness.invoke("xianyu_start_research", request)
         assert cached["job_id"] == job_id
         assert cached["cache_reused"] is True
+        assert _object(cached.get("research_request"), "缓存研究请求") == replay_request
+        assert cached.get("request_fingerprint") == request_fingerprint
+        assert _object(cached.get("platform_navigation_counts"), "缓存平台导航计数") == navigation_counts
         await harness.step()
         assert tuple(harness.platform.calls) == calls_before_cache
         assert tuple(cast(ScenarioImageFetcher, harness.image_fetcher).calls) == images_before_cache

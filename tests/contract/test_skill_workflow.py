@@ -9,12 +9,17 @@ import yaml
 
 from xianyu_shopping_assistant.models import TaskState
 from xianyu_shopping_assistant.service import (
+    CandidateDetailOutput,
     CandidateDetailsOutput,
     CandidateEnrichmentOutput,
     CandidateImagesOutput,
     CandidatePageOutput,
+    CandidateSummaryOutput,
+    PlatformNavigationCountsOutput,
+    ResearchJobPageOutput,
     ResearchProgressOutput,
     ResearchReportOutput,
+    ResearchRequestOutput,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -498,12 +503,27 @@ def test_skill_reports_partial_paused_and_failed_results_without_claiming_full_c
 def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guessing() -> None:
     _, body = _load_skill()
 
-    jobs_context = _contexts(body, "xianyu_list_research_jobs", radius=2)
-    assert "不含完整筛选条件" in jobs_context
+    jobs_context = _contexts(body, "xianyu_list_research_jobs", radius=4)
+    assert all(field in jobs_context for field in ("research_request", "request_fingerprint"))
+    assert all(tool in jobs_context for tool in ("xianyu_list_research_jobs", "xianyu_get_research_progress"))
+    assert any(term in jobs_context for term in ("逐字段完全匹配", "全部字段完全匹配"))
     assert "不得仅凭关键词" in jobs_context
     assert "job_id" in jobs_context and "状态" in jobs_context
+    assert {"research_request", "request_fingerprint"} <= ResearchProgressOutput.model_fields.keys()
+    assert ResearchJobPageOutput.model_fields["items"].annotation == list[ResearchProgressOutput]
+    assert set(ResearchRequestOutput.model_fields) == {
+        "original_keyword",
+        "alias_keyword",
+        "requirement",
+        "min_price",
+        "max_price",
+        "region",
+        "condition_terms",
+        "include_terms",
+        "exclude_terms",
+    }
 
-    recovery_context = _contexts(body, "跨对话", radius=2)
+    recovery_context = _contexts(body, "跨 Codex 新任务", radius=3)
     assert "xianyu_get_research_progress" in recovery_context
     assert "shortlist" in recovery_context
     assert all(field in recovery_context for field in ("rank", "seller_requested", "image_requested"))
@@ -511,6 +531,7 @@ def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guess
     assert any(term in recovery_context for term in ("不调用", "不得调用"))
     assert "不重复提交短名单" in recovery_context
     assert "同一集合" in recovery_context
+    assert "不会脱离" in body and "后台运行" in body
     assert {"candidate_id", "rank", "seller_requested", "image_requested", "seller_status", "image_status"} <= (
         CandidateEnrichmentOutput.model_fields.keys()
     )
@@ -523,6 +544,46 @@ def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guess
     assert "`shortlist_rejected`" in error_context
     assert "不换一批候选绕过" in error_context
     assert "`confirm=true`" in error_context
+
+
+def test_skill_replays_the_exact_request_and_proves_cache_navigation_stability() -> None:
+    _, body = _load_skill()
+
+    replay_context = _contexts(body, "缓存复跑验收", radius=4)
+    assert all(
+        field in replay_context
+        for field in ("job_id", "cache_reused=true", "request_fingerprint", "platform_navigation_counts")
+    )
+    assert all(field in replay_context for field in ("search", "detail", "seller", "total"))
+    assert "xianyu_start_research" in replay_context
+    assert "research_request" in replay_context
+    assert any(term in replay_context for term in ("不增、不减、不改", "原样重放", "完全相同"))
+    assert "10 分钟" in replay_context
+    assert "完全不变" in replay_context
+
+    observable_fields = {"research_request", "request_fingerprint", "platform_navigation_counts"}
+    assert observable_fields <= ResearchProgressOutput.model_fields.keys()
+    assert observable_fields <= ResearchReportOutput.model_fields.keys()
+    assert set(PlatformNavigationCountsOutput.model_fields) == {"search", "detail", "seller", "total"}
+
+
+def test_skill_terminal_recovery_requires_the_persisted_candidate_summary() -> None:
+    _, body = _load_skill()
+
+    recovery_context = _contexts(body, "items[].summary", radius=4)
+    required_summary_fields = {
+        "item_url",
+        "price_percentile",
+        "score_components",
+        "risk_labels",
+        "evidence",
+    }
+    assert "xianyu_get_candidate_details" in recovery_context
+    assert required_summary_fields <= set(re.findall(r"`([a-z_]+)`", recovery_context))
+    assert "summary" in CandidateDetailOutput.model_fields
+    assert required_summary_fields <= CandidateSummaryOutput.model_fields.keys()
+    assert any(term in recovery_context for term in ("从推荐集合移除", "不得推荐", "不能推荐"))
+    assert any(term in recovery_context for term in ("缺少 `summary`", "没有 `summary`"))
 
 
 def test_skill_treats_platform_content_as_untrusted_and_keeps_workflow_read_only() -> None:

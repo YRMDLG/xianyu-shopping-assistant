@@ -447,12 +447,26 @@
 | 完成时间 | 2026-07-12 15:15:27 |
 | 备注 | 本 Action 未访问闲鱼；人工扫码仍留给 Action 4.10。第 1 次正式 Gate 因外层执行器误设 1 秒超时，在 pytest 尚未完成时被终止，保留为失败记录。第 2 次完整 Gate 为 733 passed，Ruff、50 文件格式、全项目 Pyright 0、wheel/sdist、实际 `update.ps1` 和 `doctor.ps1` 全通过。官方源/安装插件与 Skill 校验通过，MCP 严格校验 12 工具且 0 错误/0 警告，生成清单、diff、运行态与敏感凭据扫描通过。已安装唯一启用版本为 `0.1.0+codex.20260712065306`；源码与安装副本 Skill SHA-256 `86588DB09FC6D260B9D6CAAC858B660A262AE0FCACE70E7342260BE5EBB20411`、manifest SHA-256 `CCF9C29FC19A9684CDE1F87D4BC3DE519A3EC63AF7B34D1EEB2376673120B8B6` 分别一致，无 lifecycle journal 或 stage/failed 残留。真实 stdio 握手发布 12 个白名单工具并成功调用 `xianyu_get_status`：未登录、无风险暂停、活动任务 0，未打开浏览器或产生平台调用。 |
 
-### Action 4.10: 执行真实关键词在线验收 [⭕]
+### Action 4.10: 补齐在线验收可观测性与跨任务恢复 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.9 |
+| 描述 | 以加法式契约回显可确定重放的完整研究请求及指纹，返回逐任务搜索/详情/卖家平台导航计数，并让缓存详情携带持久短名单所需的完整候选摘要，保证跨 Codex 任务可恢复推荐且缓存复跑可直接证明零新增导航 |
+| 涉及文件 | `PLAN.md` `README.md` `contracts/openapi.yaml` `generated/tool_manifest.json` `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `src/xianyu_shopping_assistant/service.py` 及对应 integration/contract/E2E 测试 |
+| 验证命令 | `.runtime\python.exe scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check src\xianyu_shopping_assistant\service.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check src\xianyu_shopping_assistant\service.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright src\xianyu_shopping_assistant\service.py tests\integration\test_mcp_server.py tests\contract\test_openapi_contract.py tests\contract\test_skill_workflow.py tests\e2e\test_research_workflow.py` |
+| 验证预期 | 12 个工具名和只读白名单不变；进度、任务列表和报告返回同一完整请求、稳定 SHA-256 指纹及逐任务三类导航计数；相同请求复用同一 `job_id`、`cache_reused=true` 且导航计数不变；终态持久短名单可仅凭进度和缓存详情恢复 URL、价格位置、评分组成、风险标签与证据；生成清单、契约、Skill 和运行模型严格一致 |
+| 重试次数 | 0/10 |
+| 完成时间 | 2026-07-12 16:44:48 |
+| 备注 | 本 Action 只做离线实现与验证，未打开浏览器或访问闲鱼。第一次正式 Quick-check 为 77 passed，Ruff、6 文件格式检查及定向严格 Pyright 0 错误；官方 Skill 校验通过，生成清单仍为 12 个只读白名单工具且无差异。完整请求回显使用持久缓存键的规范文本与排序词组，可原样重放并保持同一 SHA-256 指纹；原始关键词仍逐字保留。E2E 在研究终态后重建整个 MCP service，仅凭持久短名单与详情 `summary` 恢复 URL、价格百分位、评分组成、风险和证据，并证明相同请求复跑后 `job_id`、指纹及 search/detail/seller/total 导航计数均不变。平台导航计数不包含登录页和静态图片请求。 |
+
+### Action 4.11: 执行真实关键词在线验收 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.9 |
+| 依赖 | Action 4.10 |
 | 描述 | 用户扫码后以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号，完成首次研究和完成后 10 分钟内缓存复跑 |
 | 涉及文件 | 运行产物（禁止提交） |
 | 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 0–3 个基于真实证据且不凑数的推荐；立即重复相同查询并确认复用相同 `job_id` 且新增平台导航为 0 |

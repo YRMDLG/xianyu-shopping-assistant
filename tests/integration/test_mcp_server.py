@@ -351,14 +351,48 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
     assert [query["keyword"] for query in cast(list[dict[str, object]], first["queries"])] == list(
         persisted.query_keywords
     )
+    replay_request = cast(dict[str, object], first["research_request"])
+    persisted_job = mcp_context.repository.get_job(job_id)
+    assert persisted_job is not None
+    assert set(replay_request) == set(request)
+    assert replay_request["original_keyword"] == request["original_keyword"]
+    assert replay_request["alias_keyword"] == request["alias_keyword"]
+    assert replay_request["min_price"] == request["min_price"]
+    assert replay_request["max_price"] == request["max_price"]
+    assert set(cast(list[str], replay_request["exclude_terms"])) == set(cast(list[str], request["exclude_terms"]))
+    assert first["request_fingerprint"] == persisted_job.normalized_request_hash
+    assert first["platform_navigation_counts"] == {"search": 0, "detail": 0, "seller": 0, "total": 0}
 
-    repeated = _success_payload(await mcp_context.server.call_tool("xianyu_start_research", request))
+    timestamp = _format_time(NOW)
+    mcp_context.connection.executemany(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, units, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+        """,
+        (
+            ("observed-search", job_id, "search", 3, timestamp, timestamp, "completed"),
+            ("reserved-search", job_id, "search", 7, timestamp, None, "reserved"),
+            ("observed-detail", job_id, "detail", 2, timestamp, timestamp, "failed"),
+            ("observed-seller", job_id, "seller", 5, timestamp, timestamp, "completed"),
+        ),
+    )
+    mcp_context.connection.commit()
+
+    repeated = _success_payload(await mcp_context.server.call_tool("xianyu_start_research", replay_request))
     progress = _success_payload(await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": job_id}))
     _assert_openapi_response("xianyu_get_research_progress", progress)
     assert repeated["job_id"] == job_id
     assert repeated["cache_reused"] is True
+    assert repeated["research_request"] == replay_request
+    assert repeated["request_fingerprint"] == first["request_fingerprint"]
+    assert repeated["platform_navigation_counts"] == {"search": 1, "detail": 1, "seller": 1, "total": 3}
     assert progress["job_id"] == job_id
     assert progress["revision"] == 0
+    assert progress["research_request"] == replay_request
+    assert progress["request_fingerprint"] == first["request_fingerprint"]
+    assert progress["platform_navigation_counts"] == repeated["platform_navigation_counts"]
     assert progress["counts"] == {
         "raw_items": 0,
         "unique_items": 0,
@@ -391,6 +425,22 @@ async def test_start_progress_jobs_and_cancel_preserve_request_and_cache_identit
         )
     }
     assert listed_ids == {job_id, other.job_id}
+    listed = {
+        cast(str, item["job_id"]): item
+        for item in (
+            *cast(list[dict[str, object]], page_one["items"]),
+            *cast(list[dict[str, object]], page_two["items"]),
+        )
+    }
+    assert listed[job_id]["research_request"] == replay_request
+    assert listed[job_id]["request_fingerprint"] == first["request_fingerprint"]
+    assert listed[job_id]["platform_navigation_counts"] == repeated["platform_navigation_counts"]
+    assert listed[other.job_id]["platform_navigation_counts"] == {
+        "search": 0,
+        "detail": 0,
+        "seller": 0,
+        "total": 0,
+    }
 
     cancelled = _success_payload(
         await mcp_context.server.call_tool(
@@ -1327,6 +1377,19 @@ async def test_candidate_details_are_strictly_isolated_by_job(mcp_context: McpCo
     _set_job_state(mcp_context.connection, first_job.job_id, TaskState.COLLECTING_DETAILS)
     _set_job_state(mcp_context.connection, second_job.job_id, TaskState.COLLECTING_DETAILS)
 
+    unavailable = await mcp_context.server.call_tool(
+        "xianyu_get_candidate_details",
+        {"job_id": first_job.job_id, "candidate_ids": ["shared-item"]},
+    )
+    unavailable_error = _error_payload(unavailable)
+    assert unavailable_error["code"] == "analysis_not_ready"
+    assert unavailable_error["retryable"] is True
+
+    _finish_job_for_analysis(mcp_context, first_job.job_id, item_count=2)
+    ResearchAnalyzer(mcp_context.connection).finalize(first_job.job_id, now=NOW + timedelta(hours=1))
+    _finish_job_for_analysis(mcp_context, second_job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(second_job.job_id, now=NOW + timedelta(hours=1))
+
     first = _success_payload(
         await mcp_context.server.call_tool(
             "xianyu_get_candidate_details",
@@ -1345,6 +1408,16 @@ async def test_candidate_details_are_strictly_isolated_by_job(mcp_context: McpCo
     assert first_detail["price"] == 1234.56
     assert first_detail["description"] == "任务一私有详情证据"
     assert first_detail["interaction_metrics"] == {"view_count": 12, "want_count": 3}
+    summary = cast(dict[str, object], first_detail["summary"])
+    assert summary["item_url"] == "https://www.goofish.com/item?id=shared-item"
+    assert summary["price_percentile"] == 1.0
+    assert summary["score"] is not None
+    assert summary["rank_position"] is not None
+    assert cast(list[object], summary["score_components"])
+    assert isinstance(summary["risk_labels"], list)
+    evidence = cast(dict[str, dict[str, object]], summary["evidence"])
+    assert evidence["title"]["value"] == "任务一商品"
+    assert evidence["price_percentile"]["value"] == 1.0
     long_detail = cast(list[dict[str, object]], first["items"])[1]
     assert len(cast(str, long_detail["description"])) == 20_000
     assert first["missing_candidate_ids"] == ["missing-item"]
@@ -1353,6 +1426,84 @@ async def test_candidate_details_are_strictly_isolated_by_job(mcp_context: McpCo
     assert "任务一私有详情证据" not in json.dumps(second, ensure_ascii=False)
     assert "source_url" not in json.dumps(first, ensure_ascii=False)
     _assert_openapi_response("xianyu_get_candidate_details", first)
+
+
+@pytest.mark.asyncio
+async def test_terminal_shortlist_details_restore_complete_summary_after_service_restart(
+    mcp_context: McpContext,
+) -> None:
+    request = ResearchRequest(
+        original_keyword="跨任务恢复",
+        requirement="优先原盒且无拆修",
+        min_price_cents=90_000,
+        max_price_cents=120_000,
+        region="杭州",
+        condition_terms=("无拆修",),
+        include_terms=("原盒",),
+    )
+    job = mcp_context.repository.create_or_reuse_job(request, now=NOW).job
+    _seed_candidate(
+        mcp_context,
+        job,
+        "resumable-item",
+        title="个人自用原盒整机",
+        price_cents=100_000,
+        score=None,
+        description="个人自用，原盒齐全，无拆修。",
+    )
+    mcp_context.connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, image_requested,
+            seller_status, image_status, requested_at, updated_at
+        ) VALUES (?, 'resumable-item', 1, 1, 0, 'skipped', 'not_requested', ?, ?)
+        """,
+        (job.job_id, _format_time(NOW), _format_time(NOW)),
+    )
+    mcp_context.connection.commit()
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+
+    database_path = Path(str(mcp_context.connection.execute("PRAGMA database_list").fetchone()["file"]))
+    restarted_connection = open_database(database_path)
+    restarted_service = AssistantService(
+        restarted_connection,
+        FakeLoginSession(),
+        exports_dir=mcp_context.exports_dir,
+        images_dir=mcp_context.images_dir,
+        enrichment_submitter=FakeEnrichmentSubmitter(restarted_connection),
+    )
+    restarted_server = create_mcp_server(restarted_service, manifest_path=MANIFEST_PATH)
+    try:
+        progress = _success_payload(
+            await restarted_server.call_tool("xianyu_get_research_progress", {"job_id": job.job_id})
+        )
+        details = _success_payload(
+            await restarted_server.call_tool(
+                "xianyu_get_candidate_details",
+                {"job_id": job.job_id, "candidate_ids": ["resumable-item"]},
+            )
+        )
+        report = _success_payload(
+            await restarted_server.call_tool(
+                "xianyu_get_research_report",
+                {"job_id": job.job_id, "include_top_candidates": True},
+            )
+        )
+    finally:
+        restarted_service.close()
+
+    assert progress["state"] == "completed"
+    assert cast(list[dict[str, object]], progress["shortlist"])[0]["candidate_id"] == "resumable-item"
+    detail_summary = cast(dict[str, object], cast(list[dict[str, object]], details["items"])[0]["summary"])
+    report_summary = cast(list[dict[str, object]], report["top_candidates"])[0]
+    assert detail_summary == report_summary
+    assert detail_summary["item_url"] == "https://www.goofish.com/item?id=resumable-item"
+    assert detail_summary["price_percentile"] is not None
+    assert cast(list[object], detail_summary["score_components"])
+    assert isinstance(detail_summary["risk_labels"], list)
+    assert cast(dict[str, object], detail_summary["evidence"])
+    _assert_openapi_response("xianyu_get_candidate_details", details)
 
 
 @pytest.mark.asyncio
@@ -1371,6 +1522,8 @@ async def test_candidate_detail_batch_limit_keeps_maximum_text_below_registry_bu
             score=None,
             description="😀" * 20_000,
         )
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=len(candidate_ids))
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
 
     result = await mcp_context.server.call_tool(
         "xianyu_get_candidate_details",
@@ -1459,6 +1612,21 @@ async def test_report_and_export_map_complete_local_snapshot(mcp_context: McpCon
     assert report["job_id"] == job.job_id
     assert report["state"] == "completed"
     assert report["analysis_version"] == CURRENT_ANALYSIS_VERSION == 3
+    assert report["research_request"] == {
+        "original_keyword": "市场报告",
+        "alias_keyword": None,
+        "requirement": "",
+        "min_price": None,
+        "max_price": None,
+        "region": None,
+        "condition_terms": [],
+        "include_terms": [],
+        "exclude_terms": [],
+    }
+    persisted_job = mcp_context.repository.get_job(job.job_id)
+    assert persisted_job is not None
+    assert report["request_fingerprint"] == persisted_job.normalized_request_hash
+    assert report["platform_navigation_counts"] == {"search": 0, "detail": 3, "seller": 0, "total": 3}
     assert report["detail_success_rate"] == 1.0
     assert report["seller_success_rate"] is None
     assert report["image_success_rate"] is None

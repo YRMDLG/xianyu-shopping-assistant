@@ -237,6 +237,11 @@ def test_task_states_and_error_envelope_are_stable() -> None:
     assert "relevant_items" in schemas["QueryProgress"]["required"]
     assert "revision" in schemas["ResearchProgress"]["required"]
     assert "shortlist" in schemas["ResearchProgress"]["required"]
+    assert {
+        "research_request",
+        "request_fingerprint",
+        "platform_navigation_counts",
+    } <= set(schemas["ResearchProgress"]["required"])
     assert schemas["ResearchProgress"]["properties"]["revision"] == {"type": "integer", "minimum": 0}
     assert schemas["ResearchProgress"]["properties"]["shortlist"] == {
         "type": "array",
@@ -298,15 +303,74 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert {"rank_position", "first_seen_at", "last_seen_at"} <= set(candidate["required"])
     assert {"scored_items", "images_attempted", "images_succeeded"} <= set(counts["required"])
     assert {"analysis_version", "image_success_rate"} <= set(report["required"])
+    assert {
+        "research_request",
+        "request_fingerprint",
+        "platform_navigation_counts",
+    } <= set(report["required"])
     assert report["properties"]["detail_success_rate"]["type"] == ["number", "null"]
     assert report["properties"]["seller_success_rate"]["type"] == ["number", "null"]
     assert report["properties"]["image_success_rate"]["type"] == ["number", "null"]
     assert schemas["CandidateDetail"]["properties"]["images"]["maxItems"] == 5
+    assert "summary" in schemas["CandidateDetail"]["required"]
+    assert schemas["CandidateDetail"]["properties"]["summary"]["$ref"] == ("#/components/schemas/CandidateSummary")
     assert "format" not in schemas["CandidateDetail"]["properties"]["published_at"]
     assert "frontier" in candidate_page["properties"]["next_cursor"]["description"]
     assert "frontier" in candidate_page["properties"]["has_more"]["description"]
     assert "排除项" in candidate_page["properties"]["total"]["description"]
     assert "详情失败项" in candidate_page["properties"]["total"]["description"]
+
+
+def test_research_observability_responses_are_replayable_and_count_platform_navigation() -> None:
+    schemas = _load_yaml()["components"]["schemas"]
+    request = schemas["ResearchRequest"]
+    navigation_counts = schemas["PlatformNavigationCounts"]
+    expected_request_fields = {
+        "original_keyword",
+        "alias_keyword",
+        "requirement",
+        "min_price",
+        "max_price",
+        "region",
+        "condition_terms",
+        "include_terms",
+        "exclude_terms",
+    }
+
+    assert request["type"] == "object"
+    assert request["additionalProperties"] is False
+    assert set(request["required"]) == expected_request_fields
+    assert set(request["properties"]) == expected_request_fields
+    assert request["properties"]["alias_keyword"]["type"] == ["string", "null"]
+    assert request["properties"]["min_price"]["type"] == ["number", "null"]
+    assert request["properties"]["max_price"]["type"] == ["number", "null"]
+    assert request["properties"]["region"]["type"] == ["string", "null"]
+
+    assert navigation_counts["type"] == "object"
+    assert navigation_counts["additionalProperties"] is False
+    assert navigation_counts["required"] == ["search", "detail", "seller", "total"]
+    assert set(navigation_counts["properties"]) == {"search", "detail", "seller", "total"}
+    assert all(
+        definition
+        == {
+            "type": "integer",
+            "minimum": 0,
+            "description": definition["description"],
+        }
+        for definition in navigation_counts["properties"].values()
+    )
+
+    for response_name in ("ResearchProgress", "ResearchReport"):
+        response = schemas[response_name]
+        assert response["properties"]["research_request"]["$ref"] == ("#/components/schemas/ResearchRequest")
+        assert response["properties"]["request_fingerprint"] == {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": response["properties"]["request_fingerprint"]["description"],
+        }
+        assert response["properties"]["platform_navigation_counts"]["$ref"] == (
+            "#/components/schemas/PlatformNavigationCounts"
+        )
 
 
 def test_generated_manifest_matches_openapi_without_validator_warnings() -> None:

@@ -756,10 +756,119 @@ components:
         seller_status: {$ref: "#/components/schemas/EnrichmentStatus"}
         image_status: {$ref: "#/components/schemas/EnrichmentStatus"}
 
+    ResearchRequest:
+      type: object
+      additionalProperties: false
+      description: 可直接重放 xianyu_start_research 的完整研究请求，所有可选字段均显式回显
+      required:
+        - original_keyword
+        - alias_keyword
+        - requirement
+        - min_price
+        - max_price
+        - region
+        - condition_terms
+        - include_terms
+        - exclude_terms
+      properties:
+        original_keyword:
+          type: string
+          minLength: 1
+          maxLength: 120
+          example: 小米7sPRO12+256
+          description: 用户原始关键词，逐字保留并作为重放时的第一个查询
+        alias_keyword:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 120
+          pattern: ".*\\S.*"
+          description: 重放时使用的唯一规范化别名；未使用别名时为 null
+        requirement:
+          type: string
+          maxLength: 1000
+          description: 重放时保留的人工语义核对摘要；没有额外摘要时为空字符串
+        min_price:
+          type: [number, "null"]
+          minimum: 0
+          multipleOf: 0.01
+          description: 重放时使用的最低人民币价格；未设置时为 null
+        max_price:
+          type: [number, "null"]
+          minimum: 0
+          multipleOf: 0.01
+          description: 重放时使用的最高人民币价格；未设置时为 null
+        region:
+          type: [string, "null"]
+          maxLength: 80
+          pattern: ".*\\S.*"
+          description: 重放时使用的地区筛选文本；未设置时为 null
+        condition_terms:
+          type: array
+          maxItems: 10
+          uniqueItems: true
+          description: 重放时使用的成色或使用状态偏好词；未设置时为空数组
+          items:
+            type: string
+            minLength: 1
+            maxLength: 40
+        include_terms:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          description: 重放时需要优先保留的词；未设置时为空数组
+          items:
+            type: string
+            minLength: 1
+            maxLength: 40
+        exclude_terms:
+          type: array
+          maxItems: 30
+          uniqueItems: true
+          description: 重放时使用的明确排除词；未设置时为空数组
+          items:
+            type: string
+            minLength: 1
+            maxLength: 40
+
+    PlatformNavigationCounts:
+      type: object
+      additionalProperties: false
+      description: 当前研究任务受预算约束的平台页面导航累计计数，不含登录页和静态图片请求
+      required: [search, detail, seller, total]
+      properties:
+        search:
+          type: integer
+          minimum: 0
+          description: 搜索结果页面导航累计次数
+        detail:
+          type: integer
+          minimum: 0
+          description: 商品详情页面导航累计次数
+        seller:
+          type: integer
+          minimum: 0
+          description: 卖家公开主页导航累计次数
+        total:
+          type: integer
+          minimum: 0
+          description: 搜索、详情和卖家页面导航次数之和
+
     ResearchProgress:
       type: object
       additionalProperties: false
-      required: [job_id, state, revision, cache_reused, created_at, updated_at, queries, counts, shortlist]
+      required:
+        - job_id
+        - state
+        - revision
+        - cache_reused
+        - created_at
+        - updated_at
+        - research_request
+        - request_fingerprint
+        - platform_navigation_counts
+        - queries
+        - counts
+        - shortlist
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
         state: {$ref: "#/components/schemas/TaskState"}
@@ -781,6 +890,16 @@ components:
           type: [string, "null"]
         coverage_conclusion:
           type: [string, "null"]
+        research_request:
+          $ref: "#/components/schemas/ResearchRequest"
+          description: 创建当前任务时持久化的完整请求，可直接用于确定性重放
+        request_fingerprint:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: 规范化完整研究请求的稳定 SHA-256 十六进制指纹
+        platform_navigation_counts:
+          $ref: "#/components/schemas/PlatformNavigationCounts"
+          description: 当前任务各类平台页面导航的累计计数
         queries:
           type: array
           minItems: 1
@@ -931,7 +1050,7 @@ components:
     CandidateDetail:
       type: object
       additionalProperties: false
-      required: [candidate_id, item_id, title, price, description, collected_at, image_count, images]
+      required: [candidate_id, item_id, title, price, description, collected_at, image_count, images, summary]
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
@@ -963,6 +1082,9 @@ components:
           type: integer
           minimum: 0
           description: 详情中已缓存的安全图片元数据总数；images 只返回前 5 项
+        summary:
+          $ref: "#/components/schemas/CandidateSummary"
+          description: 与当前详情同一快照的完整候选摘要，供跨任务恢复排名、风险标签和证据
 
     CandidateDetailsResult:
       type: object
@@ -1051,6 +1173,9 @@ components:
         - collected_to
         - cache_reused
         - coverage_conclusion
+        - research_request
+        - request_fingerprint
+        - platform_navigation_counts
         - queries
         - counts
         - detail_success_rate
@@ -1067,6 +1192,16 @@ components:
         collected_to: {type: string, format: date-time}
         cache_reused: {type: boolean}
         coverage_conclusion: {type: string}
+        research_request:
+          $ref: "#/components/schemas/ResearchRequest"
+          description: 创建当前任务时持久化的完整请求，可直接用于确定性重放
+        request_fingerprint:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: 规范化完整研究请求的稳定 SHA-256 十六进制指纹
+        platform_navigation_counts:
+          $ref: "#/components/schemas/PlatformNavigationCounts"
+          description: 当前任务各类平台页面导航的最终累计计数
         queries:
           type: array
           minItems: 1

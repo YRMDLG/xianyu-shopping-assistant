@@ -36,7 +36,9 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 4. 只调用一次 `xianyu_start_research`。原样传入 `original_keyword`，可选传入唯一别名和筛选条件，并保存返回的 `job_id`。
 5. 若返回 `cache_reused=true`，继续使用同一任务并在最终报告中说明缓存复用。活动的同条件任务始终复用；终态任务只在 `finished_at` 后 10 分钟内复用。不得为了刷新结果重复创建相同任务。
 
-用户要求继续既有任务时，优先使用已知 `job_id`；必要时用 `xianyu_list_research_jobs` 查找本地任务，不访问平台，也不另建重复任务。任务列表不含完整筛选条件，不得仅凭关键词认定两个任务相同；存在多个可能任务时，展示 `job_id`、关键词和状态让用户选择。
+单个研究任务只在当前 Codex 任务的 MCP 运行时活动期间推进，不会脱离它在后台运行。新建 Codex 任务后可以恢复：优先使用已知 `job_id`；否则调用 `xianyu_list_research_jobs` 查找本地任务。列表每个条目与 `xianyu_get_research_progress` 都回显完整 `research_request` 和 `request_fingerprint`。先把当前需求结构化为完整请求并与 `research_request` 的全部字段逐字段完全匹配，再核对列表与进度的指纹相同，随后才恢复该 `job_id`；不得仅凭关键词匹配。用户只说“继续”且存在多个精确候选时，展示 `job_id`、完整请求和状态让用户选择。该恢复过程不访问平台，也不另建重复任务。
+
+若用户要求缓存复跑验收，先在首次终态进度或报告中记录 `job_id`、`request_fingerprint` 及 `platform_navigation_counts.search`、`detail`、`seller`、`total`。在 `finished_at` 后 10 分钟内，把回显的完整 `research_request` 不增、不减、不改地重放给一次 `xianyu_start_research`。只有返回同一 `job_id`、`cache_reused=true`、相同 `request_fingerprint`，并且上述三类计数及 `total` 与重放前完全不变，才可判定缓存复跑通过；任一条件不符都报告验收失败，不继续重放。
 
 ## 3. 按状态机推进
 
@@ -107,7 +109,7 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 
 若 `partial` 任务返回 `report_not_ready`，只使用进度和已缓存证据说明覆盖不足，不重复读取报告，也不输出购买推荐。
 
-跨对话恢复到 `enriching` 或终态时，必须使用 `xianyu_get_research_progress` 返回的持久 `shortlist`，按 `rank` 恢复原提交顺序，并从 `seller_requested`、`image_requested` 恢复原 20/10 集合。读取详情和图片时只能使用这个同一集合，不调用 `xianyu_list_candidates` 重新形成不同前沿，也不重复提交短名单。`enriching` 状态却返回空 `shortlist` 时停止并报告本地状态不一致；终态为空时只按报告说明无可用调查短名单，不猜测 ID。
+跨 Codex 新任务恢复到 `enriching` 或终态时，必须使用 `xianyu_get_research_progress` 返回的持久 `shortlist`，按 `rank` 恢复原提交顺序，并从 `seller_requested`、`image_requested` 恢复原 20/10 集合。读取详情和图片时只能使用这个同一集合，不调用 `xianyu_list_candidates` 重新形成不同前沿，也不重复提交短名单。终态调用 `xianyu_get_candidate_details` 后，必须从每个 `items[].summary` 恢复 `item_url`、`price_percentile`、`score_components`、`risk_labels` 和 `evidence`，并与完整详情共同形成推荐证据；不得用报告摘要或记忆补齐。任何候选缺少 `summary` 都必须从推荐集合移除并报告证据不完整，不得推荐。`enriching` 状态却返回空 `shortlist` 时停止并报告本地状态不一致；终态为空时只按报告说明无可用调查短名单，不猜测 ID。
 
 `xianyu_export_dataset` 只在用户明确要求导出完整数据时调用；格式只能是 `jsonl` 或 `csv`，不得传入路径。用户明确要求逐页审计时可以使用 `xianyu_list_candidates` 的不透明游标读取完整数据，但常规推荐不得这样消耗单次上下文。
 
@@ -125,7 +127,7 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 
 最终答复必须包含：
 
-- 采集时间范围、任务状态、缓存是否复用和 `coverage_conclusion`。
+- 采集时间范围、任务状态、缓存是否复用、`request_fingerprint`、`platform_navigation_counts` 和 `coverage_conclusion`。
 - 原始关键词与可选别名分别对应的已采页数、原始数、去重数、相关数、`coverage` 和 `stop_reason`。契约不提供缺失页数；未知时不得自行计算。
 - 全局原始数、去重数、相关/不确定/排除数、详情成功率、卖家成功率、图片成功率和价格统计 `sample_size`。成功率为 `null` 表示没有可计算样本，不得写成 0% 或 100%。
 - 每个推荐的真实标题、价格、商品链接、价格位置、需求匹配证据、描述/成色证据、卖家公开指标、风险标签及选择理由。
@@ -134,4 +136,4 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 
 引用字段来源并区分“列表”“详情”“卖家”“派生评分”。不得把 `seller_signal`、互动数、图片或低价单独解释成卖家可靠，也不得宣称账号零风险、商品仍在售或一定值得买。
 
-`cache_reused=true` 表示活动的同条件研究任务始终复用，或终态任务在 `finished_at` 后 10 分钟内被复用；不代表每一页都是缓存响应。价格统计只覆盖相关、详情成功且价格为正的样本；引用分位数时必须同时给出 `sample_size`。
+`cache_reused=true` 表示活动的同条件研究任务始终复用，或终态任务在 `finished_at` 后 10 分钟内被复用；不代表每一页都是缓存响应。缓存验收还必须证明同一 `job_id`、相同请求指纹和全部平台导航计数不变。价格统计只覆盖相关、详情成功且价格为正的样本；引用分位数时必须同时给出 `sample_size`。

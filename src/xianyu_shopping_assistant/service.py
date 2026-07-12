@@ -91,6 +91,7 @@ _DOMAIN_ERROR_MESSAGES: Final = {
     "research_start_failed": "研究任务无法安全创建或复用。",
     "jobs_page_invalid": "研究任务分页参数或游标无效。",
     "candidate_page_invalid": "候选分页参数、游标或本地快照无效。",
+    "candidate_details_unavailable": "候选详情无法从当前本地分析快照安全读取。",
     "shortlist_rejected": "短名单与当前研究任务状态不一致。",
     "report_unavailable": "研究报告无法从当前本地快照安全读取。",
     "export_failed": "数据集无法写入固定导出目录。",
@@ -386,6 +387,25 @@ class CandidateEnrichmentOutput(_OutputModel):
     image_status: EnrichmentStatusValue
 
 
+class ResearchRequestOutput(_OutputModel):
+    original_keyword: str = Field(min_length=1, max_length=120)
+    alias_keyword: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"\S")
+    requirement: str = Field(max_length=1000)
+    min_price: float | int | None = Field(default=None, ge=0)
+    max_price: float | int | None = Field(default=None, ge=0)
+    region: str | None = Field(default=None, max_length=80, pattern=r"\S")
+    condition_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(max_length=10)
+    include_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(max_length=20)
+    exclude_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(max_length=30)
+
+
+class PlatformNavigationCountsOutput(_OutputModel):
+    search: int = Field(ge=0)
+    detail: int = Field(ge=0)
+    seller: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+
 class ResearchProgressOutput(_OutputModel):
     job_id: str = Field(pattern=_JOB_ID_PATTERN)
     state: TaskStateValue
@@ -396,6 +416,9 @@ class ResearchProgressOutput(_OutputModel):
     resume_at: datetime | None = None
     pause_reason: str | None = None
     coverage_conclusion: str | None = None
+    research_request: ResearchRequestOutput
+    request_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    platform_navigation_counts: PlatformNavigationCountsOutput
     queries: list[QueryProgressOutput] = Field(min_length=1, max_length=2)
     counts: ResearchCountsOutput
     shortlist: list[CandidateEnrichmentOutput] = Field(max_length=20)
@@ -484,6 +507,7 @@ class CandidateDetailOutput(_OutputModel):
     seller: SellerSnapshotOutput | None = None
     image_count: int = Field(ge=0)
     images: list[ImageEvidenceOutput] = Field(max_length=5)
+    summary: CandidateSummaryOutput
 
 
 class CandidateDetailsOutput(_OutputModel):
@@ -521,6 +545,9 @@ class ResearchReportOutput(_OutputModel):
     collected_to: datetime
     cache_reused: bool
     coverage_conclusion: str
+    research_request: ResearchRequestOutput
+    request_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    platform_navigation_counts: PlatformNavigationCountsOutput
     queries: list[QueryProgressOutput] = Field(min_length=1, max_length=2)
     counts: ResearchCountsOutput
     detail_success_rate: float | None = Field(default=None, ge=0, le=1)
@@ -804,9 +831,15 @@ class AssistantService:
     async def _handle_get_candidate_details(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(CandidateIdsRequest, arguments, "xianyu_get_candidate_details")
         async with self._operation_lock:
-            self._require_job(request.job_id)
-            output = self._candidate_details(request.job_id, request.candidate_ids)
-            return _model_payload(output)
+            try:
+                self._ensure_terminal_analysis_current(self._require_job(request.job_id))
+                with _read_snapshot(self._connection):
+                    snapshot_job = self._require_job(request.job_id)
+                    ranked = self._frontier_ranked_candidates(snapshot_job)
+                    output = self._candidate_details(request.job_id, request.candidate_ids, ranked)
+                    return _model_payload(output)
+            except (AnalysisError, RepositoryError) as error:
+                raise _domain_error("candidate_details_unavailable", error, retryable=False) from None
 
     async def _handle_get_candidate_images(self, arguments: Mapping[str, JsonValue]) -> RichToolResult:
         request = _parse_request(CandidateImagesRequest, arguments, "xianyu_get_candidate_images")
@@ -834,7 +867,14 @@ class AssistantService:
                     retryable=True,
                     details={"job_id": request.job_id},
                 )
-            return _model_payload(self._report(report, include_top_candidates=request.include_top_candidates))
+            try:
+                with _read_snapshot(self._connection):
+                    job = self._require_job(request.job_id)
+                    return _model_payload(
+                        self._report(report, job=job, include_top_candidates=request.include_top_candidates)
+                    )
+            except (AnalysisError, RepositoryError) as error:
+                raise _domain_error("report_unavailable", error, retryable=False) from None
 
     async def _handle_export_dataset(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(ExportRequest, arguments, "xianyu_export_dataset")
@@ -1037,10 +1077,49 @@ class AssistantService:
             resume_at=job.resume_at,
             pause_reason=job.pause_reason,
             coverage_conclusion=job.coverage_conclusion,
+            research_request=self._research_request(job),
+            request_fingerprint=job.normalized_request_hash,
+            platform_navigation_counts=self._platform_navigation_counts(job.job_id),
             queries=[_query_progress(query) for query in queries],
             counts=self._counts(job.job_id),
             shortlist=self._shortlist(job.job_id),
         )
+
+    def _research_request(self, job: JobRecord) -> ResearchRequestOutput:
+        request = self._jobs.get_research_request(job.job_id)
+        return ResearchRequestOutput(
+            original_keyword=request.original_keyword,
+            alias_keyword=request.alias_keyword,
+            requirement=request.requirement,
+            min_price=None if request.min_price_cents is None else _cents_to_yuan(request.min_price_cents),
+            max_price=None if request.max_price_cents is None else _cents_to_yuan(request.max_price_cents),
+            region=request.region,
+            condition_terms=list(request.condition_terms),
+            include_terms=list(request.include_terms),
+            exclude_terms=list(request.exclude_terms),
+        )
+
+    def _platform_navigation_counts(self, job_id: str) -> PlatformNavigationCountsOutput:
+        row = self._connection.execute(
+            """
+            SELECT sum(navigation_kind = 'search') AS search_count,
+                   sum(navigation_kind = 'detail') AS detail_count,
+                   sum(navigation_kind = 'seller') AS seller_count,
+                   count(*) AS total_count
+            FROM budget_event
+            WHERE job_id = ? AND platform_called_at IS NOT NULL
+            """,
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("研究任务平台导航计数读取失败。")
+        search = int(row["search_count"] or 0)
+        detail = int(row["detail_count"] or 0)
+        seller = int(row["seller_count"] or 0)
+        total = int(row["total_count"] or 0)
+        if search + detail + seller != total:
+            raise RepositoryError("研究任务平台导航计数不满足闭包约束。")
+        return PlatformNavigationCountsOutput(search=search, detail=detail, seller=seller, total=total)
 
     def _shortlist(self, job_id: str) -> list[CandidateEnrichmentOutput]:
         rows = tuple(
@@ -1295,7 +1374,12 @@ class AssistantService:
             total=total_page.total,
         )
 
-    def _candidate_details(self, job_id: str, candidate_ids: Sequence[str]) -> CandidateDetailsOutput:
+    def _candidate_details(
+        self,
+        job_id: str,
+        candidate_ids: Sequence[str],
+        ranked: Mapping[str, CandidateAnalysis],
+    ) -> CandidateDetailsOutput:
         placeholders = ",".join("?" for _ in candidate_ids)
         rows = self._connection.execute(
             f"""
@@ -1316,6 +1400,17 @@ class AssistantService:
             (job_id, *candidate_ids),
         )
         by_id = {str(row["item_id"]): row for row in rows}
+        unavailable = [
+            candidate_id for candidate_id in candidate_ids if candidate_id in by_id and candidate_id not in ranked
+        ]
+        if unavailable:
+            raise _tool_error(
+                "candidate_summary_unavailable",
+                "候选详情缺少当前分析快照中的排名证据，已拒绝返回不完整摘要。",
+                retryable=False,
+                details={"job_id": job_id, "candidate_ids": cast(JsonValue, unavailable)},
+            )
+        display = self._candidate_display(job_id, tuple(by_id))
         items: list[CandidateDetailOutput] = []
         missing: list[str] = []
         for candidate_id in candidate_ids:
@@ -1323,6 +1418,10 @@ class AssistantService:
             if row is None:
                 missing.append(candidate_id)
                 continue
+            display_row = display.get(candidate_id)
+            analysis = ranked.get(candidate_id)
+            if display_row is None or analysis is None:
+                raise RepositoryError("候选详情与当前分析快照关联不一致。")
             image_rows = tuple(
                 self._connection.execute(
                     "SELECT * FROM item_image WHERE job_id = ? AND item_id = ? ORDER BY position LIMIT 5",
@@ -1358,6 +1457,23 @@ class AssistantService:
                     seller=_seller_snapshot(row),
                     image_count=image_count,
                     images=[_image_evidence(image) for image in image_rows],
+                    summary=_candidate_summary_output(
+                        item_id=candidate_id,
+                        title=str(row["title"]),
+                        price_cents=int(row["price_cents"]),
+                        relevance=str(display_row["relevance"]),
+                        exclusion_reason=(
+                            None if display_row["exclusion_reason"] is None else str(display_row["exclusion_reason"])
+                        ),
+                        detail_status=str(display_row["detail_status"]),
+                        score=analysis.score,
+                        rank_position=analysis.rank_position,
+                        first_seen_at=_parse_time(str(display_row["first_seen_at"])),
+                        last_seen_at=_parse_time(str(display_row["last_seen_at"])),
+                        region=analysis.region,
+                        condition=analysis.condition_text,
+                        analysis=analysis,
+                    ),
                 )
             )
         return CandidateDetailsOutput(job_id=job_id, items=items, missing_candidate_ids=missing)
@@ -1483,7 +1599,20 @@ class AssistantService:
             ),
         )
 
-    def _report(self, report: ResearchReport, *, include_top_candidates: bool) -> ResearchReportOutput:
+    def _report(
+        self,
+        report: ResearchReport,
+        *,
+        job: JobRecord,
+        include_top_candidates: bool,
+    ) -> ResearchReportOutput:
+        if (
+            job.job_id != report.job_id
+            or job.state is not report.state
+            or job.analysis_version != report.analysis_version
+            or job.analysis_revision != job.revision
+        ):
+            raise AnalysisError("市场报告与当前研究任务快照不一致。")
         top = report.top_candidates if include_top_candidates else ()
         display = self._candidate_display(report.job_id, tuple(candidate.item_id for candidate in top))
         summaries: list[CandidateSummaryOutput] = []
@@ -1516,6 +1645,9 @@ class AssistantService:
             collected_to=report.collected_to,
             cache_reused=report.cache_reused,
             coverage_conclusion=report.coverage_conclusion,
+            research_request=self._research_request(job),
+            request_fingerprint=job.normalized_request_hash,
+            platform_navigation_counts=self._platform_navigation_counts(job.job_id),
             queries=[
                 QueryProgressOutput(
                     keyword=query.keyword,
