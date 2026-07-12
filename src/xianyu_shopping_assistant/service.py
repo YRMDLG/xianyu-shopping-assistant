@@ -56,6 +56,7 @@ from xianyu_shopping_assistant.session import (
     LoginOpenResult,
     LoginState,
     SessionError,
+    SessionStateError,
 )
 
 _JOB_ID_PATTERN: Final = r"^[0-9a-f]{32}$"
@@ -1729,7 +1730,10 @@ def _tool_error(
 
 def _domain_error(code: str, error: Exception, *, retryable: bool) -> ToolError:
     message = _DOMAIN_ERROR_MESSAGES.get(code, "本地组件拒绝了当前操作，内部异常内容已隐藏。")
-    return _tool_error(code, message, retryable=retryable, details={"error_type": type(error).__name__})
+    details: dict[str, JsonValue] = {"error_type": type(error).__name__}
+    if isinstance(error, SessionStateError):
+        details["stage"] = error.stage.value
+    return _tool_error(code, message, retryable=retryable, details=details)
 
 
 def _price_to_cents(value: PriceInput | None) -> int | None:

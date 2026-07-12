@@ -34,7 +34,7 @@ from playwright.async_api import (
 from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from xianyu_shopping_assistant.config import AppConfig
 from xianyu_shopping_assistant.safety import (
@@ -78,8 +78,27 @@ class SessionPlatformError(SessionError):
     """表示当前平台不支持所需的 Windows 安全能力。"""
 
 
+class SessionFailureStage(StrEnum):
+    """可安全返回给本地调用方的登录态失败阶段，不包含凭据或路径。"""
+
+    STORAGE_SCHEMA = "storage_schema"
+    STATE_READ = "state_read"
+    STATE_ENCRYPT = "state_encrypt"
+    STATE_DECRYPT = "state_decrypt"
+    STATE_WRITE = "state_write"
+
+
 class SessionStateError(SessionError):
     """表示加密登录态缺失、损坏或无法安全保存。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: SessionFailureStage = SessionFailureStage.STORAGE_SCHEMA,
+    ) -> None:
+        super().__init__(message)
+        self.stage = stage
 
 
 class LoginConfirmationError(SessionError):
@@ -127,6 +146,31 @@ class StorageCookieModel(_StrictStateModel):
     http_only: bool = Field(alias="httpOnly", repr=False)
     secure: bool = Field(repr=False)
     same_site: Literal["Strict", "Lax", "None"] = Field(alias="sameSite", repr=False)
+    partition_key: str | None = Field(
+        default=None,
+        alias="partitionKey",
+        min_length=1,
+        max_length=4096,
+        repr=False,
+    )
+    cross_site_ancestor: bool | None = Field(
+        default=None,
+        alias="_crHasCrossSiteAncestor",
+        repr=False,
+    )
+
+    @field_validator("partition_key")
+    @classmethod
+    def require_allowed_partition_origin(cls, value: str | None) -> str | None:
+        if value is not None and not _is_allowed_auth_origin(value):
+            raise ValueError("分区 Cookie 顶层站点必须是允许的 HTTPS 登录域")
+        return value
+
+    @model_validator(mode="after")
+    def require_partition_key_for_cross_site_metadata(self) -> Self:
+        if self.cross_site_ancestor is not None and self.partition_key is None:
+            raise ValueError("分区 Cookie 元数据缺少顶层站点")
+        return self
 
 
 class LocalStorageEntryModel(_StrictStateModel):
@@ -183,25 +227,25 @@ class StorageStateModel(_StrictStateModel):
 
     def to_json_bytes(self) -> bytes:
         """序列化为仅存在于内存中的紧凑 UTF-8 JSON。"""
-        payload = self.model_dump_json(by_alias=True, exclude_none=False).encode("utf-8")
+        payload = self.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
         if len(payload) > _MAX_PLAINTEXT_BYTES:
             raise SessionStateError("浏览器登录态超过本地安全大小上限。")
         return payload
 
     def to_playwright(self) -> StorageState:
         """转换为 Playwright 官方内存 storage_state 类型。"""
-        return cast(StorageState, self.model_dump(mode="python", by_alias=True))
+        return cast(StorageState, self.model_dump(mode="python", by_alias=True, exclude_none=True))
 
     def restricted_to_auth_domains(self) -> StorageStateModel:
         """只保留闲鱼登录所需根域的 Cookie 与 HTTPS origin。"""
         payload: dict[str, object] = {
             "cookies": [
-                cookie.model_dump(mode="python", by_alias=True)
+                cookie.model_dump(mode="python", by_alias=True, exclude_none=True)
                 for cookie in self.cookies
                 if _is_allowed_auth_cookie_domain(cookie.domain)
             ],
             "origins": [
-                origin.model_dump(mode="python", by_alias=True)
+                origin.model_dump(mode="python", by_alias=True, exclude_none=True)
                 for origin in self.origins
                 if _is_allowed_auth_origin(origin.origin)
             ],
@@ -280,15 +324,32 @@ class WindowsDpapiProtector:
 
     def protect(self, plaintext: bytes) -> bytes:
         """使用当前 Windows 用户身份加密非空字节。"""
-        return self._transform(self._bindings.protect, plaintext, operation="加密")
+        return self._transform(
+            self._bindings.protect,
+            plaintext,
+            operation="加密",
+            stage=SessionFailureStage.STATE_ENCRYPT,
+        )
 
     def unprotect(self, ciphertext: bytes) -> bytes:
         """使用当前 Windows 用户身份解密非空字节。"""
-        return self._transform(self._bindings.unprotect, ciphertext, operation="解密")
+        return self._transform(
+            self._bindings.unprotect,
+            ciphertext,
+            operation="解密",
+            stage=SessionFailureStage.STATE_DECRYPT,
+        )
 
-    def _transform(self, function: _NativeFunction, payload: bytes, *, operation: str) -> bytes:
+    def _transform(
+        self,
+        function: _NativeFunction,
+        payload: bytes,
+        *,
+        operation: str,
+        stage: SessionFailureStage,
+    ) -> bytes:
         if not payload:
-            raise SessionStateError(f"DPAPI {operation}输入不能为空。")
+            raise SessionStateError(f"DPAPI {operation}输入不能为空。", stage=stage)
         buffer_type = ctypes.c_ubyte * len(payload)
         input_buffer = buffer_type.from_buffer_copy(payload)
         input_blob = _DataBlob(
@@ -311,9 +372,12 @@ class WindowsDpapiProtector:
             )
             if not succeeded:
                 error_code = ctypes.get_last_error()
-                raise SessionStateError(f"DPAPI {operation}失败（Windows 错误码 {error_code}）。")
+                raise SessionStateError(
+                    f"DPAPI {operation}失败（Windows 错误码 {error_code}）。",
+                    stage=stage,
+                )
             if not output_blob.pb_data or output_blob.cb_data <= 0:
-                raise SessionStateError(f"DPAPI {operation}返回了无效结果。")
+                raise SessionStateError(f"DPAPI {operation}返回了无效结果。", stage=stage)
             return ctypes.string_at(output_blob.pb_data, int(output_blob.cb_data))
         finally:
             if output_blob.pb_data:
@@ -325,7 +389,10 @@ class EncryptedStorageStateStore:
 
     def __init__(self, path: Path, protector: DataProtector) -> None:
         if not path.is_absolute():
-            raise SessionStateError("登录态文件必须使用固定绝对路径。")
+            raise SessionStateError(
+                "登录态文件必须使用固定绝对路径。",
+                stage=SessionFailureStage.STATE_WRITE,
+            )
         self._path = path
         self._protector = protector
 
@@ -345,24 +412,42 @@ class EncryptedStorageStateStore:
         except FileNotFoundError:
             return None
         except OSError:
-            raise SessionStateError("无法读取本地加密登录态文件。") from None
+            raise SessionStateError(
+                "无法读取本地加密登录态文件。",
+                stage=SessionFailureStage.STATE_READ,
+            ) from None
         if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
-            raise SessionStateError("本地登录态路径不是安全的普通文件。")
+            raise SessionStateError(
+                "本地登录态路径不是安全的普通文件。",
+                stage=SessionFailureStage.STATE_READ,
+            )
         if not len(_STATE_FILE_HEADER) < file_stat.st_size <= _MAX_ENCRYPTED_FILE_BYTES:
-            raise SessionStateError("本地加密登录态文件大小无效。")
+            raise SessionStateError(
+                "本地加密登录态文件大小无效。",
+                stage=SessionFailureStage.STATE_READ,
+            )
         try:
             envelope = self._path.read_bytes()
         except OSError:
-            raise SessionStateError("无法读取本地加密登录态文件。") from None
+            raise SessionStateError(
+                "无法读取本地加密登录态文件。",
+                stage=SessionFailureStage.STATE_READ,
+            ) from None
         if not envelope.startswith(_STATE_FILE_HEADER):
-            raise SessionStateError("本地登录态文件格式或版本无效。")
+            raise SessionStateError(
+                "本地登录态文件格式或版本无效。",
+                stage=SessionFailureStage.STATE_READ,
+            )
         ciphertext = envelope[len(_STATE_FILE_HEADER) :]
         try:
             plaintext = self._protector.unprotect(ciphertext)
         except SessionError:
             raise
         except Exception:
-            raise SessionStateError("本地登录态无法解密，未进行明文降级。") from None
+            raise SessionStateError(
+                "本地登录态无法解密，未进行明文降级。",
+                stage=SessionFailureStage.STATE_DECRYPT,
+            ) from None
         return StorageStateModel.from_json_bytes(plaintext).restricted_to_auth_domains()
 
     def save(self, state: StorageStateModel | Mapping[str, object]) -> None:
@@ -375,14 +460,30 @@ class EncryptedStorageStateStore:
         except SessionError:
             raise
         except Exception:
-            raise SessionStateError("本地登录态加密失败，旧状态保持不变。") from None
+            raise SessionStateError(
+                "本地登录态加密失败，旧状态保持不变。",
+                stage=SessionFailureStage.STATE_ENCRYPT,
+            ) from None
         envelope = _STATE_FILE_HEADER + ciphertext
         if len(envelope) > _MAX_ENCRYPTED_FILE_BYTES:
-            raise SessionStateError("加密登录态超过本地安全大小上限。")
+            raise SessionStateError(
+                "加密登录态超过本地安全大小上限。",
+                stage=SessionFailureStage.STATE_WRITE,
+            )
 
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        if self._path.is_symlink() or (self._path.exists() and not self._path.is_file()):
-            raise SessionStateError("本地登录态目标不是安全的普通文件。")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            unsafe_target = self._path.is_symlink() or (self._path.exists() and not self._path.is_file())
+        except OSError:
+            raise SessionStateError(
+                "无法准备加密登录态保存目录，旧状态保持不变。",
+                stage=SessionFailureStage.STATE_WRITE,
+            ) from None
+        if unsafe_target:
+            raise SessionStateError(
+                "本地登录态目标不是安全的普通文件。",
+                stage=SessionFailureStage.STATE_WRITE,
+            )
         descriptor = -1
         temporary_path: Path | None = None
         try:
@@ -400,12 +501,17 @@ class EncryptedStorageStateStore:
             os.replace(temporary_path, self._path)
             temporary_path = None
         except OSError:
-            raise SessionStateError("无法原子保存加密登录态，旧状态保持不变。") from None
+            raise SessionStateError(
+                "无法原子保存加密登录态，旧状态保持不变。",
+                stage=SessionFailureStage.STATE_WRITE,
+            ) from None
         finally:
             if descriptor >= 0:
-                os.close(descriptor)
+                with suppress(OSError):
+                    os.close(descriptor)
             if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    temporary_path.unlink(missing_ok=True)
 
 
 class LoginState(StrEnum):

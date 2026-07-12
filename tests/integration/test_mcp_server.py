@@ -36,7 +36,13 @@ from xianyu_shopping_assistant.repository import (
 )
 from xianyu_shopping_assistant.safety import RiskPausedError
 from xianyu_shopping_assistant.service import AssistantService
-from xianyu_shopping_assistant.session import LoginOpenResult, LoginPageError, LoginState
+from xianyu_shopping_assistant.session import (
+    LoginOpenResult,
+    LoginPageError,
+    LoginState,
+    SessionFailureStage,
+    SessionStateError,
+)
 from xianyu_shopping_assistant.storage import initialize_database, open_database
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -321,6 +327,19 @@ async def test_status_and_confirmed_login_return_only_minimized_state(mcp_contex
     failed_payload = _error_payload(failed_login)
     assert failed_payload["code"] == "login_failed"
     assert "login-secret-value" not in json.dumps(failed_payload, ensure_ascii=False)
+
+    mcp_context.login.error = SessionStateError(
+        "Cookie=storage-secret-value",
+        stage=SessionFailureStage.STATE_WRITE,
+    )
+    failed_state_save = await mcp_context.server.call_tool("xianyu_open_login", {"confirm": True})
+    failed_state_payload = _error_payload(failed_state_save)
+    assert failed_state_payload["code"] == "login_failed"
+    assert failed_state_payload["details"] == {
+        "error_type": "SessionStateError",
+        "stage": "state_write",
+    }
+    assert "storage-secret-value" not in json.dumps(failed_state_payload, ensure_ascii=False)
 
 
 @pytest.mark.asyncio

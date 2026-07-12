@@ -57,6 +57,7 @@ from xianyu_shopping_assistant.session import (
     LoginTimeoutError,
     PlatformSafetyNavigator,
     PlaywrightChromeBackend,
+    SessionFailureStage,
     SessionPlatformError,
     SessionStateError,
     StorageStateModel,
@@ -94,6 +95,18 @@ def _valid_state(label: str = "primary") -> dict[str, object]:
             }
         ],
     }
+
+
+def _partitioned_state(
+    label: str = "partitioned",
+    *,
+    cross_site_ancestor: bool = True,
+) -> dict[str, object]:
+    state = _valid_state(label)
+    cookies = cast(list[dict[str, object]], state["cookies"])
+    cookies[0]["partitionKey"] = "https://www.goofish.com"
+    cookies[0]["_crHasCrossSiteAncestor"] = cross_site_ancestor
+    return state
 
 
 class _ReversingProtector:
@@ -136,8 +149,9 @@ def test_windows_dpapi_roundtrip_is_user_bound_and_tamper_evident() -> None:
     assert first != second
     assert protector.unprotect(first) == plaintext
     tampered = first[:-1] + bytes((first[-1] ^ 0x01,))
-    with pytest.raises(SessionStateError, match="DPAPI 解密失败"):
+    with pytest.raises(SessionStateError, match="DPAPI 解密失败") as error:
         protector.unprotect(tampered)
+    assert error.value.stage is SessionFailureStage.STATE_DECRYPT
 
 
 def test_non_windows_dpapi_refuses_plaintext_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,6 +177,68 @@ def test_encrypted_store_roundtrip_never_writes_plaintext(tmp_path: Path) -> Non
     assert store.exists() is True
     assert store.load() == state
     assert list(state_path.parent.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("cross_site_ancestor", [True, False])
+def test_partitioned_playwright_cookie_state_is_strictly_preserved_and_restored(
+    tmp_path: Path,
+    cross_site_ancestor: bool,
+) -> None:
+    raw_state = _partitioned_state(cross_site_ancestor=cross_site_ancestor)
+
+    model = StorageStateModel.from_mapping(raw_state)
+    serialized = cast(dict[str, object], json.loads(model.to_json_bytes()))
+    serialized_cookie = cast(list[dict[str, object]], serialized["cookies"])[0]
+    playwright_cookies = model.to_playwright().get("cookies")
+    assert playwright_cookies is not None
+    playwright_cookie = cast(list[dict[str, object]], playwright_cookies)[0]
+
+    assert serialized_cookie["partitionKey"] == "https://www.goofish.com"
+    assert serialized_cookie["_crHasCrossSiteAncestor"] is cross_site_ancestor
+    assert playwright_cookie == serialized_cookie
+    assert "partitionKey" not in cast(list[dict[str, object]], serialized["cookies"])[1]
+    assert "_crHasCrossSiteAncestor" not in cast(list[dict[str, object]], serialized["cookies"])[1]
+
+    store = EncryptedStorageStateStore(
+        (tmp_path / "partitioned-state.dpapi").resolve(),
+        _ReversingProtector(),
+    )
+    store.save(model)
+    assert store.load() == model
+
+
+@pytest.mark.parametrize(
+    "cookie_update",
+    [
+        {"unknownCookieField": "拒绝"},
+        {"partitionKey": "http://www.goofish.com"},
+        {"partitionKey": "https://example.invalid"},
+        {"partitionKey": 123},
+        {"_crHasCrossSiteAncestor": True},
+        {
+            "partitionKey": "https://www.goofish.com",
+            "_crHasCrossSiteAncestor": "true",
+        },
+    ],
+)
+def test_partitioned_cookie_state_rejects_unknown_or_unsafe_shapes(cookie_update: dict[str, object]) -> None:
+    raw_state = _valid_state("partitioned-invalid")
+    cookies = cast(list[dict[str, object]], raw_state["cookies"])
+    cookies[0].update(cookie_update)
+
+    with pytest.raises(SessionStateError) as error:
+        StorageStateModel.from_mapping(raw_state)
+
+    assert error.value.stage is SessionFailureStage.STORAGE_SCHEMA
+
+
+def test_storage_state_rejects_indexed_db_when_capture_is_explicitly_disabled() -> None:
+    raw_state = _valid_state("unexpected-indexed-db")
+    origins = cast(list[dict[str, object]], raw_state["origins"])
+    origins[0]["indexedDB"] = []
+
+    with pytest.raises(SessionStateError):
+        StorageStateModel.from_mapping(raw_state)
 
 
 @pytest.mark.parametrize(
@@ -239,6 +315,7 @@ def test_encrypted_store_failures_keep_old_ciphertext_and_remove_temp_files(
     with pytest.raises(SessionStateError, match="旧状态保持不变") as protect_error:
         store.save(_valid_state("new-protect"))
     assert "不应泄露" not in str(protect_error.value)
+    assert protect_error.value.stage is SessionFailureStage.STATE_ENCRYPT
     assert state_path.read_bytes() == old_ciphertext
 
     protector.fail_protect = False
@@ -250,13 +327,58 @@ def test_encrypted_store_failures_keep_old_ciphertext_and_remove_temp_files(
     with pytest.raises(SessionStateError, match="旧状态保持不变") as replace_error:
         store.save(_valid_state("new-replace"))
     assert "不应泄露" not in str(replace_error.value)
+    assert replace_error.value.stage is SessionFailureStage.STATE_WRITE
     assert state_path.read_bytes() == old_ciphertext
     assert list(state_path.parent.glob("*.tmp")) == []
+
+    original_unlink = Path.unlink
+
+    def fail_temporary_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path.suffix == ".tmp":
+            raise PermissionError("不应覆盖原始写入错误")
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_temporary_unlink)
+    with pytest.raises(SessionStateError, match="旧状态保持不变") as cleanup_error:
+        store.save(_valid_state("new-cleanup-failure"))
+    assert cleanup_error.value.stage is SessionFailureStage.STATE_WRITE
+    assert "不应覆盖" not in str(cleanup_error.value)
+    assert state_path.read_bytes() == old_ciphertext
+    assert len(list(state_path.parent.glob("*.tmp"))) == 1
 
     protector.fail_unprotect = True
     with pytest.raises(SessionStateError, match="无法解密") as unprotect_error:
         store.load()
     assert "不应泄露" not in str(unprotect_error.value)
+    assert unprotect_error.value.stage is SessionFailureStage.STATE_DECRYPT
+
+
+def test_encrypted_store_directory_failure_returns_write_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state_path = (tmp_path / "unavailable" / "storage-state.dpapi").resolve()
+    store = EncryptedStorageStateStore(state_path, _ReversingProtector())
+    original_mkdir = Path.mkdir
+
+    def fail_target_directory(
+        path: Path,
+        mode: int = 0o777,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        if path == state_path.parent:
+            raise PermissionError("不应泄露的目录错误")
+        original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", fail_target_directory)
+
+    with pytest.raises(SessionStateError, match="保存目录") as error:
+        store.save(_valid_state("mkdir-failure"))
+
+    assert error.value.stage is SessionFailureStage.STATE_WRITE
+    assert "不应泄露" not in str(error.value)
+    assert state_path.exists() is False
 
 
 class _FakeRequest:
@@ -454,6 +576,20 @@ async def test_playwright_backend_uses_exact_headful_system_chrome_and_memory_st
     assert restored_context.closed is True
     assert restored_browser.closed is True
     assert restored_manager.exited is True
+
+
+@pytest.mark.asyncio
+async def test_playwright_backend_accepts_partitioned_cookie_storage_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_state = _partitioned_state("browser-chips")
+    context, _, _, _ = _install_fake_playwright(monkeypatch, raw_state)
+    backend = PlaywrightChromeBackend(login_probe=_successful_probe)
+
+    response = await backend.capture_login_state(timeout_seconds=3)
+
+    assert response.value == StorageStateModel.from_mapping(raw_state)
+    assert context.storage_state_calls == [{"indexed_db": False}]
 
 
 @pytest.mark.asyncio

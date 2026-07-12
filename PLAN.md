@@ -417,7 +417,7 @@
 | 验证预期 | 所有 Gate 通过，个人 marketplace 中插件安装记录唯一且启用；随后由用户新建 Codex 任务实际调用 `xianyu_get_status` 验证 companion MCP，`codex mcp list` 不作为充分证据 |
 | 重试次数 | 3/10 |
 | 完成时间 | 2026-07-12 07:59:57 |
-| 备注 | 构建产物和 SBOM 放入忽略目录，不提交。第 1 次正式 Gate：545 passed，Ruff、全仓格式、Pyright 0、wheel/sdist 均通过；实际安装因机器已有同版本 Python bundle 而未生成新目录，已改为固定哈希和 PSF 签名的 MSI 行政映像。第 2 次正式命令全部通过且完成幂等安装，随后供应链审计发现聚合 EXE 的中断下载缓存不能自愈，已统一改为临时下载、验证后原子提交。第 3 次正式命令仍为 545 passed 且安装成功，但发布审计发现启动维护会同步阻塞 MCP 事件循环；后续修复复核又发现陈旧文件引用、父任务取消孤儿线程及 fence 绑定边界，故保留为失败并继续修复。第 4 次正式 Gate 最终为 549 passed，Ruff、47 文件格式、全项目 Pyright 0、wheel/sdist、实际幂等安装、官方插件/Skill 校验、pip check、doctor、敏感扫描均通过；SBOM 为 81 个锁定组件、82 个依赖节点、17 个根直接依赖，SHA-256 `93ACD0D9DF0B8B392293D93A631E36EB33788D435BB657A54F80F9E538BF793D`。个人插件记录唯一且启用，已安装 companion MCP 实际握手得到 12 个工具并成功调用 `xianyu_get_status`；schema v6、平台调用 0、任务 0。维护改用线程内专用连接、单任务事务、事务内 fence 续租、协作取消和引用复检；两路最终只读审计均未发现 P1/P2。新 Codex 任务中的 UI 发现与扫码留给 Action 4.10 人工验收。 |
+| 备注 | 构建产物和 SBOM 放入忽略目录，不提交。第 1 次正式 Gate：545 passed，Ruff、全仓格式、Pyright 0、wheel/sdist 均通过；实际安装因机器已有同版本 Python bundle 而未生成新目录，已改为固定哈希和 PSF 签名的 MSI 行政映像。第 2 次正式命令全部通过且完成幂等安装，随后供应链审计发现聚合 EXE 的中断下载缓存不能自愈，已统一改为临时下载、验证后原子提交。第 3 次正式命令仍为 545 passed 且安装成功，但发布审计发现启动维护会同步阻塞 MCP 事件循环；后续修复复核又发现陈旧文件引用、父任务取消孤儿线程及 fence 绑定边界，故保留为失败并继续修复。第 4 次正式 Gate 最终为 549 passed，Ruff、47 文件格式、全项目 Pyright 0、wheel/sdist、实际幂等安装、官方插件/Skill 校验、pip check、doctor、敏感扫描均通过；SBOM 为 81 个锁定组件、82 个依赖节点、17 个根直接依赖，SHA-256 `93ACD0D9DF0B8B392293D93A631E36EB33788D435BB657A54F80F9E538BF793D`。个人插件记录唯一且启用，已安装 companion MCP 实际握手得到 12 个工具并成功调用 `xianyu_get_status`；schema v6、平台调用 0、任务 0。维护改用线程内专用连接、单任务事务、事务内 fence 续租、协作取消和引用复检；两路最终只读审计均未发现 P1/P2。真实扫码与新任务在线发现性留给 Action 4.12/4.13 验收。 |
 
 ### Action 4.8: 修复无人值守研究闭环与筛选语义 [✅]
 
@@ -445,7 +445,7 @@
 | 验证预期 | 进程重建后在可证明页链时逐页校验并继续剩余搜索；已提交短名单可从同一快照恢复；完整已评分集按价格安全、结构化条件满足度及多样通道有界归并，Codex 上下文只读取前沿；否定排除词不误杀；同目标 API 风险不受数据身份过滤且风险暂停后零外呼；图片与页面共享单飞槽；安装和更新拒绝祖先及子树重解析点；全部 Gate 与实际更新通过 |
 | 重试次数 | 1/10 |
 | 完成时间 | 2026-07-12 15:15:27 |
-| 备注 | 本 Action 未访问闲鱼；人工扫码仍留给 Action 4.10。第 1 次正式 Gate 因外层执行器误设 1 秒超时，在 pytest 尚未完成时被终止，保留为失败记录。第 2 次完整 Gate 为 733 passed，Ruff、50 文件格式、全项目 Pyright 0、wheel/sdist、实际 `update.ps1` 和 `doctor.ps1` 全通过。官方源/安装插件与 Skill 校验通过，MCP 严格校验 12 工具且 0 错误/0 警告，生成清单、diff、运行态与敏感凭据扫描通过。已安装唯一启用版本为 `0.1.0+codex.20260712065306`；源码与安装副本 Skill SHA-256 `86588DB09FC6D260B9D6CAAC858B660A262AE0FCACE70E7342260BE5EBB20411`、manifest SHA-256 `CCF9C29FC19A9684CDE1F87D4BC3DE519A3EC63AF7B34D1EEB2376673120B8B6` 分别一致，无 lifecycle journal 或 stage/failed 残留。真实 stdio 握手发布 12 个白名单工具并成功调用 `xianyu_get_status`：未登录、无风险暂停、活动任务 0，未打开浏览器或产生平台调用。 |
+| 备注 | 本 Action 未访问闲鱼；人工扫码留给 Action 4.12。第 1 次正式 Gate 因外层执行器误设 1 秒超时，在 pytest 尚未完成时被终止，保留为失败记录。第 2 次完整 Gate 为 733 passed，Ruff、50 文件格式、全项目 Pyright 0、wheel/sdist、实际 `update.ps1` 和 `doctor.ps1` 全通过。官方源/安装插件与 Skill 校验通过，MCP 严格校验 12 工具且 0 错误/0 警告，生成清单、diff、运行态与敏感凭据扫描通过。已安装唯一启用版本为 `0.1.0+codex.20260712065306`；源码与安装副本 Skill SHA-256 `86588DB09FC6D260B9D6CAAC858B660A262AE0FCACE70E7342260BE5EBB20411`、manifest SHA-256 `CCF9C29FC19A9684CDE1F87D4BC3DE519A3EC63AF7B34D1EEB2376673120B8B6` 分别一致，无 lifecycle journal 或 stage/failed 残留。真实 stdio 握手发布 12 个白名单工具并成功调用 `xianyu_get_status`：未登录、无风险暂停、活动任务 0，未打开浏览器或产生平台调用。 |
 
 ### Action 4.10: 补齐在线验收可观测性与跨任务恢复 [✅]
 
@@ -475,16 +475,30 @@
 | 完成时间 | 2026-07-12 18:14:03 |
 | 备注 | 本 Action 只做离线实现与验证，未打开浏览器或访问闲鱼。第一次正式 Quick-check 为 79 passed，Ruff、6 文件格式检查及定向严格 Pyright 0 错误；官方 Skill 校验与 OpenAPI 生成一致性通过，工具名仍为 12 个。集成测试创建 55 个任务并以 50 条分页完整遍历两页，证明第 51 条后的任务可发现且无游标重复；Skill 对缺失/重复游标安全失败并在扫完全部页后才精确匹配。进度对非终态显式返回 `finished_at=null`，取消和报告终态返回持久完成时间；E2E 证明复跑发生在 `finished_at + 10 分钟` 内且复用响应保持同一时间。详情工具生成描述明确三个允许状态及 `analysis_not_ready`，任务分页只访问本地 SQLite，不消耗平台预算。 |
 
-### Action 4.12: 执行真实关键词在线验收 [⭕]
+### Action 4.12: 修复真实 Chrome 登录态保存兼容性与诊断 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.11 |
+| 描述 | 修复 Playwright 1.61 与 Chrome 150 实际 `storage_state` 中分区 Cookie 字段的严格模型兼容问题；仅显式、有界支持已确认字段，继续拒绝未知结构；返回不含秘密的失败阶段码，更新已安装插件并完成真实扫码和跨 MCP 进程重载验证 |
+| 涉及文件 | `PLAN.md` `src/xianyu_shopping_assistant/session.py` `src/xianyu_shopping_assistant/service.py` `tests/unit/test_session_security.py` `tests/integration/test_mcp_server.py` |
+| 验证命令 | 自动: `.runtime\python.exe -m pytest tests\unit\test_session_security.py tests\integration\test_mcp_server.py -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check src\xianyu_shopping_assistant\session.py src\xianyu_shopping_assistant\service.py tests\unit\test_session_security.py tests\integration\test_mcp_server.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check src\xianyu_shopping_assistant\session.py src\xianyu_shopping_assistant\service.py tests\unit\test_session_security.py tests\integration\test_mcp_server.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright src\xianyu_shopping_assistant\session.py src\xianyu_shopping_assistant\service.py tests\unit\test_session_security.py tests\integration\test_mcp_server.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File update.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File doctor.ps1`；人工: 更新后调用一次 `xianyu_open_login(confirm=true)`，确认加密文件存在且不含明文 JSON，同一 MCP 进程与完全重启后的新 stdio MCP 均返回 `login_state=logged_in` |
+| 验证预期 | Windows DPAPI 往返通过；真实 Playwright 分区 Cookie 状态可严格校验、加密落盘并恢复，未知字段仍拒绝；错误只返回脱敏阶段码；更新后扫码成功，同一及新 stdio MCP 进程均返回 `logged_in`；不读取日常 Chrome Profile、不手工注入 Cookie，仅恢复本插件 DPAPI 加密状态，不修改 UA 或浏览器指纹 |
+| 重试次数 | 1/10 |
+| 完成时间 | 2026-07-12 22:33:36 |
+| 备注 | 首次真实扫码已证明网页端完成登录，但加密状态文件未生成；开发和安装运行时的 Windows DPAPI 往返均通过。Playwright 1.61 协议 `NetworkCookie` 可返回 `partitionKey` 与 `_crHasCrossSiteAncestor`，修复前严格模型未声明这两个字段；修复保持 `extra="forbid"`，没有记录 Cookie 名值或完整状态。第 1 次正式验证的定向测试、静态检查、全量测试、构建和插件切换均已推进，但外层 10 分钟超时发生在旧 venv 的 `backup_cleanup`；后台事务随后自行完成，journal 清除、生命周期锁释放、源码与安装运行时 SHA-256 一致且 doctor 通过，仍按退出码 124 记为失败。第 2 次拆分正式验证通过：84 项定向测试、750 项全量测试、Ruff、格式、Pyright、wheel/sdist、实际 `update.ps1`、doctor、官方插件/Skill 校验、源码/安装运行时哈希和敏感运行态检查均通过；安装版本为 `0.1.0+codex.20260712140709`。本机隔离 Chrome 合成 CHIPS 状态已完成捕获 -> 严格模型 -> Windows DPAPI -> 新上下文恢复。更新后的第 1 次人工扫码等待 180 秒后返回 `LoginTimeoutError`，无风险暂停、无 schema/DPAPI 错误且未写入状态；用户再次明确确认后，第 2 次扫码成功，同一 MCP 与全新 stdio MCP 均为 `logged_in`。加密文件为普通文件、版本 1、252562 字节，不含明文 `"cookies"` 标记；doctor 仍显示无风险暂停和未收敛操作。 |
+
+### Action 4.13: 执行真实关键词在线验收 [⭕]
 
 | 字段 | 值 |
 |------|-----|
 | 状态 | 待办 |
-| 依赖 | Action 4.11 |
-| 描述 | 用户扫码后以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号，完成首次研究和完成后 10 分钟内缓存复跑 |
+| 依赖 | Action 4.12 |
+| 描述 | 复用 Action 4.12 已持久化的专用登录态，以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号；必要时增加一个规范化别名扩大召回，完成首次研究和完成后 10 分钟内缓存复跑；仅在状态失效时暂停并重新取得人工登录确认 |
 | 涉及文件 | 运行产物（禁止提交） |
-| 验证命令 | 手动: 在新 Codex 任务调用插件，完成扫码；检查首次报告的页数/原始数/去重数/相关数/详情率/卖家率/覆盖结论和 0–3 个基于真实证据且不凑数的推荐；立即重复相同查询并确认复用相同 `job_id` 且新增平台导航为 0 |
-| 验证预期 | 正常完成并给出真实证据；若只触发风控，只能记录“安全暂停已验证、在线兼容性未验证” |
+| 验证命令 | 手动: 在新 Codex 任务调用插件并等待同一任务终态；核对完整 `research_request`、`request_fingerprint`、`finished_at`、采集时间、warnings、候选总数与报告快照；分别记录原词/别名的页数、原始数、覆盖和停止原因，以及全局去重/相关/不确定/排除数、详情/卖家/图片成功率；输出 0–3 个含 URL、价格位置、评分组成、风险标签和真实证据且不凑数的推荐；在 `finished_at + 10 分钟` 内原样重放完整请求，确认同一 `job_id`、相同指纹与完成时间、`cache_reused=true`，且 search/detail/seller/total 四类平台导航计数逐项不变 |
+| 验证预期 | 正常完成并给出完整真实证据；若零结果或未进入详情/卖家/图片阶段，则相应链路仍未验证；若只触发风控，必须证明暂停持久化、风险后零外呼和新进程仍暂停，且只能记录“安全暂停已验证、在线兼容性未验证” |
 | 重试次数 | 0/10 |
 | 完成时间 | - |
 | 备注 | 不能绕过验证码或把安全暂停当作完整验收；扫码和风险人工确认不受 10 次自动修复上限影响 |
