@@ -34,14 +34,14 @@ from xianyu_shopping_assistant.runtime import AssistantRuntime, create_runtime
 from xianyu_shopping_assistant.service import AssistantService
 
 _SERVER_NAME: Final = "xianyu-shopping-assistant"
+# 详情与报告读取可能为旧终态快照触发纯本地分析重算；虽然不会访问平台，
+# 仍会写入 SQLite，因此不能声明 MCP readOnlyHint。
 _READ_ONLY_TOOLS: Final = frozenset(
     {
         "xianyu_get_status",
         "xianyu_get_research_progress",
         "xianyu_list_research_jobs",
-        "xianyu_get_candidate_details",
         "xianyu_get_candidate_images",
-        "xianyu_get_research_report",
     }
 )
 _DESTRUCTIVE_TOOLS: Final = frozenset({"xianyu_cancel_research"})

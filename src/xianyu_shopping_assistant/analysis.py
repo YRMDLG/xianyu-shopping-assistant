@@ -18,6 +18,8 @@ from xianyu_shopping_assistant.repository import (
     ResearchRepository,
     ResearchRequest,
 )
+from xianyu_shopping_assistant.selection import HardEligibility, SelectionProfile, evaluate_hard_eligibility
+from xianyu_shopping_assistant.snapshot_evidence import JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE
 from xianyu_shopping_assistant.text_matching import matching_unnegated_terms, normalize_match_text
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
@@ -26,6 +28,8 @@ LOW_PRICE_SCORE_CAP: Final = 55.0
 REPORT_TOP_CANDIDATE_LIMIT: Final = 20
 FRONTIER_CANDIDATE_LIMIT: Final = 20
 REQUIREMENT_MATCH_SCORE_MAX: Final = 12.0
+INCLUDED_GIFT_SCORE_PER_TERM: Final = 1.5
+INCLUDED_GIFT_SCORE_MAX: Final = 4.0
 REQUIREMENT_DETAIL_SUMMARY_LIMIT: Final = 1000
 _TERMINAL_EVIDENCE_STATES: Final = frozenset({"not_requested", "succeeded", "failed", "skipped"})
 
@@ -182,6 +186,16 @@ class _PreferenceEvaluation:
     evidence_keys: tuple[str, ...]
     risk_labels: tuple[str, ...]
     active_dimension_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _GiftEvaluation:
+    """当前筛选档案下明确随商品附赠的确定性加分。"""
+
+    points: float
+    evidence: dict[str, EvidenceValue]
+    evidence_keys: tuple[str, ...]
+    included_term_count: int
 
 
 def calculate_price_statistics(prices_cents: Sequence[int]) -> PriceStatistics:
@@ -404,7 +418,7 @@ class ResearchAnalyzer:
                 if worker_fence is None:
                     raise AnalysisStateError("补证据阶段只能由持有 worker fence 的分析步骤终结。")
                 if not _enrichment_evidence_complete(self._connection, normalized_job_id):
-                    raise AnalysisStateError("短名单卖家或图片证据尚未全部终结。")
+                    raise AnalysisStateError("短名单卖家、图片或在售刷新证据尚未全部终结。")
             if _analysis_snapshot_is_valid(self._connection, row):
                 return self._build_report(row)
 
@@ -416,11 +430,14 @@ class ResearchAnalyzer:
             target_state = state
             coverage_state = str(row["coverage_state"])
             finished_at = row["finished_at"]
+            persisted_at = current_time
             conclusion = _coverage_conclusion(row, counts, queries)
             if state is TaskState.ENRICHING:
                 target_state = TaskState.PARTIAL if coverage_partial else TaskState.COMPLETED
                 coverage_state = "partial" if coverage_partial else "complete"
-                finished_at = _format_time(current_time)
+                _, collected_to = _collection_window(self._connection, row)
+                persisted_at = max(current_time, collected_to)
+                finished_at = _format_time(persisted_at)
 
             cursor = self._connection.execute(
                 """
@@ -433,7 +450,7 @@ class ResearchAnalyzer:
                 (
                     target_state.value,
                     coverage_state,
-                    _format_time(current_time),
+                    _format_time(persisted_at),
                     finished_at,
                     conclusion,
                     CURRENT_ANALYSIS_VERSION,
@@ -467,6 +484,26 @@ class ResearchAnalyzer:
             ):
                 return None
             return self._build_report(row)
+
+    def get_provisional_candidates(self, job_id: str) -> tuple[CandidateAnalysis, ...]:
+        """只读计算当前成功详情的暂定排名，不创建分析标记或持久排名。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        if self._connection.in_transaction:
+            return _calculate_ranked_candidates(self._connection, normalized_job_id)
+        with self._read_transaction():
+            return _calculate_ranked_candidates(self._connection, normalized_job_id)
+
+    def count_provisional_preference_ready(self, job_id: str) -> int:
+        """统计已有详情中同时满足当前结构化购买偏好的候选。"""
+        normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        request = self._jobs.get_research_request(normalized_job_id)
+        profile_record = self._jobs.get_selection_profile(normalized_job_id)
+        if profile_record is None:
+            raise AnalysisStateError("当前筛选档案缺失，无法统计暂定合格候选。")
+        candidates = self.get_provisional_candidates(normalized_job_id)
+        return sum(
+            _candidate_is_preference_ready(candidate, request, profile_record.profile) for candidate in candidates
+        )
 
     def get_ranked_candidates(self, job_id: str) -> tuple[CandidateAnalysis, ...] | None:
         """读取当前仍通过完整性校验的全部本地评分候选。"""
@@ -588,7 +625,7 @@ def _calculate_ranked_candidates(
     *,
     use_persisted_rank: bool = False,
 ) -> tuple[CandidateAnalysis, ...]:
-    rows = _candidate_rows(connection, job_id)
+    all_rows = _candidate_rows(connection, job_id)
     expected = int(
         connection.execute(
             """
@@ -599,19 +636,24 @@ def _calculate_ranked_candidates(
             (job_id,),
         ).fetchone()[0]
     )
-    if len(rows) != expected:
+    if len(all_rows) != expected:
         raise AnalysisPersistenceError("详情成功标记与详情证据或成功尝试不一致。")
+    repository = ResearchRepository(connection)
     try:
-        request = ResearchRepository(connection).get_research_request(job_id)
+        request = repository.get_research_request(job_id)
+        profile_record = repository.get_selection_profile(job_id)
     except RepositoryError:
         raise AnalysisPersistenceError("研究条件无法通过完整性校验，禁止生成候选评分。") from None
-    prices = tuple(
-        int(row["detail_price_cents"])
-        for row in rows
-        if str(row["relevance"]) == "relevant" and int(row["detail_price_cents"]) > 0
+    if profile_record is None:
+        raise AnalysisPersistenceError("当前筛选档案缺失，禁止生成候选评分。")
+    evaluated_rows = tuple(
+        (row, _hard_eligibility_for_row(row, profile_record.profile, profile_record.revision)) for row in all_rows
     )
-    distribution = _price_distribution(prices)
-    candidates = tuple(_analyze_candidate(row, distribution, request) for row in rows)
+    if any(not decision.evidence_valid for _row, decision in evaluated_rows):
+        raise AnalysisPersistenceError("候选硬资格证据不完整或已过期，禁止生成静默缩水的评分报告。")
+    rows = tuple(row for row, decision in evaluated_rows if decision.eligible)
+    distribution = _price_distribution(_price_sample(connection, job_id))
+    candidates = tuple(_analyze_candidate(row, distribution, request, profile_record.profile) for row in rows)
     if use_persisted_rank:
         expected = sorted(candidates, key=_candidate_sort_key)
         rows_by_item = {str(row["item_id"]): row for row in rows}
@@ -636,6 +678,7 @@ def _analyze_candidate(
     row: sqlite3.Row,
     distribution: _PriceDistribution,
     request: ResearchRequest,
+    profile: SelectionProfile,
 ) -> CandidateAnalysis:
     item_id = str(row["item_id"])
     title = str(row["detail_title"])
@@ -647,6 +690,7 @@ def _analyze_candidate(
     region = None if row["region"] is None else str(row["region"])
     interaction_metrics = _json_object(row["interaction_metrics_json"])
     detail_snapshot = _json_object(row["detail_snapshot_json"])
+    detail_signals = _json_object(row["detail_signals_json"])
     detail_seller = _mapping(detail_snapshot.get("seller"))
     detail_seller_name = _optional_text(None if detail_seller is None else detail_seller.get("display_name"))
     detail_seller_metrics = _mapping(None if detail_seller is None else detail_seller.get("public_metrics")) or {}
@@ -678,6 +722,7 @@ def _analyze_candidate(
             _canonical_json(detail_seller_metrics),
             EvidenceSource.DETAIL,
         ),
+        "detail_selection_signals": EvidenceValue(_canonical_json(detail_signals), EvidenceSource.DERIVED),
         "description_completeness": EvidenceValue(description_completeness, EvidenceSource.DERIVED),
         "condition_text_present": EvidenceValue(condition is not None, EvidenceSource.DERIVED),
         "interaction_metric_count": EvidenceValue(len(interaction_metrics), EvidenceSource.DERIVED),
@@ -719,6 +764,8 @@ def _analyze_candidate(
         )
     preference = _evaluate_preferences(
         request,
+        profile,
+        detail_signals,
         title=title,
         price_cents=price_cents,
         region=region,
@@ -727,6 +774,9 @@ def _analyze_candidate(
     )
     if preference is not None:
         evidence.update(preference.evidence)
+    gift_evaluation = _evaluate_included_gifts(profile, detail_signals)
+    if gift_evaluation is not None:
+        evidence.update(gift_evaluation.evidence)
 
     match_points = 30.0 if relevance == "relevant" else 18.0
     evidence_points = round(
@@ -797,14 +847,30 @@ def _analyze_candidate(
         ),
     ]
     if preference is not None:
+        condition_note = (
+            "；成色维度只读取当前筛选档案的持久详情信号，多个同义近新词仅计一个维度" if profile.condition_terms else ""
+        )
         component_specs.append(
             (
                 "requirement_match",
                 preference.points,
                 preference.evidence_keys,
                 (
-                    f"按 {preference.active_dimension_count} 个已结构化购买偏好等权计算；"
+                    f"按 {preference.active_dimension_count} 个已结构化购买偏好等权计算{condition_note}；"
                     "自由文本要求仅作为证据，不参与自动语义加分。"
+                ),
+            )
+        )
+    if gift_evaluation is not None:
+        component_specs.append(
+            (
+                "included_gifts",
+                gift_evaluation.points,
+                gift_evaluation.evidence_keys,
+                (
+                    f"当前筛选档案中有 {gift_evaluation.included_term_count} 个不同赠品词项被明确标为 included；"
+                    f"每项 {INCLUDED_GIFT_SCORE_PER_TERM:g} 分、合计最多 {INCLUDED_GIFT_SCORE_MAX:g} 分，"
+                    "付费、单卖或不确定归属均不加分。"
                 ),
             )
         )
@@ -816,7 +882,11 @@ def _analyze_candidate(
         evidence["score_cap"] = EvidenceValue(LOW_PRICE_SCORE_CAP, EvidenceSource.DERIVED)
         scale = LOW_PRICE_SCORE_CAP / sum(raw_values)
         scaled = [round(value * scale, 4) for value in raw_values]
-        scaled[-1] = round(LOW_PRICE_SCORE_CAP - sum(scaled[:-1]), 4)
+        reconciliation_index = max(index for index, value in enumerate(raw_values) if value > 0)
+        scaled[reconciliation_index] = round(
+            LOW_PRICE_SCORE_CAP - sum(value for index, value in enumerate(scaled) if index != reconciliation_index),
+            4,
+        )
         final_values = tuple(scaled)
 
     components = tuple(
@@ -850,6 +920,16 @@ def _analyze_candidate(
         risks.append("condition_missing")
     if preference is not None:
         risks.extend(preference.risk_labels)
+    if detail_signals.get("credit_accepted") is None:
+        risks.append("credit_unknown")
+    if detail_signals.get("credit_conflict") is True:
+        risks.append("credit_conflict")
+    if detail_signals.get("accessory_defect_flags"):
+        risks.append("accessory_defect_reported")
+    if detail_signals.get("uncertain_defect_flags"):
+        risks.append("defect_ownership_uncertain")
+    if str(row["availability_status"]) == "unknown":
+        risks.append("availability_unknown")
     if detail_snapshot.get("is_partial") is True:
         risks.append("detail_partial")
     if str(row["seller_status"] or "") == "failed":
@@ -890,6 +970,29 @@ def _analyze_candidate(
 
 def _candidate_sort_key(candidate: CandidateAnalysis) -> tuple[bool, float, int, str]:
     return (_price_requires_review(candidate), -candidate.score, candidate.price_cents, candidate.item_id)
+
+
+def _candidate_is_preference_ready(
+    candidate: CandidateAnalysis,
+    request: ResearchRequest,
+    profile: SelectionProfile,
+) -> bool:
+    """判断暂定候选是否已有足够证据支撑用户的结构化偏好。"""
+    if request.min_price_cents is not None and candidate.price_cents < request.min_price_cents:
+        return False
+    if request.max_price_cents is not None and candidate.price_cents > request.max_price_cents:
+        return False
+    signals_evidence = candidate.evidence.get("detail_selection_signals")
+    if signals_evidence is None or type(signals_evidence.value) is not str:
+        return False
+    signals = _json_object(signals_evidence.value)
+    if profile.condition_terms and not signals.get("condition_flags"):
+        return False
+    if profile.accepted_credit_levels and (
+        signals.get("credit_accepted") is not True or signals.get("credit_conflict") is True
+    ):
+        return False
+    return not (signals.get("defect_flags") or signals.get("uncertain_defect_flags"))
 
 
 def _price_requires_review(candidate: CandidateAnalysis) -> bool:
@@ -953,13 +1056,16 @@ def _candidate_relevance(candidate: CandidateAnalysis) -> str:
 def _candidate_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite3.Row, ...]:
     return tuple(
         connection.execute(
-            """
+            f"""
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
             SELECT
-                item.item_id, item.relevance, item.score, item.rank_position,
+                item.item_id, item.relevance, item.detail_status, item.detail_selected,
+                item.selection_evidence_json, item.detail_signals_json,
+                item.score, item.rank_position,
                 detail.title AS detail_title, detail.price_cents AS detail_price_cents,
                 detail.original_price_cents, detail.description, detail.condition_text,
                 detail.published_at, detail.interaction_metrics_json,
-                detail.detail_snapshot_json, detail.seller_id,
+                detail.detail_snapshot_json, detail.seller_id, detail.availability_status,
                 snapshot.title AS list_title, snapshot.price_cents AS list_price_cents,
                 snapshot.region,
                 enrichment.seller_status, enrichment.image_status,
@@ -975,21 +1081,36 @@ def _candidate_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite
               ON detail.job_id = item.job_id AND detail.item_id = item.item_id
             JOIN detail_attempt attempt
               ON attempt.attempt_id = detail.attempt_id AND attempt.status = 'succeeded'
-            LEFT JOIN item_snapshot snapshot
-              ON snapshot.snapshot_id = (
-                  SELECT max(latest.snapshot_id) FROM item_snapshot latest
-                  WHERE latest.job_id = item.job_id AND latest.item_id = item.item_id
-              )
+            LEFT JOIN latest_item_snapshot_evidence snapshot
+              ON snapshot.job_id = item.job_id AND snapshot.item_id = item.item_id
             LEFT JOIN candidate_enrichment enrichment
               ON enrichment.job_id = item.job_id AND enrichment.item_id = item.item_id
             LEFT JOIN seller_snapshot
               ON seller_snapshot.job_id = item.job_id AND seller_snapshot.seller_id = detail.seller_id
-            WHERE item.job_id = ? AND item.relevance IN ('relevant', 'uncertain')
+            WHERE item.job_id = ?1 AND item.relevance IN ('relevant', 'uncertain')
               AND item.detail_status = 'succeeded'
             ORDER BY item.item_id
             """,
             (job_id,),
         )
+    )
+
+
+def _hard_eligibility_for_row(
+    row: sqlite3.Row,
+    profile: SelectionProfile,
+    profile_revision: int,
+) -> HardEligibility:
+    return evaluate_hard_eligibility(
+        profile=profile,
+        profile_revision=profile_revision,
+        relevance=str(row["relevance"]),
+        detail_status=str(row["detail_status"]),
+        detail_selected=bool(row["detail_selected"]),
+        availability_status=str(row["availability_status"]),
+        price_cents=int(row["detail_price_cents"]),
+        selection_evidence=_json_object(row["selection_evidence_json"]),
+        detail_signals=_json_object(row["detail_signals_json"]),
     )
 
 
@@ -1026,50 +1147,35 @@ def _analysis_marker_is_valid(connection: sqlite3.Connection, job_row: sqlite3.R
     ):
         return False
     job_id = str(job_row["job_id"])
+    try:
+        candidates = _calculate_ranked_candidates(connection, job_id, use_persisted_rank=True)
+    except AnalysisPersistenceError:
+        return False
     shape = connection.execute(
         """
         SELECT
-            sum(CASE WHEN relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded'
-                     THEN 1 ELSE 0 END) AS eligible,
-            sum(CASE WHEN relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded'
-                          AND score IS NOT NULL AND rank_position IS NOT NULL
-                     THEN 1 ELSE 0 END) AS scored,
-            count(DISTINCT CASE WHEN relevance IN ('relevant', 'uncertain')
-                                      AND detail_status = 'succeeded' THEN rank_position END) AS ranks,
-            max(CASE WHEN relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded'
-                     THEN rank_position END) AS max_rank,
-            sum(CASE WHEN NOT (relevance IN ('relevant', 'uncertain') AND detail_status = 'succeeded')
-                          AND (score IS NOT NULL OR rank_position IS NOT NULL)
-                     THEN 1 ELSE 0 END) AS invalid_scores
+            sum(CASE WHEN score IS NOT NULL AND rank_position IS NOT NULL THEN 1 ELSE 0 END) AS scored,
+            sum(CASE WHEN (score IS NULL) != (rank_position IS NULL) THEN 1 ELSE 0 END) AS incomplete_scores
         FROM research_item WHERE job_id = ?
         """,
         (job_id,),
     ).fetchone()
     if shape is None:
         return False
-    eligible = int(shape["eligible"] or 0)
-    return bool(
-        int(shape["scored"] or 0) == eligible
-        and int(shape["ranks"] or 0) == eligible
-        and int(shape["max_rank"] or 0) == eligible
-        and int(shape["invalid_scores"] or 0) == 0
-    )
+    return bool(int(shape["scored"] or 0) == len(candidates) and int(shape["incomplete_scores"] or 0) == 0)
 
 
 def _analysis_snapshot_is_valid(connection: sqlite3.Connection, job_row: sqlite3.Row) -> bool:
-    if not _analysis_marker_is_valid(connection, job_row):
-        return False
-    try:
-        _calculate_ranked_candidates(connection, str(job_row["job_id"]), use_persisted_rank=True)
-    except AnalysisPersistenceError:
-        return False
-    return True
+    return _analysis_marker_is_valid(connection, job_row)
 
 
 def _enrichment_evidence_complete(connection: sqlite3.Connection, job_id: str) -> bool:
     rows = tuple(
         connection.execute(
-            "SELECT seller_status, image_status FROM candidate_enrichment WHERE job_id = ?",
+            """
+            SELECT seller_status, image_status, availability_status
+            FROM candidate_enrichment WHERE job_id = ?
+            """,
             (job_id,),
         )
     )
@@ -1077,19 +1183,25 @@ def _enrichment_evidence_complete(connection: sqlite3.Connection, job_id: str) -
         return all(
             str(row["seller_status"]) in _TERMINAL_EVIDENCE_STATES
             and str(row["image_status"]) in _TERMINAL_EVIDENCE_STATES
+            and str(row["availability_status"]) in _TERMINAL_EVIDENCE_STATES
             for row in rows
         )
-    scoreable = int(
+    empty_shortlist = connection.execute(
+        """
+        SELECT 1 FROM candidate_scan
+        WHERE job_id = ? AND complete = 1 AND shortlist_bound_at IS NOT NULL
+        """,
+        (job_id,),
+    ).fetchone()
+    if empty_shortlist is not None:
+        return True
+    unique_items = int(
         connection.execute(
-            """
-            SELECT count(*) FROM research_item
-            WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
-              AND detail_status = 'succeeded'
-            """,
+            "SELECT count(*) FROM research_item WHERE job_id = ?",
             (job_id,),
         ).fetchone()[0]
     )
-    return scoreable == 0
+    return unique_items == 0
 
 
 def _load_counts(connection: sqlite3.Connection, job_id: str) -> ReportCounts:
@@ -1268,6 +1380,8 @@ def _price_percentile(sorted_prices: tuple[int, ...], price_cents: int) -> float
 
 def _evaluate_preferences(
     request: ResearchRequest,
+    profile: SelectionProfile,
+    detail_signals: Mapping[str, object],
     *,
     title: str,
     price_cents: int,
@@ -1307,14 +1421,24 @@ def _evaluate_preferences(
             mismatch_labels.append("region_preference_mismatch")
 
     searchable_detail = (title, condition or "", description)
-    if request.condition_terms:
-        condition_matches = matching_unnegated_terms(request.condition_terms, searchable_detail)
-        condition_ratio = len(condition_matches) / len(request.condition_terms)
-        evidence["preference_condition_terms"] = EvidenceValue(list(request.condition_terms), EvidenceSource.DERIVED)
+    if profile.condition_terms:
+        condition_matches, condition_signal_evidence = _persisted_condition_matches(profile, detail_signals)
+        condition_ratio = 1.0 if condition_matches else 0.0
+        evidence["preference_condition_terms"] = EvidenceValue(list(profile.condition_terms), EvidenceSource.DERIVED)
         evidence["preference_condition_matches"] = EvidenceValue(list(condition_matches), EvidenceSource.DERIVED)
-        evidence_keys.extend(("preference_condition_terms", "preference_condition_matches"))
+        evidence["selection_profile_condition_evidence"] = EvidenceValue(
+            list(condition_signal_evidence),
+            EvidenceSource.DERIVED,
+        )
+        evidence_keys.extend(
+            (
+                "preference_condition_terms",
+                "preference_condition_matches",
+                "selection_profile_condition_evidence",
+            )
+        )
         dimension_ratios.append(condition_ratio)
-        if condition_ratio < 1:
+        if not condition_matches:
             mismatch_labels.append("condition_preference_mismatch")
 
     if request.include_terms:
@@ -1342,6 +1466,94 @@ def _evaluate_preferences(
         evidence_keys=tuple(evidence_keys),
         risk_labels=risk_labels,
         active_dimension_count=len(dimension_ratios),
+    )
+
+
+def _persisted_condition_matches(
+    profile: SelectionProfile,
+    detail_signals: Mapping[str, object],
+) -> tuple[tuple[str, ...], tuple[dict[str, str], ...]]:
+    raw_flags = detail_signals.get("condition_flags")
+    if not isinstance(raw_flags, Sequence) or isinstance(raw_flags, (str, bytes, bytearray)):
+        raise AnalysisPersistenceError("当前筛选档案的持久成色信号格式无效，禁止生成评分。")
+    allowed = {normalize_match_text(term): term for term in profile.condition_terms}
+    matched: dict[str, dict[str, str]] = {}
+    for raw_flag in cast(Sequence[object], raw_flags):
+        if not isinstance(raw_flag, Mapping):
+            raise AnalysisPersistenceError("当前筛选档案的持久成色信号格式无效，禁止生成评分。")
+        flag = cast(Mapping[object, object], raw_flag)
+        term = flag.get("term")
+        snippet = flag.get("evidence")
+        if type(term) is not str or not term or type(snippet) is not str or not snippet:
+            raise AnalysisPersistenceError("当前筛选档案的持久成色信号格式无效，禁止生成评分。")
+        normalized = normalize_match_text(term)
+        canonical_term = allowed.get(normalized)
+        if canonical_term is None:
+            raise AnalysisPersistenceError("持久成色信号不属于当前筛选档案，禁止生成评分。")
+        matched.setdefault(normalized, {"term": canonical_term, "evidence": snippet})
+    ordered = tuple(term for term in profile.condition_terms if normalize_match_text(term) in matched)
+    signal_evidence = tuple(matched[normalize_match_text(term)] for term in ordered)
+    return ordered, signal_evidence
+
+
+def _evaluate_included_gifts(
+    profile: SelectionProfile,
+    detail_signals: Mapping[str, object],
+) -> _GiftEvaluation | None:
+    if not profile.gift_terms:
+        return None
+    raw_claims = detail_signals.get("gift_claims")
+    if not isinstance(raw_claims, Sequence) or isinstance(raw_claims, (str, bytes, bytearray)):
+        raise AnalysisPersistenceError("当前筛选档案的持久赠品信号格式无效，禁止生成评分。")
+    allowed = {normalize_match_text(term): term for term in profile.gift_terms}
+    claims: list[dict[str, str]] = []
+    dispositions_by_term: dict[str, set[str]] = {}
+    valid_dispositions = {"included", "add_on", "separate", "uncertain"}
+    for raw_claim in cast(Sequence[object], raw_claims):
+        if not isinstance(raw_claim, Mapping):
+            raise AnalysisPersistenceError("当前筛选档案的持久赠品信号格式无效，禁止生成评分。")
+        claim = cast(Mapping[object, object], raw_claim)
+        term = claim.get("term")
+        disposition = claim.get("disposition")
+        snippet = claim.get("evidence")
+        if (
+            type(term) is not str
+            or not term
+            or type(disposition) is not str
+            or disposition not in valid_dispositions
+            or type(snippet) is not str
+            or not snippet
+        ):
+            raise AnalysisPersistenceError("当前筛选档案的持久赠品信号格式无效，禁止生成评分。")
+        normalized = normalize_match_text(term)
+        canonical_term = allowed.get(normalized)
+        if canonical_term is None:
+            raise AnalysisPersistenceError("持久赠品信号不属于当前筛选档案，禁止生成评分。")
+        normalized_claim = {
+            "term": canonical_term,
+            "disposition": disposition,
+            "evidence": snippet,
+        }
+        claims.append(normalized_claim)
+        dispositions_by_term.setdefault(normalized, set()).add(disposition)
+
+    included_terms = tuple(
+        term for term in profile.gift_terms if dispositions_by_term.get(normalize_match_text(term)) == {"included"}
+    )
+    points = round(
+        min(INCLUDED_GIFT_SCORE_MAX, INCLUDED_GIFT_SCORE_PER_TERM * len(included_terms)),
+        4,
+    )
+    evidence = {
+        "selection_profile_gift_terms": EvidenceValue(list(profile.gift_terms), EvidenceSource.DERIVED),
+        "selection_profile_gift_claims": EvidenceValue(claims, EvidenceSource.DERIVED),
+        "selection_profile_included_gift_terms": EvidenceValue(list(included_terms), EvidenceSource.DERIVED),
+    }
+    return _GiftEvaluation(
+        points=points,
+        evidence=evidence,
+        evidence_keys=tuple(evidence),
+        included_term_count=len(included_terms),
     )
 
 
@@ -1489,8 +1701,10 @@ def _collection_window(
         UNION ALL SELECT collected_at FROM seller_snapshot WHERE job_id = ?
         UNION ALL SELECT finished_at FROM seller_attempt WHERE job_id = ? AND finished_at IS NOT NULL
         UNION ALL SELECT collected_at FROM item_image WHERE job_id = ?
+        UNION ALL SELECT checked_at FROM shortlist_refresh_snapshot WHERE job_id = ?
+        UNION ALL SELECT finished_at FROM shortlist_refresh_attempt WHERE job_id = ? AND finished_at IS NOT NULL
         """,
-        (str(job_row["job_id"]),) * 8,
+        (str(job_row["job_id"]),) * 10,
     )
     observed = tuple(_parse_time(str(row["observed_at"])) for row in rows if row["observed_at"] is not None)
     return started, max(observed, default=started)

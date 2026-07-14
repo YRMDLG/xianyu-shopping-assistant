@@ -18,13 +18,18 @@ from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 from typing import Final, cast
+from urllib.parse import urlsplit
 
-from xianyu_shopping_assistant.config import APP_DIRECTORY_NAME
+from xianyu_shopping_assistant.config import APP_DIRECTORY_NAME, normalize_allowed_image_url
 from xianyu_shopping_assistant.repository import RepositoryError, ResearchRepository, ResearchRequest
+from xianyu_shopping_assistant.snapshot_evidence import JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE
+from xianyu_shopping_assistant.text_matching import normalize_rich_title_text
 
-_EXPORT_SCHEMA_VERSION: Final = 1
+_EXPORT_SCHEMA_VERSION: Final = 4
 _JOB_ID_LENGTH: Final = 32
 _DIGEST_LENGTH: Final = 64
+_MAX_LIST_EXCERPT_LENGTH: Final = 300
+_MAX_SAFE_IMAGE_URL_LENGTH: Final = 4096
 _EXPORTABLE_STATES: Final = frozenset(
     {
         "waiting_budget",
@@ -51,12 +56,20 @@ _CSV_COLUMNS: Final = (
     "include_excluded",
     "candidate_record_count",
     "research_request",
+    "selection_profile_hash",
+    "selection_profile_revision",
+    "selection_profile",
     "query_variants",
     "search_pages",
     "item_id",
     "relevance",
     "exclusion_reason",
     "detail_status",
+    "detail_selected",
+    "detail_selection_reason",
+    "detail_priority",
+    "selection_evidence",
+    "detail_signals",
     "score",
     "rank_position",
     "first_seen_at",
@@ -65,11 +78,16 @@ _CSV_COLUMNS: Final = (
     "price_cents",
     "original_price_cents",
     "region",
+    "thumbnail_url",
+    "list_excerpt",
     "description",
     "condition_text",
     "published_at",
+    "detail_availability_status",
+    "public_comments",
     "interaction_metrics",
     "query_occurrences",
+    "list_evidence",
     "partial_detail",
     "detail_attempts",
     "seller_id",
@@ -79,6 +97,14 @@ _CSV_COLUMNS: Final = (
     "seller_public_metrics",
     "seller_collected_at",
     "seller_attempts",
+    "availability_requested",
+    "availability_enrichment_status",
+    "availability_refresh_attempts",
+    "availability_refresh_status",
+    "availability_refresh_checked_at",
+    "availability_refresh_title",
+    "availability_refresh_price_cents",
+    "availability_refresh_source",
     "shortlist",
     "images",
 )
@@ -196,7 +222,6 @@ class DatasetExporter:
         record_count = 0
         try:
             self._connection.execute("BEGIN")
-            data_version = _database_data_version(self._connection)
             total_changes = self._connection.total_changes
             _validate_root_is_current(self._configured_root, self._root)
             snapshot = _load_dataset_snapshot(
@@ -204,10 +229,7 @@ class DatasetExporter:
                 normalized_job_id,
                 include_excluded=include_excluded,
             )
-            if (
-                _database_data_version(self._connection) != data_version
-                or self._connection.total_changes != total_changes
-            ):
+            if self._connection.total_changes != total_changes:
                 raise ExportError("研究数据在快照读取期间发生变化，请重新导出。")
             self._connection.commit()
             temporary = _write_temporary_export(
@@ -230,9 +252,8 @@ class DatasetExporter:
             self._connection.execute("BEGIN IMMEDIATE")
             _validate_snapshot_is_current(
                 self._connection,
-                normalized_job_id,
-                expected_revision=snapshot.job_revision,
-                expected_data_version=data_version,
+                expected_snapshot=snapshot,
+                include_excluded=include_excluded,
                 expected_total_changes=total_changes,
             )
             existing_audit = self._connection.execute(
@@ -402,7 +423,22 @@ def _load_dataset_snapshot(
             (job_id,),
         )
     )
+    selection_profile_row = connection.execute(
+        "SELECT * FROM selection_profile WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    selection_profile = _selection_profile_payload(selection_profile_row)
     occurrences = _load_occurrences(connection, job_id)
+    list_evidence = {
+        str(row["item_id"]): _row_mapping(row)
+        for row in connection.execute(
+            f"""
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+            SELECT * FROM latest_item_snapshot_evidence WHERE job_id = ?1 ORDER BY item_id
+            """,
+            (job_id,),
+        )
+    }
     details = _rows_by_key(
         connection.execute("SELECT * FROM item_detail WHERE job_id = ? ORDER BY item_id", (job_id,)),
         "item_id",
@@ -442,6 +478,26 @@ def _load_dataset_snapshot(
         ),
         "item_id",
     )
+    refresh_attempts = _group_rows(
+        connection.execute(
+            """
+            SELECT * FROM shortlist_refresh_attempt
+            WHERE job_id = ? ORDER BY item_id, attempt_number
+            """,
+            (job_id,),
+        ),
+        "item_id",
+    )
+    refresh_snapshots = _rows_by_key(
+        connection.execute(
+            """
+            SELECT * FROM shortlist_refresh_snapshot
+            WHERE job_id = ? ORDER BY item_id
+            """,
+            (job_id,),
+        ),
+        "item_id",
+    )
 
     metadata: dict[str, object] = {
         "record_type": "research_metadata",
@@ -455,6 +511,7 @@ def _load_dataset_snapshot(
         "include_excluded": include_excluded,
         "candidate_record_count": 0,
         "research_request": request_payload,
+        "selection_profile": selection_profile,
         "job_created_at": str(job["created_at"]),
         "job_started_at": _optional_text(job["started_at"]),
         "job_finished_at": _optional_text(job["finished_at"]),
@@ -469,7 +526,8 @@ def _load_dataset_snapshot(
     ):
         item_id = str(item["item_id"])
         item_occurrences = occurrences.get(item_id, ())
-        latest_list = _latest_list_snapshot(item_occurrences)
+        latest_list = list_evidence.get(item_id)
+        thumbnail_url = _safe_thumbnail_url(_snapshot_optional_text(latest_list, "thumbnail_url"))
         detail_row = details.get(item_id)
         detail = _detail_payload(detail_row)
         attempt_payloads = [_attempt_payload(row) for row in detail_attempts.get(item_id, ())]
@@ -518,6 +576,11 @@ def _load_dataset_snapshot(
                 "relevance": str(item["relevance"]),
                 "exclusion_reason": _optional_text(item["exclusion_reason"]),
                 "detail_status": str(item["detail_status"]),
+                "detail_selected": bool(item["detail_selected"]),
+                "detail_selection_reason": str(item["detail_selection_reason"]),
+                "detail_priority": int(item["detail_priority"]),
+                "selection_evidence": _selection_evidence(str(item["selection_evidence_json"])),
+                "detail_signals": _detail_signals(str(item["detail_signals_json"])),
                 "score": _optional_float(item["score"]),
                 "rank_position": _optional_integer(item["rank_position"]),
                 "first_seen_at": str(item["first_seen_at"]),
@@ -526,6 +589,8 @@ def _load_dataset_snapshot(
                 "price_cents": price_cents,
                 "original_price_cents": original_price_cents,
                 "region": _snapshot_optional_text(latest_list, "region"),
+                "thumbnail_url": thumbnail_url,
+                "list_excerpt": _list_excerpt_from_snapshot(latest_list),
                 "description": (
                     str(detail_row["description"])
                     if detail_row is not None
@@ -547,6 +612,7 @@ def _load_dataset_snapshot(
                     else _mapping_object(partial_detail, "interaction_metrics")
                 ),
                 "query_occurrences": list(item_occurrences),
+                "list_evidence": _list_evidence_payload(latest_list),
                 "detail": detail,
                 "partial_detail": partial_detail,
                 "detail_attempts": attempt_payloads,
@@ -559,6 +625,10 @@ def _load_dataset_snapshot(
                     [] if seller_id is None else [_attempt_payload(row) for row in seller_attempts.get(seller_id, ())]
                 ),
                 "shortlist": _enrichment_payload(enrichment),
+                "availability_refresh": _availability_refresh_payload(
+                    refresh_attempts.get(item_id, ()),
+                    refresh_snapshots.get(item_id),
+                ),
                 "images": [_image_payload(row) for row in images.get(item_id, ())],
             }
         )
@@ -579,7 +649,8 @@ def _load_occurrences(
                 first_page.page_number AS first_page_number,
                 snapshot.snapshot_id, snapshot.captured_at, snapshot.list_position,
                 snapshot.title, snapshot.price_cents, snapshot.original_price_cents,
-                snapshot.region, snapshot.content_hash,
+                snapshot.region, snapshot.thumbnail_url, snapshot.content_hash,
+                snapshot.list_snapshot_json,
                 page.page_number, page.source AS page_source, page.fetched_at AS page_fetched_at
             FROM query_item qi
             JOIN query_variant q ON q.query_id = qi.query_id AND q.job_id = qi.job_id
@@ -611,10 +682,12 @@ def _load_occurrences(
                     "page_fetched_at": str(row["page_fetched_at"]),
                     "captured_at": str(row["captured_at"]),
                     "list_position": int(row["list_position"]),
-                    "title": str(row["title"]),
-                    "price_cents": int(row["price_cents"]),
+                    "title": None if row["title"] is None else str(row["title"]),
+                    "price_cents": None if row["price_cents"] is None else int(row["price_cents"]),
                     "original_price_cents": _optional_integer(row["original_price_cents"]),
                     "region": _optional_text(row["region"]),
+                    "thumbnail_url": _safe_thumbnail_url(_optional_text(row["thumbnail_url"])),
+                    "list_excerpt": _list_excerpt_from_json(row["list_snapshot_json"]),
                     "content_hash": str(row["content_hash"]),
                 }
                 for row in query_rows
@@ -646,9 +719,165 @@ def _detail_payload(row: sqlite3.Row | None) -> dict[str, object] | None:
         "description": str(row["description"]),
         "condition_text": _optional_text(row["condition_text"]),
         "published_at": _optional_text(row["published_at"]),
+        "availability_status": str(row["availability_status"]),
+        "public_comments": _public_comments(str(row["public_comments_json"])),
         "interaction_metrics": _interaction_metrics(str(row["interaction_metrics_json"])),
         "seller_id": _optional_text(row["seller_id"]),
     }
+
+
+def _selection_profile_payload(row: sqlite3.Row | None) -> dict[str, object] | None:
+    if row is None:
+        return None
+    profile = _mapping(_parse_json(str(row["profile_json"])))
+    if profile is None:
+        raise ExportError("筛选档案不是有效的 JSON 对象。")
+    return {
+        "hash": str(row["profile_hash"]),
+        "revision": int(row["revision"]),
+        "profile": _selection_profile_fields(profile),
+        "source": str(row["source"]),
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def _selection_profile_fields(profile: Mapping[str, object]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    version = profile.get("version")
+    if type(version) is int:
+        result["version"] = version
+    for key in ("min_price_cents", "max_price_cents"):
+        value = profile.get(key)
+        if value is None or (type(value) is int and value >= 0):
+            result[key] = value
+    for key in (
+        "condition_terms",
+        "defect_terms",
+        "accepted_credit_levels",
+        "gift_terms",
+    ):
+        value = profile.get(key)
+        if isinstance(value, list):
+            result[key] = _bounded_text_list(
+                cast(list[object], value),
+                maximum_count=30,
+                maximum_length=200,
+            )
+    return result
+
+
+def _selection_evidence(payload_json: str) -> dict[str, object]:
+    payload = _mapping(_parse_json(payload_json))
+    if payload is None:
+        return {}
+    evidence: dict[str, object] = {}
+    profile_hash = payload.get("profile_hash")
+    if isinstance(profile_hash, str) and len(profile_hash) == _DIGEST_LENGTH:
+        evidence["profile_hash"] = profile_hash
+    selected = payload.get("selected")
+    if isinstance(selected, bool):
+        evidence["selected"] = selected
+    priority = payload.get("priority")
+    if type(priority) is int and 0 <= priority <= 1000:
+        evidence["priority"] = priority
+    reason = payload.get("reason")
+    if isinstance(reason, str) and 1 <= len(reason) <= 80:
+        evidence["reason"] = reason
+    values = payload.get("evidence")
+    if isinstance(values, list):
+        evidence["evidence"] = _bounded_text_list(
+            cast(list[object], values),
+            maximum_count=10,
+            maximum_length=200,
+        )
+    return evidence
+
+
+def _detail_signals(payload_json: str) -> dict[str, object]:
+    payload = _mapping(_parse_json(payload_json))
+    if payload is None:
+        return {}
+    signals: dict[str, object] = {}
+    for key in (
+        "near_new_flags",
+        "condition_flags",
+        "defect_flags",
+        "accessory_defect_flags",
+        "uncertain_defect_flags",
+    ):
+        value = payload.get(key)
+        if isinstance(value, list):
+            signals[key] = _text_signal_payloads(cast(list[object], value))
+    credit_level = payload.get("credit_level")
+    if "credit_level" in payload and (credit_level is None or isinstance(credit_level, str)):
+        signals["credit_level"] = credit_level
+    credit_accepted = payload.get("credit_accepted")
+    if "credit_accepted" in payload and (credit_accepted is None or isinstance(credit_accepted, bool)):
+        signals["credit_accepted"] = credit_accepted
+    credit_evidence = payload.get("credit_evidence")
+    if "credit_evidence" in payload and (credit_evidence is None or isinstance(credit_evidence, str)):
+        signals["credit_evidence"] = credit_evidence
+    credit_conflict = payload.get("credit_conflict")
+    if isinstance(credit_conflict, bool):
+        signals["credit_conflict"] = credit_conflict
+    gift_claims = payload.get("gift_claims")
+    if isinstance(gift_claims, list):
+        signals["gift_claims"] = _gift_claim_payloads(cast(list[object], gift_claims))
+    return signals
+
+
+def _text_signal_payloads(values: list[object]) -> list[dict[str, str]]:
+    signals: list[dict[str, str]] = []
+    for value in values[:30]:
+        payload = _mapping(value)
+        if payload is None:
+            continue
+        term = payload.get("term")
+        evidence = payload.get("evidence")
+        if isinstance(term, str) and isinstance(evidence, str):
+            signals.append({"term": term[:200], "evidence": evidence[:300]})
+    return signals
+
+
+def _gift_claim_payloads(values: list[object]) -> list[dict[str, str]]:
+    claims: list[dict[str, str]] = []
+    for value in values[:20]:
+        payload = _mapping(value)
+        if payload is None:
+            continue
+        term = payload.get("term")
+        disposition = payload.get("disposition")
+        evidence = payload.get("evidence")
+        if isinstance(term, str) and isinstance(disposition, str) and isinstance(evidence, str):
+            claims.append(
+                {
+                    "term": term[:200],
+                    "disposition": disposition[:40],
+                    "evidence": evidence[:300],
+                }
+            )
+    return claims
+
+
+def _public_comments(payload_json: str) -> list[str]:
+    payload = _parse_json(payload_json)
+    if not isinstance(payload, list):
+        return []
+    return _bounded_text_list(
+        cast(list[object], payload),
+        maximum_count=10,
+        maximum_length=300,
+    )
+
+
+def _bounded_text_list(
+    values: list[object],
+    *,
+    maximum_count: int,
+    maximum_length: int,
+) -> list[str]:
+    return [value[:maximum_length] for value in values if isinstance(value, str)][:maximum_count]
 
 
 def _detail_seller_payload(row: sqlite3.Row | None) -> dict[str, object] | None:
@@ -762,8 +991,34 @@ def _enrichment_payload(row: sqlite3.Row | None) -> dict[str, object] | None:
         "image_requested": bool(row["image_requested"]),
         "seller_status": str(row["seller_status"]),
         "image_status": str(row["image_status"]),
+        "availability_requested": bool(row["availability_requested"]),
+        "availability_status": str(row["availability_status"]),
         "requested_at": str(row["requested_at"]),
         "updated_at": str(row["updated_at"]),
+    }
+
+
+def _availability_refresh_payload(
+    attempts: Sequence[sqlite3.Row],
+    snapshot: sqlite3.Row | None,
+) -> dict[str, object] | None:
+    if not attempts and snapshot is None:
+        return None
+    return {
+        "attempts": [_attempt_payload(row) for row in attempts],
+        "snapshot": _refresh_snapshot_payload(snapshot),
+    }
+
+
+def _refresh_snapshot_payload(row: sqlite3.Row | None) -> dict[str, object] | None:
+    if row is None:
+        return None
+    return {
+        "availability_status": str(row["availability_status"]),
+        "checked_at": str(row["checked_at"]),
+        "title": _optional_text(row["title"]),
+        "price_cents": _optional_integer(row["price_cents"]),
+        "source": str(row["source"]),
     }
 
 
@@ -844,6 +1099,11 @@ def _csv_record(record: Mapping[str, object]) -> tuple[object, ...]:
     seller = _mapping(record.get("seller"))
     detail_seller = None if seller is None else _mapping(seller.get("detail"))
     seller_profile = None if seller is None else _mapping(seller.get("profile"))
+    selection_profile = _mapping(record.get("selection_profile"))
+    detail = _mapping(record.get("detail"))
+    shortlist = _mapping(record.get("shortlist"))
+    availability_refresh = _mapping(record.get("availability_refresh"))
+    refresh_snapshot = None if availability_refresh is None else _mapping(availability_refresh.get("snapshot"))
     return (
         record.get("record_type"),
         record.get("schema_version"),
@@ -856,12 +1116,20 @@ def _csv_record(record: Mapping[str, object]) -> tuple[object, ...]:
         record.get("include_excluded"),
         record.get("candidate_record_count"),
         record.get("research_request"),
+        None if selection_profile is None else selection_profile.get("hash"),
+        None if selection_profile is None else selection_profile.get("revision"),
+        None if selection_profile is None else selection_profile.get("profile"),
         record.get("query_variants"),
         record.get("search_pages"),
         record.get("item_id"),
         record.get("relevance"),
         record.get("exclusion_reason"),
         record.get("detail_status"),
+        record.get("detail_selected"),
+        record.get("detail_selection_reason"),
+        record.get("detail_priority"),
+        record.get("selection_evidence"),
+        record.get("detail_signals"),
         record.get("score"),
         record.get("rank_position"),
         record.get("first_seen_at"),
@@ -870,11 +1138,16 @@ def _csv_record(record: Mapping[str, object]) -> tuple[object, ...]:
         record.get("price_cents"),
         record.get("original_price_cents"),
         record.get("region"),
+        record.get("thumbnail_url"),
+        record.get("list_excerpt"),
         record.get("description"),
         record.get("condition_text"),
         record.get("published_at"),
+        None if detail is None else detail.get("availability_status"),
+        None if detail is None else detail.get("public_comments"),
         record.get("interaction_metrics"),
         record.get("query_occurrences"),
+        record.get("list_evidence"),
         record.get("partial_detail"),
         record.get("detail_attempts"),
         record.get("seller_id"),
@@ -884,6 +1157,14 @@ def _csv_record(record: Mapping[str, object]) -> tuple[object, ...]:
         None if seller_profile is None else seller_profile.get("public_metrics"),
         None if seller_profile is None else seller_profile.get("collected_at"),
         record.get("seller_attempts"),
+        None if shortlist is None else shortlist.get("availability_requested"),
+        None if shortlist is None else shortlist.get("availability_status"),
+        None if availability_refresh is None else availability_refresh.get("attempts"),
+        None if refresh_snapshot is None else refresh_snapshot.get("availability_status"),
+        None if refresh_snapshot is None else refresh_snapshot.get("checked_at"),
+        None if refresh_snapshot is None else refresh_snapshot.get("title"),
+        None if refresh_snapshot is None else refresh_snapshot.get("price_cents"),
+        None if refresh_snapshot is None else refresh_snapshot.get("source"),
         record.get("shortlist"),
         record.get("images"),
     )
@@ -996,6 +1277,11 @@ def _rows_by_key(rows: Iterable[sqlite3.Row], key: str) -> dict[str, sqlite3.Row
     return result
 
 
+def _row_mapping(row: sqlite3.Row) -> dict[str, object]:
+    column_names = row.keys()
+    return {key: row[key] for key in column_names}
+
+
 def _group_rows(rows: Iterable[sqlite3.Row], key: str) -> dict[str, tuple[sqlite3.Row, ...]]:
     grouped: defaultdict[str, list[sqlite3.Row]] = defaultdict(list)
     for row in rows:
@@ -1003,15 +1289,123 @@ def _group_rows(rows: Iterable[sqlite3.Row], key: str) -> dict[str, tuple[sqlite
     return {item_key: tuple(values) for item_key, values in grouped.items()}
 
 
-def _latest_list_snapshot(occurrences: Sequence[dict[str, object]]) -> dict[str, object] | None:
-    snapshots: list[dict[str, object]] = []
-    for occurrence in occurrences:
-        raw_snapshots = occurrence.get("snapshots", [])
-        if isinstance(raw_snapshots, list):
-            for value in cast(list[object], raw_snapshots):
-                if isinstance(value, dict):
-                    snapshots.append(cast(dict[str, object], value))
-    return max(snapshots, key=lambda value: int(cast(int, value["snapshot_id"])), default=None)
+def _list_evidence_payload(snapshot: Mapping[str, object] | None) -> dict[str, object] | None:
+    if snapshot is None:
+        return None
+    return {
+        "title": _list_field_evidence(snapshot, "title", _snapshot_optional_text(snapshot, "title")),
+        "price_cents": _list_field_evidence(
+            snapshot,
+            "price",
+            _snapshot_optional_integer(snapshot, "price_cents"),
+        ),
+        "original_price_cents": _list_field_evidence(
+            snapshot,
+            "original_price",
+            _snapshot_optional_integer(snapshot, "original_price_cents"),
+        ),
+        "region": _list_field_evidence(snapshot, "region", _snapshot_optional_text(snapshot, "region")),
+        "thumbnail_url": _list_field_evidence(
+            snapshot,
+            "thumbnail",
+            _safe_thumbnail_url(_snapshot_optional_text(snapshot, "thumbnail_url")),
+        ),
+        "list_excerpt": {
+            "value": _list_excerpt_from_snapshot(snapshot),
+            "snapshot_id": _snapshot_optional_integer(snapshot, "list_snapshot_id"),
+            "captured_at": _snapshot_optional_text(snapshot, "list_snapshot_captured_at"),
+        },
+        "context_snapshot": {
+            "snapshot_id": _snapshot_optional_integer(snapshot, "list_snapshot_id"),
+            "captured_at": _snapshot_optional_text(snapshot, "list_snapshot_captured_at"),
+            "list_position": _snapshot_optional_integer(snapshot, "list_position"),
+        },
+    }
+
+
+def _list_excerpt_from_snapshot(snapshot: Mapping[str, object] | None) -> str | None:
+    if snapshot is None:
+        return None
+    return _list_excerpt_from_json(snapshot.get("list_snapshot_json"))
+
+
+def _list_excerpt_from_json(value: object) -> str | None:
+    payload = _safe_json_object(value)
+    container_paths = (
+        ("data", "item", "main", "exContent"),
+        ("item", "main", "exContent"),
+        (),
+    )
+    for path in container_paths:
+        container_value = _mapping_path(payload, path)
+        if not isinstance(container_value, dict):
+            continue
+        container = cast(dict[object, object], container_value)
+        for key in ("subtitle", "desc", "description"):
+            candidate = container.get(key)
+            if not isinstance(candidate, str):
+                continue
+            normalized = " ".join(candidate.split())
+            if normalized:
+                return normalized[:_MAX_LIST_EXCERPT_LENGTH]
+        for key in ("richTitle", "rich_title"):
+            normalized = normalize_rich_title_text(
+                container.get(key),
+                maximum_length=_MAX_LIST_EXCERPT_LENGTH,
+            )
+            if normalized is not None:
+                return normalized
+    return None
+
+
+def _safe_json_object(value: object) -> dict[str, object]:
+    if isinstance(value, dict):
+        parsed = cast(dict[object, object], value)
+    elif isinstance(value, str):
+        try:
+            decoded = cast(object, json.loads(value))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+        if not isinstance(decoded, dict):
+            return {}
+        parsed = cast(dict[object, object], decoded)
+    else:
+        return {}
+    if any(not isinstance(key, str) for key in parsed):
+        return {}
+    return cast(dict[str, object], parsed)
+
+
+def _mapping_path(root: Mapping[str, object], path: Sequence[str]) -> object | None:
+    current: object = root
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+        current = cast(dict[object, object], current).get(key)
+        if current is None:
+            return None
+    return current
+
+
+def _list_field_evidence(
+    snapshot: Mapping[str, object],
+    source_prefix: str,
+    value: object | None,
+) -> dict[str, object | None]:
+    return {
+        "value": value,
+        "snapshot_id": _snapshot_optional_integer(snapshot, f"{source_prefix}_snapshot_id"),
+        "captured_at": _snapshot_optional_text(snapshot, f"{source_prefix}_captured_at"),
+    }
+
+
+def _safe_thumbnail_url(value: str | None) -> str | None:
+    if value is None or not 1 <= len(value) <= _MAX_SAFE_IMAGE_URL_LENGTH:
+        return None
+    normalized = normalize_allowed_image_url(value)
+    if normalized is None or urlsplit(normalized).path == "/":
+        return None
+    return normalized
 
 
 def _snapshot_text(snapshot: Mapping[str, object] | None, key: str) -> str | None:
@@ -1198,28 +1592,20 @@ def _validate_audit_row(
 
 def _validate_snapshot_is_current(
     connection: sqlite3.Connection,
-    job_id: str,
     *,
-    expected_revision: int,
-    expected_data_version: int,
+    expected_snapshot: _DatasetSnapshot,
+    include_excluded: bool,
     expected_total_changes: int,
 ) -> None:
-    row = connection.execute(
-        "SELECT state, revision FROM research_job WHERE job_id = ?",
-        (job_id,),
-    ).fetchone()
-    if (
-        row is None
-        or str(row["state"]) not in _EXPORTABLE_STATES
-        or int(row["revision"]) != expected_revision
-        or _database_data_version(connection) != expected_data_version
-        or connection.total_changes != expected_total_changes
-    ):
+    if connection.total_changes != expected_total_changes:
         raise ExportError("研究数据在导出期间发生变化，请重新导出。")
-
-
-def _database_data_version(connection: sqlite3.Connection) -> int:
-    return int(connection.execute("PRAGMA data_version").fetchone()[0])
+    current_snapshot = _load_dataset_snapshot(
+        connection,
+        expected_snapshot.job_id,
+        include_excluded=include_excluded,
+    )
+    if current_snapshot != expected_snapshot or connection.total_changes != expected_total_changes:
+        raise ExportError("研究数据在导出期间发生变化，请重新导出。")
 
 
 def _build_relative_name(

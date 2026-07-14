@@ -3,14 +3,14 @@
 > 生成时间: 2026-07-11 03:30
 > 需求来源: 用户确认的“接近全量采集 + Codex MCP/Skill 推荐”方案
 > 项目路径: `F:\MyCode\xianyu-ai-monitor`
-> 整体状态: 进行中
+> 整体状态: 已完成
 > 技术栈: Python 3.12.10, Playwright, MCP Python SDK, SQLite, Pydantic, Pillow, pytest, Ruff, Pyright, PowerShell 5.1
 
 ## 固定范围与执行协议
 
 - 交付个人 Codex 插件 `xianyu-shopping-assistant` 和 Skill `xianyu-buying-assistant`。
 - “全量”仅表示当前账号、采集时间内，闲鱼网页版能够连续发现的全部结果；缺页或风控必须报告部分覆盖。
-- 第一个在线测试关键词逐字使用 `小米7sPRO12+256`，第二个关键词只能作为可选规范化别名。
+- 第一个在线测试关键词逐字使用 `小米pad7S Pro 12+256`，第二个关键词只能作为可选规范化别名 `小米 Pad 7S Pro 12+256`。
 - 平台只读，不收藏、不聊天、不发布、不删除、不下单；不实现代理池、账号池、验证码绕过或浏览器指纹伪造。
 - 每次只执行一个 Action：标记进行中 -> 实现 -> 运行表内验证命令 -> 修复至通过 -> 更新状态 -> 敏感文件检查 -> `git-commit` 提交。
 - 单个 Action 最多允许 10 次正式验证；第 10 次仍失败才标记“需人工介入”，此前持续执行“验证 -> 修复 -> 重试”，避免无人值守时因三次上限提前中断。
@@ -155,7 +155,7 @@
 | 验证预期 | 默认预算符合计划，Cookie/Token/Authorization 不出现在日志中 |
 | 重试次数 | 0/10 |
 | 完成时间 | 2026-07-11 05:21:42 |
-| 备注 | 搜索 15–30 秒/10 页冷却 300 秒/2h 20/日 60；详情 15–30 秒/20 项冷却 600 秒/2h 40/日 120；卖家 20–40 秒/5 项冷却 300 秒/2h 10/任务 20；全局平台并发 1；运行目录固定为 `%LOCALAPPDATA%\XianyuShoppingAssistant`，日志仅写脱敏 stderr 和轮转文件 |
+| 备注 | 搜索 15–30 秒/10 页冷却 300 秒/2h 20/日 60；详情初始保守档为 15–30 秒/20 项冷却 600 秒/2h 40/日 120，Action 4.14 基于固定上游与真实 canary 复核后调整为均衡档 12–24 秒/20 项冷却 300 秒/2h 60/日 180；卖家 20–40 秒/5 项冷却 300 秒/2h 10/任务 20；全局平台并发 1；运行目录固定为 `%LOCALAPPDATA%\XianyuShoppingAssistant`，日志仅写脱敏 stderr 和轮转文件 |
 
 ### Action 2.2: 建立 SQLite 幂等迁移 [✅]
 
@@ -316,9 +316,9 @@
 | 完成时间 | 2026-07-11 21:19:56 |
 | 备注 | MCP 不接受用户指定文件路径。正式 Quick-check 最终 34 passed，全量 390 passed，Ruff、全部 src 严格 Pyright、Action 文件格式、diff 与敏感扫描通过；两轮最终只读审计未发现剩余 P1/P2。实现独立 research_metadata + 全量 candidate 记录，record_count 只计候选；导出规范化筛选条件、查询/页面覆盖、全部列表快照、成功详情、失败 partial_detail 白名单、详情/卖家尝试、公开卖家指标、图片安全元数据、短名单及评分排名，零候选仍保留研究元数据，缺失字段保持 null。JSONL 为确定性 UTF-8/LF，CSV 固定列并覆盖 Unicode 空白/控制字符后的公式注入；interaction/seller metrics 二次类型化白名单，不导出原始响应、URL、本地路径或凭据。文件名编码 job revision、范围、schema 和完整内容 SHA-256；同句柄 fstat-hash-fstat、运行期 reparse 检查、同目录临时文件、fsync、原子发布和发布后目标重哈希封闭内容完整性。revision + SQLite data_version + total_changes 拒绝同连接或第二连接未升版本的陈旧快照；审计失败只清理由本轮拥有且无匹配审计的发布文件，既有文件/审计幂等复用 |
 
-## Phase 4: MCP、安装与验收 [🚧]
+## Phase 4: MCP、安装与验收 [✅]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 接通 Codex 工具和 Skill，完成 Windows 安装、离线 E2E 与在线验收
 
 ### Action 4.1: 实现 12 个 MCP 工具与 stdio 服务 [✅]
@@ -503,16 +503,20 @@
 | 完成时间 | 2026-07-13 03:26:31 |
 | 备注 | 本 Action 未访问闲鱼；`frontier` 仅保留兼容审查，常规推荐固定逐页扫描完整紧凑候选。第 1 次正式 Gate 的定向测试为 213 passed，Ruff、50 文件格式与 Pyright 0 错误；全量测试在 managed sandbox 中为 741 passed/17 failed/1 skipped，失败均来自安装检查网络被阻断或生命周期测试的 `Get-CimInstance` 被拒绝，按失败计数；沙箱外重跑为 759 passed。第 2 次 Gate 的构建、官方插件/Skill 校验及实际更新成功，但 doctor 因现有运行库仍为 schema v6 而拒绝；新安装运行时使用与 MCP 启动相同的幂等初始化器事务迁移到 v7 后 doctor 通过，仍按失败计数。第 3 次完整 Gate 为定向 213 passed、全量 759 passed，Ruff、50 文件格式、全项目 Pyright 0、wheel/sdist、官方插件/Skill 校验、实际幂等更新和 doctor 全部通过。最终安装版本为 `0.1.0+codex.20260712190748`，个人插件记录唯一且启用；源码与安装副本 Skill SHA-256 均为 `E354A168573AF41D892AF94D67745FE282D4F4B509DE06C96997D74E638B6161`，manifest 均为 `5CBA66E0499B36A418651B40EE310B3D60D9E46EF1BF6DED9423EE3934808FF3`，无 lifecycle journal 或 stage 残留。真实已安装 stdio MCP 发布 12 个白名单工具并成功调用 `xianyu_get_status`：`logged_in`、无风险暂停、活动任务 0、平台预算使用 0。离线 E2E 真实走 55 个相关商品的搜索解析、详情、评分和两页扫描，最佳候选位于第 51 项且进入滚动短名单；未绑定旧 revision/不同总数可从第一页重建，绑定后禁止覆盖。契约审查修正跨任务游标文案及有状态候选扫描的 readOnly/idempotent 注解；19 个变更文件的敏感路径、凭据和规避实现扫描通过。 |
 
-### Action 4.14: 执行真实关键词在线验收 [⭕]
+### Action 4.14: 执行真实关键词在线验收 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.13 |
-| 描述 | 复用 Action 4.12 已持久化的专用登录态，以 `小米7sPRO12+256` 为第一个关键词，排除配件/求购/维修/租赁/错型号；必要时增加一个规范化别名扩大召回，完成首次研究、全部紧凑候选扫描、短名单补证据和完成后 10 分钟内缓存复跑；仅在状态失效时暂停并重新取得人工登录确认 |
-| 涉及文件 | 运行产物（禁止提交） |
-| 验证命令 | 手动: 在新 Codex 任务调用插件并等待同一任务终态；核对完整 `research_request`、`request_fingerprint`、`finished_at`、采集时间、warnings、候选总数、持久扫描证明与报告快照；分别记录原词/别名的页数、原始数、覆盖和停止原因，以及全局去重/相关/不确定/排除数、详情/卖家/图片成功率；证明全部紧凑候选均按同一 revision 分页处理后，输出 0–3 个含 URL、价格位置、评分组成、风险标签和真实证据且不凑数的推荐；在 `finished_at + 10 分钟` 内原样重放完整请求，确认同一 `job_id`、相同指纹与完成时间、`cache_reused=true`，且 search/detail/seller/total 四类平台导航计数逐项不变 |
-| 验证预期 | 正常完成、持久扫描证明闭包成立并给出完整真实证据；若零结果或未进入详情/卖家/图片阶段，则相应链路仍未验证；若只触发风控，必须证明暂停持久化、风险后零外呼和新进程仍暂停，且只能记录“安全暂停已验证、在线兼容性未验证” |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 不能绕过验证码或把安全暂停当作完整验收；扫码和风险人工确认不受 10 次自动修复上限影响 |
+| 描述 | 将真实验收改为可审计且优先缩短首次有用结果时间的两阶段漏斗：第一阶段完整保存列表标题/富标题、价格、地区和缩略图，只对明确错型号、配件/求购/维修/租赁、已知价格超出用户硬预算或标题明确瑕疵的商品跳过详情；原始关键词第一页落盘后，进度只读发布一次 `first_page_snapshot`，以清洗后的最多 10 项列表数据尽早展示市场概览，但明确它仅代表原词第一页、未核验详情成色或芝麻信用且不是购买建议。第二阶段先按“相关且预算内 → 不确定且预算内 → 相关但信息不足 → 其余保留项”分层，再在同层内按用户偏好价带、列表近新证据、明确随商品赠送的附件及列表信息完整度优先采详情。用户后补的“差不多 `2000–2500` 元”保留为研究请求偏好价带，独立筛选档案只把 `2500` 元设为硬上限、最低价设为 `null`；低于 `2000` 元的相关项不硬删，而是结合市场分布、描述完整度和信用证据标记异常低价并降权。至少 8 个高潜详情尝试终结、至少 1 个详情成功，且至少 3 个候选已有结构化偏好证据时，进度显式发布只读 `provisional_preview`；若 8 次后仍不足 3 个偏好合格候选，则在 10 次详情尝试终结时兜底开放并如实报告不足。Codex 可通过现有候选与详情工具的 `analysis_scope=provisional` 读取最多 20 个单页暂定前沿及每批最多 10 个缓存详情；候选页的 `snapshot_revision` 必须原样绑定详情请求与响应，revision 变化时丢弃整次暂定结果。暂定分析只给带样本数、剩余数和证据局限的条件建议，不得持久化评分、排名、扫描证明或短名单，不产生平台导航，不阻塞同一 worker 继续采长尾，也不得触发卖家页、图片下载或在售刷新；后续详情允许替换暂定候选。近乎全新/无磕碰、芝麻信用良好/优秀/极好及赠品偏好也保存到该版本化筛选档案，不修改原始 `research_request` 或请求指纹；全量紧凑扫描必须回显缩略图、筛选决策、信用来源、近新/瑕疵/赠品信号和完整安全图片 URL 数量。详情与卖家主页公开信用指标按来源合并，冲突或缺失均要求人工核实；自然详情响应中若被动带回首屏评论，只保存去标识且有界的文本，不滚动或翻页。短名单最多 20 个卖家、10 个图片/在售候选；在最终报告前对在售候选执行一次正常详情预算内的只读刷新，只有显式状态才记在售/不可用，未知不得推断。允许空短名单正常终结且推荐 0 个。保留真实 canary 已支持的详情均衡档 `12–24 秒 / 每 20 项冷却 5 分钟 / 2 小时 60 项 / 每日 180 项`，先用列表硬筛和高潜先行减少首次等待；现有证据不足以把长期预算提高到 `80/240`，后续提速必须作为独立受控 canary。继续保持全局串行和首次风险即持久暂停。暂定建议后仍须完成全部候选扫描、0–3 个最终真实推荐及 `finished_at + 10 分钟` 内原样缓存零导航复跑。 |
+| 涉及文件 | `PLAN.md`、`README.md`、`contracts/openapi.yaml`、`generated/tool_manifest.json`、`docs/RESEARCH.md`、`docs/SAFETY.md`、`install.ps1`、`update.ps1`、`scripts/generate_tool_manifest.py`、`plugin/xianyu-shopping-assistant/.codex-plugin/plugin.json`、`plugin/xianyu-shopping-assistant/.mcp.json`、`plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md`、`src/xianyu_shopping_assistant/{analysis,collector,config,details,doctor,enrichment,export,mcp_server,models,platform,repository,runtime,safety,search,selection,service,snapshot_evidence,storage,text_matching,worker}.py`、`tests/{unit,integration,contract,e2e}` 中对应回归；在线运行产物禁止提交 |
+| 验证命令 | 自动: `$env:PYTHONUTF8='1'; .runtime\python.exe scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\unit tests\integration tests\contract tests\e2e --basetemp .test-tmp\action-4.14-full -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py plugin\xianyu-shopping-assistant; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\skill-creator\scripts\quick_validate.py plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File update.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & "$env:LOCALAPPDATA\XianyuShoppingAssistant\venv\Scripts\python.exe" -c "from xianyu_shopping_assistant.config import load_config; from xianyu_shopping_assistant.storage import get_schema_version, initialize_database; connection=initialize_database(load_config().paths.database_path); print(f'[迁移] schema v{get_schema_version(connection)}'); connection.close()"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File doctor.ps1`；人工: 更新当前任务的独立筛选档案，确认原请求指纹不变且零平台导航；以 `小米pad7S Pro 12+256` 和唯一别名继续两阶段采集，在现有 `60/180` 详情档位记录列表硬筛跳过数与实际节省导航；确认首屏快照只含原始关键词第一页、最多 10 项和三条固定限制，读取时平台导航增量为 0；确认暂定预览只在“8 次终结且 3 个偏好合格”或“10 次终结兜底”且至少 1 个详情成功时开放，候选页与详情请求/响应使用同一 `snapshot_revision`，读取时平台导航增量为 0；完成完整扫描、空或非空短名单补证据及一次性在售刷新；核对 `checked_at <= finished_at`、全量导出、0–3 个推荐，并在完成后 10 分钟内原样重放完整请求。 |
+| 验证预期 | 迁移对旧库幂等且在途任务保守回填；筛选档案有独立 hash/revision，更新不改变原请求指纹或产生平台导航；明确不符项零详情导航但保留在导出中，筛选闭包满足 `selected + skipped = relevant + uncertain`；当前近似预算档案只把 `2500` 元作为硬上限，低于 `2000` 元的相关项仍进入详情并带异常低价证据，不把低价本身当成骗子结论；详情先按四层优先级、再按偏好价带/近新/明确赠品/信息完整度稳定排序。原始关键词第一页落盘前首屏快照不可读，落盘后只读返回该页清洗结果、最多 10 项和三条固定限制且零平台导航。少于 8 个终结详情，或 8 次时少于 3 个偏好合格候选，暂定预览不可读；达到 8 次、至少 3 个偏好合格候选且至少 1 个成功详情，或达到 10 次且至少 1 个成功详情时开放兜底。达到门槛后 `provisional_preview` 回显成功样本数和剩余详情数，`analysis_scope=provisional` 只允许单页最多 20 个前沿及其缓存详情、候选页 `snapshot_revision` 必须原样绑定详情请求/响应、revision 变化时丢弃整次暂定结果，并保持零平台导航、零持久评分/排名/扫描证明/短名单；worker 继续长尾且后续快照可替换暂定候选，Skill 必须把它称为条件建议并继续轮询，不能补卖家/图片/在售证据或冒充最终推荐。最终完整扫描仍不得因暂定前沿或详情读取上限漏掉后部最佳项；详情/主页芝麻等级不丢失且冲突可见；全部安全图片 URL 被保存，附件按页有界读取；评论仅为同次导航自然首屏的去标识不可信文本；在售刷新只能绑定最终短名单、最多 10 项、风险后零外呼、全部终结后才写 `finished_at`；空短名单可终结且推荐 0 个；真实两阶段续跑在 `60/180` 档位无新增风险，且跳过详情数可审计；不得把本次样本宣称为通用安全区间或据此自动提高到 `80/240`；终态缓存复跑保持同一 `job_id`、请求指纹、筛选档案 hash、`finished_at` 和全部导航计数不变。若在线只触发风控，只能记录“安全暂停已验证、在线兼容性未验证”。 |
+| 重试次数 | 10/10 |
+| 完成时间 | 2026-07-15 05:42:53 |
+| 第 7–10 次 Gate | 第 7 次为 `1157 passed`，实际更新、schema v10 和 doctor 通过，安装版 `0.1.0+codex.20260714193215`；真实升级任务暴露中间版分析快照仍标为 v4、worker 因版本号相同不重算的问题，最终分析契约升为 v5。第 8 次同为 `1157 passed`，安装版 `0.1.0+codex.20260714200629`，v5 对旧 `awaiting_shortlist` 快照完成零导航重算。第 9 次为 `1159 passed`，修复导出在 worker 心跳并发下把全库 `data_version` 变化误判为研究快照变化的问题，安装版 `0.1.0+codex.20260714210201`。第 10 次为 `1165 passed`，Ruff、54 文件格式、Pyright 0 错误、wheel/sdist、官方插件/Skill 校验、实际更新、schema v10 和 doctor 全部通过；最终唯一安装版为 `0.1.0+codex.20260714213420`。 |
+| 在线终态 | 任务 `475269edfec04573b90b544d8a978a66` 于北京时间 `2026-07-15 04:38:18.958` 以 `partial` 终结；导航为搜索 21、详情 309、卖家 10、合计 340，无登录或风险暂停。完整紧凑扫描为 11 页、`540/540`，分类闭包为 211 relevant、78 uncertain、251 excluded；详情 `261/263` 成功，卖家 `10/10` 成功，图片 `0/26` 成功。原词 1 页后 `parse_error`，别名 18 页后 `fetch_error`，因此只能声明当前已发现数据的完整分析，不能声明平台全量。最终没有候选取得明确 `available` 状态，正式推荐为 0；商品 `1037849043367` 与 `1051227122781` 仅保留为必须先人工确认仍在售及实物状态的条件候选。 |
+| 缓存与导出 | 在 `finished_at + 10 分钟`内原样复跑返回同一 `job_id`、`cache_reused=true`，请求指纹 `d132f5d3fefcefa6c6d4b8d68c617cce2e1b0097c025218b16be0dd3b64dbf96`、筛选档案 hash `70cfd5058b147fea8dbd6cf2d85d36a9ca8713f038e6d90edf6c47ae03ad0163`、档案 revision 2、完成时间及 `21/309/10/340` 导航计数均不变。JSONL 与 CSV 均导出 540 条；SHA-256 分别为 `44bf47ea3ca308793d702b6be3addd1b5d70bf3e0db2226253a7eafe595eac94` 与 `e68fea000ab06e5ddb6a9cb9f934392038e12402c27902742d37ae28cb4106cc`。 |
+| 图片与收尾 | 本次 26 张图片均因历史任务保存的白名单 CDN HTTP URL 在网络前被安全拒绝，没有产生图片外呼。最终实现只把三个精确阿里 CDN、无用户信息、无显式 HTTP 端口、无 fragment 且路径非空的 HTTP URL 本地规范化为 HTTPS；fetcher 仍拒绝 HTTP，HEIC/MIME 策略未放宽，旧 `metadata_only` 行也在读取时规范化。第 10 次 Gate 已证明修复进入安装副本，但本终态任务不自动重试图片，所以“图片在线成功”仍未验证。空闲期 WAL checkpoint 为 `(0,0,0)`、SQLite `quick_check=ok`，插件缓存唯一、生命周期无 journal/stage/backup/failed 残留，运行态跟踪与疑似凭据扫描均为 0。 |
+| 备注 | 第 1 次新 Codex 任务验收未产生平台导航：Skill 已加载，但 companion MCP 没有工具缓存。Codex App Server 日志确认已发现并启动该服务，随后 Windows PowerShell 启动横幅污染 stdout，`rmcp` 对 `Windows PowerShell`/版权提示报 JSON 解析失败，状态持续 `has_cached_tools=false`；修复入口增加 `-NoLogo`，并固定 `cwd=.` 与 `./scripts/start-mcp.ps1`。修复后的独立 Codex 进程已真实调用 `xianyu_get_status`，返回已登录且无风险暂停。旧验收词在 17 页得到 496 条宽泛结果；用户据此明确把首词纠正为 `小米pad7S Pro 12+256`，旧任务 `8105fd62e953422d929d6b558cc8e7ce` 已确认取消且不参与推荐。新任务 `475269edfec04573b90b544d8a978a66` 已逐字保存首词 `小米pad7S Pro 12+256` 和别名 `小米 Pad 7S Pro 12+256`，请求指纹为 `d132f5d3fefcefa6c6d4b8d68c617cce2e1b0097c025218b16be0dd3b64dbf96`；当前因全局两小时搜索预算处于 `waiting_budget`，计划于 `2026-07-13 06:33:36 +08:00` 恢复，两个查询均尚未产生平台导航。预算前的全新 Codex CLI 已真实发现工具、核对登录/指纹并完成 5 次 `after_revision=2, wait_seconds=60` 长轮询，导航计数保持 0；CLI 随后自行结束，未满足 Skill 的单轮持续等待要求，因此改由同线程心跳在预算前只读观察、预算释放后反复恢复同一 job，不能把本次视为在线兼容性通过。该次退出还留下非零 WAL；生命周期空闲检查已证明无活动 worker 后安全收敛 WAL。代码审计发现 runtime 页面关闭异常会跳过两个数据库连接关闭、数据库初始化 SQLite 异常会泄漏已创建连接，现作为第 2/10 次重试修复并补真实 WAL/stdio 回归；相关模块 `134 passed`，当前全量预回归 `764 passed`，Ruff、50 文件格式、Pyright、sdist/wheel 均通过。`update.ps1` 的首次外层 10 分钟超时由 journal 在第二次运行幂等收敛，实际安装版本 `0.1.0+codex.20260712220143` 唯一启用，源码与安装包修复文件哈希一致，lifecycle stage/backup/journal 为空且 doctor 通过。详情节奏复核后采用 `12–24 秒 / 每 20 项冷却 5 分钟 / 2 小时 60 项 / 每日 180 项` 的均衡档，更新后的唯一启用版本为 `0.1.0+codex.20260713121506`，源码与安装副本配置哈希一致；真实 canary 从详情导航 100、成功详情 63 开始，新增 80 次导航并全部成功落盘，总导航 180、成功详情 143，0 个新错误码、0 个新增风险事件或登录/风险暂停。前 40 次中 38 个非冷却调用间隔为 `13.022–25.036` 秒、P50 `19.010` 秒、P95 `25.026` 秒；第 60 个两小时窗口调用后准确等待到最早窗口调用加 2 小时。首个 20 项 canary 和最终 80 项持续段正常关闭后，活动操作与未收敛 attempt 均为 0、WAL 为 0；批次冷却样本分别混有停机恢复或被两小时上限支配，只能证明没有早于 5 分钟。第 181 个详情名额申请没有产生平台外呼，任务在导航仍为 180 时进入 `waiting_budget`，准确等待到当日最早详情调用加 24 小时，即 `2026-07-14 14:33:42 +08:00`；当前还有相关 34 项、不确定 179 项详情待采。该证据只证明本账号与网络下的短期兼容性，不足以声称通用安全区间或支持继续提速。第 3 次正式 Gate 的 1091 项全量测试、Ruff、54 文件格式、Pyright 0 错误、sdist/wheel 和官方插件校验均通过，但官方 Skill 校验脚本按系统 GBK 读取中文 `SKILL.md` 时抛出 `UnicodeDecodeError`；fail-fast 保证 `update.ps1` 和 `doctor.ps1` 未执行，验证命令已显式固定 `PYTHONUTF8=1`。第 6 次正式 Gate 的 1141 项全量测试、Ruff、54 文件格式、Pyright 0 错误、sdist/wheel 及官方插件/Skill 校验均通过，但实际 `update.ps1` 检测到生命周期锁被另一闲鱼助手进程占用并完成回滚；schema 与 doctor 因 fail-fast 未执行，按失败计数，必须查明持有者和回滚状态后再重试。不能绕过验证码或把安全暂停当作完整验收；扫码和风险人工确认不受 10 次自动修复上限影响 |

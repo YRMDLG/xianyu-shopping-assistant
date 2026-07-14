@@ -231,8 +231,15 @@ class WorkerLeaseRepository:
             )
             if cursor.rowcount != 1:
                 raise WorkerLeaseLostError("worker 租约接管竞争失败，当前执行器必须停止。")
+            next_fence = WorkerFence(owner_id, next_token)
+            self._transfer_waiting_login_shape_fence(
+                previous_fence,
+                next_fence=next_fence,
+                recovery=recovery,
+                now=current_time,
+            )
             return LeaseSnapshot(
-                fence=WorkerFence(owner_id, next_token),
+                fence=next_fence,
                 acquired_at=current_time,
                 heartbeat_at=current_time,
                 expires_at=expires_at,
@@ -435,6 +442,10 @@ class WorkerLeaseRepository:
         if operation_kind == "login":
             if inflight:
                 raise WorkerStorageError("登录操作与研究预算事件同时活动，已停止接管。")
+            self._assert_login_shape_operation_fence(
+                gate,
+                previous_fence=previous_fence,
+            )
             return self._recover_or_wait_login(gate, now=now)
         if operation_kind not in {"search", "detail", "seller"}:
             raise WorkerStorageError("平台闸门包含未知操作种类，已停止接管。")
@@ -464,10 +475,17 @@ class WorkerLeaseRepository:
 
         phase = str(gate["active_operation_phase"])
         outcome = str(event["outcome"])
+        operation_scope = self._resolve_operation_scope(
+            int(event["budget_event_id"]),
+            operation_kind=operation_kind,
+        )
         if (
             phase == "platform_called"
             and outcome == "platform_called"
-            and self._has_committed_checkpoint(int(event["budget_event_id"]), operation_kind)
+            and self._has_committed_checkpoint(
+                int(event["budget_event_id"]),
+                operation_scope=operation_scope,
+            )
         ):
             self._connection.execute(
                 """
@@ -481,7 +499,7 @@ class WorkerLeaseRepository:
         if phase == "reserved" and outcome == "reserved":
             self._finish_recovered_attempt(
                 int(event["budget_event_id"]),
-                operation_kind=operation_kind,
+                operation_scope=operation_scope,
                 called=False,
                 now=now,
             )
@@ -497,7 +515,7 @@ class WorkerLeaseRepository:
         if phase == "platform_called" and outcome == "platform_called":
             self._finish_recovered_attempt(
                 int(event["budget_event_id"]),
-                operation_kind=operation_kind,
+                operation_scope=operation_scope,
                 called=True,
                 now=now,
             )
@@ -512,7 +530,7 @@ class WorkerLeaseRepository:
                 raise WorkerStorageError("已调用的平台操作缺少研究任务，已停止接管。")
             self._mark_called_job_partial(
                 active_job_id,
-                operation_kind=operation_kind,
+                operation_scope=operation_scope,
                 now=now,
             )
             quarantine_until = now + WORKER_RECOVERY_QUARANTINE
@@ -537,6 +555,68 @@ class WorkerLeaseRepository:
                 quarantine_until=quarantine_until,
             )
         raise WorkerStorageError("平台闸门阶段与预算事件结果不一致，已停止接管。")
+
+    def _assert_login_shape_operation_fence(
+        self,
+        gate: sqlite3.Row,
+        *,
+        previous_fence: WorkerFence | None,
+    ) -> None:
+        """校验复用登录形态的静态资源槽仍属于过期 worker。"""
+        stored_owner = _optional_text(gate["active_worker_owner_id"])
+        stored_token = _optional_int(gate["active_fencing_token"])
+        if stored_owner is None and stored_token is None:
+            return
+        if (
+            stored_owner is None
+            or stored_token is None
+            or previous_fence is None
+            or stored_owner != previous_fence.owner_id
+            or stored_token != previous_fence.fencing_token
+        ):
+            raise WorkerStorageError("静态资源平台闸门不属于过期 worker，已停止接管。")
+
+    def _transfer_waiting_login_shape_fence(
+        self,
+        previous_fence: WorkerFence,
+        *,
+        next_fence: WorkerFence,
+        recovery: RecoveryReport,
+        now: datetime,
+    ) -> None:
+        """在保守等待期间把静态资源槽转交给当前租约，登录槽保持无 fence。"""
+        if recovery.login_wait_until is None:
+            return
+        gate = self._connection.execute(
+            """
+            SELECT active_worker_owner_id, active_fencing_token
+            FROM platform_gate WHERE singleton_id = 1
+            """
+        ).fetchone()
+        if gate is None:
+            raise WorkerStorageError("等待恢复的平台闸门缺失，已停止接管。")
+        stored_owner = _optional_text(gate["active_worker_owner_id"])
+        stored_token = _optional_int(gate["active_fencing_token"])
+        if stored_owner is None and stored_token is None:
+            return
+        cursor = self._connection.execute(
+            """
+            UPDATE platform_gate
+            SET active_worker_owner_id = ?, active_fencing_token = ?, updated_at = ?
+            WHERE singleton_id = 1 AND active_operation_kind = 'login'
+              AND active_operation_phase = 'platform_called'
+              AND active_worker_owner_id = ? AND active_fencing_token = ?
+            """,
+            (
+                next_fence.owner_id,
+                next_fence.fencing_token,
+                _format_time(now),
+                previous_fence.owner_id,
+                previous_fence.fencing_token,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise WorkerStorageError("等待恢复的静态资源平台闸门无法原子转交。")
 
     def _recover_or_wait_login(
         self,
@@ -619,8 +699,23 @@ class WorkerLeaseRepository:
             quarantine_until=quarantine_until,
         )
 
-    def _has_committed_checkpoint(self, budget_event_id: int, operation_kind: str) -> bool:
-        if operation_kind == "detail":
+    def _resolve_operation_scope(self, budget_event_id: int, *, operation_kind: str) -> str:
+        if operation_kind != "detail":
+            return operation_kind
+        detail_attempt = self._connection.execute(
+            "SELECT 1 FROM detail_attempt WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        refresh_attempt = self._connection.execute(
+            "SELECT 1 FROM shortlist_refresh_attempt WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        if (detail_attempt is None) == (refresh_attempt is None):
+            raise WorkerStorageError("详情预算事件必须且只能绑定一种详情尝试，已停止接管。")
+        return "detail" if detail_attempt is not None else "shortlist_refresh"
+
+    def _has_committed_checkpoint(self, budget_event_id: int, *, operation_scope: str) -> bool:
+        if operation_scope == "detail":
             row = self._connection.execute(
                 """
                 SELECT 1
@@ -632,7 +727,20 @@ class WorkerLeaseRepository:
                 (budget_event_id,),
             ).fetchone()
             return row is not None
-        if operation_kind == "seller":
+        if operation_scope == "shortlist_refresh":
+            row = self._connection.execute(
+                """
+                SELECT 1
+                FROM shortlist_refresh_attempt a
+                JOIN shortlist_refresh_snapshot s
+                  ON s.refresh_attempt_id = a.refresh_attempt_id
+                WHERE a.budget_event_id = ? AND a.status = 'succeeded'
+                LIMIT 1
+                """,
+                (budget_event_id,),
+            ).fetchone()
+            return row is not None
+        if operation_scope == "seller":
             row = self._connection.execute(
                 """
                 SELECT 1
@@ -650,13 +758,18 @@ class WorkerLeaseRepository:
         self,
         budget_event_id: int,
         *,
-        operation_kind: str,
+        operation_scope: str,
         called: bool,
         now: datetime,
     ) -> None:
-        if operation_kind not in {"detail", "seller"}:
+        if operation_scope not in {"detail", "shortlist_refresh", "seller"}:
             return
-        table = "detail_attempt" if operation_kind == "detail" else "seller_attempt"
+        if operation_scope == "detail":
+            table = "detail_attempt"
+        elif operation_scope == "shortlist_refresh":
+            table = "shortlist_refresh_attempt"
+        else:
+            table = "seller_attempt"
         status = "permanent_failure" if called else "cancelled"
         error_code = "worker_crash_after_platform_call" if called else "worker_crash_before_platform_call"
         self._connection.execute(
@@ -668,7 +781,7 @@ class WorkerLeaseRepository:
             """,
             (status, _format_time(now), error_code, budget_event_id),
         )
-        if operation_kind == "detail":
+        if operation_scope == "detail":
             self._connection.execute(
                 """
                 UPDATE research_item
@@ -680,6 +793,21 @@ class WorkerLeaseRepository:
                   AND detail_status != 'not_applicable'
                 """,
                 ("failed" if called else "pending", budget_event_id),
+            )
+            return
+        if operation_scope == "shortlist_refresh":
+            self._connection.execute(
+                """
+                UPDATE candidate_enrichment
+                SET availability_status = ?, updated_at = ?
+                WHERE availability_requested = 1
+                  AND availability_status IN ('pending', 'collecting')
+                  AND (job_id, item_id) IN (
+                      SELECT job_id, item_id FROM shortlist_refresh_attempt
+                      WHERE budget_event_id = ?
+                  )
+                """,
+                ("failed" if called else "pending", _format_time(now), budget_event_id),
             )
             return
         self._connection.execute(
@@ -703,11 +831,47 @@ class WorkerLeaseRepository:
         self,
         job_id: str,
         *,
-        operation_kind: str,
+        operation_scope: str,
         now: datetime,
     ) -> None:
         timestamp = _format_time(now)
-        if operation_kind == "search":
+        if operation_scope in {"detail", "shortlist_refresh"}:
+            if operation_scope == "detail":
+                note = "详情平台调用后中断，该商品结果未知且禁止自动重放；其余候选继续采集。"
+                active_state = TaskState.COLLECTING_DETAILS.value
+                failure_message = "详情调用中断后无法保守保留剩余采集任务。"
+            else:
+                note = "短名单在售刷新调用后中断，该商品结果未知且禁止自动重放；其余短名单继续补证据。"
+                active_state = TaskState.ENRICHING.value
+                failure_message = "短名单在售刷新中断后无法保守保留剩余补证据任务。"
+            cursor = self._connection.execute(
+                """
+                UPDATE research_job
+                SET coverage_state = 'partial',
+                    coverage_conclusion = CASE
+                        WHEN coverage_conclusion IS NULL OR trim(coverage_conclusion) = '' THEN ?
+                        WHEN instr(coverage_conclusion, ?) > 0 THEN coverage_conclusion
+                        ELSE coverage_conclusion || '；' || ?
+                    END,
+                    updated_at = ?, revision = revision + 1
+                WHERE job_id = ? AND state = ?
+                  AND cancel_requested = 0 AND finished_at IS NULL
+                """,
+                (note, note, note, timestamp, job_id, active_state),
+            )
+            if cursor.rowcount != 1:
+                cancelled = self._connection.execute(
+                    """
+                    SELECT 1 FROM research_job
+                    WHERE job_id = ? AND state = 'cancelled' AND cancel_requested = 1
+                    """,
+                    (job_id,),
+                ).fetchone()
+                if cancelled is not None:
+                    return
+                raise WorkerStorageError(failure_message)
+            return
+        if operation_scope == "search":
             self._connection.execute(
                 """
                 UPDATE query_variant

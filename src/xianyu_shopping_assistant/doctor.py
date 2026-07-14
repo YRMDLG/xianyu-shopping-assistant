@@ -40,7 +40,9 @@ class Diagnosis:
     inflight_budget_count: int
     active_detail_attempt_count: int
     active_seller_attempt_count: int
+    active_shortlist_refresh_attempt_count: int
     collecting_seller_count: int
+    collecting_availability_count: int
     risk_event_count: int
     worker_lease_expires_at: datetime | None
     quarantine_until: datetime | None
@@ -58,7 +60,9 @@ class Diagnosis:
             f"[诊断] 未收敛预算操作：{self.inflight_budget_count}",
             f"[诊断] 未收敛详情尝试：{self.active_detail_attempt_count}",
             f"[诊断] 未收敛卖家尝试：{self.active_seller_attempt_count}",
+            f"[诊断] 未收敛短名单在售刷新尝试：{self.active_shortlist_refresh_attempt_count}",
             f"[诊断] 正在采集卖家证据：{self.collecting_seller_count}",
+            f"[诊断] 正在刷新短名单在售状态：{self.collecting_availability_count}",
             f"[诊断] 历史风险事件：{self.risk_event_count}",
             f"[诊断] worker 租约到期时间：{lease_text}",
             f"[诊断] 恢复隔离截止时间：{quarantine_text}",
@@ -234,9 +238,17 @@ def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
         connection,
         "SELECT count(*) FROM seller_attempt WHERE status IN ('reserved', 'started')",
     )
+    active_shortlist_refresh_attempt_count = _count(
+        connection,
+        "SELECT count(*) FROM shortlist_refresh_attempt WHERE status IN ('reserved', 'started')",
+    )
     collecting_seller_count = _count(
         connection,
         "SELECT count(*) FROM candidate_enrichment WHERE seller_status = 'collecting'",
+    )
+    collecting_availability_count = _count(
+        connection,
+        "SELECT count(*) FROM candidate_enrichment WHERE availability_status = 'collecting'",
     )
     risk_event_count = _count(connection, "SELECT count(*) FROM risk_event")
     lease = connection.execute("SELECT expires_at FROM worker_lease WHERE lease_name = 'platform'").fetchone()
@@ -249,7 +261,9 @@ def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
         inflight_budget_count=inflight_budget_count,
         active_detail_attempt_count=active_detail_attempt_count,
         active_seller_attempt_count=active_seller_attempt_count,
+        active_shortlist_refresh_attempt_count=active_shortlist_refresh_attempt_count,
         collecting_seller_count=collecting_seller_count,
+        collecting_availability_count=collecting_availability_count,
         risk_event_count=risk_event_count,
         worker_lease_expires_at=_parse_optional_time(None if lease is None else lease["expires_at"]),
         quarantine_until=_parse_optional_time(gate["quarantine_until"]),
@@ -267,10 +281,16 @@ def _assert_no_active_runtime(diagnosis: Diagnosis, now: datetime) -> None:
         raise DoctorError("仍有活动平台操作，必须先停止 Codex/MCP 和 worker。")
     if diagnosis.inflight_budget_count:
         raise DoctorError("仍有未收敛的平台预算操作，禁止人工清除。")
-    if diagnosis.active_detail_attempt_count or diagnosis.active_seller_attempt_count:
-        raise DoctorError("仍有未收敛的详情或卖家尝试，必须先由 worker 安全收敛。")
+    if (
+        diagnosis.active_detail_attempt_count
+        or diagnosis.active_seller_attempt_count
+        or diagnosis.active_shortlist_refresh_attempt_count
+    ):
+        raise DoctorError("仍有未收敛的详情、卖家或短名单在售刷新尝试，必须先由 worker 安全收敛。")
     if diagnosis.collecting_seller_count:
         raise DoctorError("仍有卖家证据处于采集状态，必须先由 worker 安全收敛。")
+    if diagnosis.collecting_availability_count:
+        raise DoctorError("仍有短名单在售状态处于刷新中，必须先由 worker 安全收敛。")
     if diagnosis.worker_lease_expires_at is not None and diagnosis.worker_lease_expires_at > now:
         raise DoctorError("worker 租约仍有效，必须停止 Codex/MCP 并等待租约到期。")
 

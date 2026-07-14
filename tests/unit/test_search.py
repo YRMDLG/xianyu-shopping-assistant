@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from xianyu_shopping_assistant.search import (
     SearchPageContinuityProof,
     SearchPaginationState,
     SearchPersistenceError,
+    SearchStateError,
     advance_search_pagination,
     canonical_payload_fingerprint,
     commit_search_page_checkpoint,
@@ -83,6 +85,31 @@ def _dom_payload(
         "next_cursor": cursor,
         "has_more": has_more,
         "platform_item_count": total_count,
+    }
+
+
+def _network_item_with_telemetry(item_id: str, telemetry_token: str) -> dict[str, object]:
+    return {
+        "data": {
+            "item": {
+                "main": {
+                    "clickParam": {
+                        "args": {
+                            "search_id": telemetry_token,
+                            "rn": f"rn-{telemetry_token}",
+                            "spm": f"spm-{telemetry_token}",
+                        }
+                    },
+                    "targetUrl": f"https://www.goofish.com/item?id={item_id}&track={telemetry_token}",
+                    "exContent": {
+                        "itemId": item_id,
+                        "title": f"商品 {item_id}",
+                        "price": "1599",
+                        "area": "杭州",
+                    },
+                }
+            }
+        }
     }
 
 
@@ -221,6 +248,118 @@ def test_optional_type_errors_degrade_stably_and_invalid_ids_are_skipped() -> No
     assert decision.coverage_state == "partial"
 
 
+@pytest.mark.parametrize(
+    "thumbnail_url",
+    [
+        "http://gw.alicdn.com:80/item.jpg",
+        "https://evil.alicdn.com/item.jpg",
+        "https://gw.alicdn.com.evil.example/item.jpg",
+        "https://user:password@gw.alicdn.com/item.jpg",
+        "https://gw.alicdn.com:444/item.jpg",
+        "https://gw.alicdn.com/item.jpg#fragment",
+    ],
+)
+def test_thumbnail_requires_strict_https_alibaba_image_origin(thumbnail_url: str) -> None:
+    page = parse_search_page(
+        _network_payload(
+            [
+                {
+                    "item_id": "unsafe-thumbnail",
+                    "title": "缩略图来源不安全",
+                    "price_cents": 230_000,
+                    "thumbnail_url": thumbnail_url,
+                }
+            ],
+            cursor=None,
+            has_more=False,
+            total_count=1,
+        ),
+        None,
+        cursor_in=None,
+    )
+
+    assert page.items[0].thumbnail_url is None
+    assert "item_1_thumbnail_unsafe" in page.issues
+
+
+@pytest.mark.parametrize("host", ["gw.alicdn.com", "img.alicdn.com", "g-search1.alicdn.com"])
+def test_thumbnail_upgrades_each_exact_http_alibaba_image_host(host: str) -> None:
+    page = parse_search_page(
+        _network_payload(
+            [
+                {
+                    "item_id": "upgraded-thumbnail",
+                    "title": "平台 HTTP 缩略图",
+                    "price_cents": 230_000,
+                    "thumbnail_url": f"http://{host}/item.heic?resize=320x320",
+                }
+            ],
+            cursor=None,
+            has_more=False,
+            total_count=1,
+        ),
+        None,
+        cursor_in=None,
+    )
+
+    assert page.items[0].thumbnail_url == f"https://{host}/item.heic?resize=320x320"
+    assert "item_1_thumbnail_unsafe" not in page.issues
+
+
+@pytest.mark.parametrize("host", ["gw.alicdn.com", "img.alicdn.com", "g-search1.alicdn.com"])
+def test_thumbnail_accepts_each_exact_https_alibaba_image_host(host: str) -> None:
+    url = f"https://{host}:443/item.jpg?resize=320x320"
+    page = parse_search_page(
+        _network_payload(
+            [{"item_id": "safe-thumbnail", "title": "合法缩略图", "price_cents": 230_000, "thumbnail_url": url}],
+            cursor=None,
+            has_more=False,
+            total_count=1,
+        ),
+        None,
+        cursor_in=None,
+    )
+
+    assert page.items[0].thumbnail_url == f"https://{host}/item.jpg?resize=320x320"
+    assert "item_1_thumbnail_unsafe" not in page.issues
+
+
+def test_unsafe_thumbnail_is_null_in_persisted_structured_snapshot(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    page = parse_search_page(
+        _network_payload(
+            [
+                {
+                    "item_id": "persisted-thumbnail",
+                    "title": "持久化缩略图安全检查",
+                    "price_cents": 230_000,
+                    "thumbnail_url": "https://example.invalid/item.jpg",
+                }
+            ],
+            cursor=None,
+            has_more=False,
+            total_count=1,
+        ),
+        None,
+        cursor_in=None,
+    )
+
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+
+    row = connection.execute("SELECT thumbnail_url FROM item_snapshot WHERE item_id = 'persisted-thumbnail'").fetchone()
+    assert row is not None and row[0] is None
+
+
 def test_fingerprint_is_canonical_across_mapping_key_order() -> None:
     first = {
         "data": {
@@ -260,7 +399,475 @@ def test_fingerprint_is_canonical_across_mapping_key_order() -> None:
 
     assert first_fingerprint == second_fingerprint
     assert len(first_fingerprint) == 64
-    assert first_page.fingerprint == second_page.fingerprint == first_fingerprint
+    assert first_page.fingerprint == second_page.fingerprint
+    assert first_page.fingerprint != first_fingerprint
+
+
+def test_search_page_semantic_fingerprint_ignores_telemetry_and_preserves_raw_snapshot() -> None:
+    first_items = [
+        _network_item_with_telemetry("item-1", "first-request"),
+        _network_item_with_telemetry("item-2", "first-request"),
+    ]
+    recovered_items = [
+        _network_item_with_telemetry("item-1", "recovered-request"),
+        _network_item_with_telemetry("item-2", "recovered-request"),
+    ]
+    first_payload = _network_payload(first_items, cursor="cursor-2", has_more=True, total_count=4)
+    recovered_payload = _network_payload(recovered_items, cursor="cursor-2", has_more=True, total_count=4)
+    first_payload["traceId"] = "trace-first-request"
+    recovered_payload["traceId"] = "trace-recovered-request"
+
+    first_page = parse_search_page(first_payload, {"current_page": 1}, cursor_in=None)
+    recovered_page = parse_search_page(recovered_payload, {"current_page": 1}, cursor_in=None)
+    proof = SearchPageContinuityProof(
+        page_number=1,
+        cursor_in=first_page.cursor_in,
+        cursor_out=first_page.cursor_out,
+        content_fingerprint=first_page.fingerprint,
+        page_number_evidence=first_page.page_number_evidence,
+        has_more=first_page.has_more,
+        platform_item_count=first_page.platform_item_count,
+    )
+
+    validate_search_continuity_page(recovered_page, proof)
+
+    assert first_page.fingerprint == recovered_page.fingerprint
+    assert first_page.raw_entries == tuple(first_items)
+    assert recovered_page.raw_entries == tuple(recovered_items)
+    assert first_page.raw_entries != recovered_page.raw_entries
+    assert first_page.items[0].list_snapshot == first_items[0]
+    assert recovered_page.items[0].list_snapshot == recovered_items[0]
+
+
+def test_restore_recomputes_semantic_fingerprint_for_legacy_raw_payload_hash(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    first_items = [
+        _network_item_with_telemetry("legacy-complete", "legacy-request"),
+        {"item_id": "legacy-incomplete", "title": "缺少价格的商品"},
+    ]
+    first_payload = _network_payload(first_items, cursor="cursor-2", has_more=True, total_count=3)
+    first_payload["traceId"] = "trace-legacy-request"
+    first_page = parse_search_page(first_payload, {"current_page": 1}, cursor_in=None)
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=first_page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    legacy_fingerprint = canonical_payload_fingerprint(first_payload)
+    assert legacy_fingerprint != first_page.fingerprint
+    connection.execute(
+        "DELETE FROM item_snapshot WHERE query_id = ? AND item_id = 'legacy-incomplete'",
+        (query_id,),
+    )
+    connection.execute(
+        """
+        UPDATE search_page
+        SET content_fingerprint = ?,
+            parsed_snapshot_json = json_remove(
+                parsed_snapshot_json,
+                '$.content_fingerprint_version',
+                '$.item_snapshot_policy'
+            )
+        WHERE query_id = ?
+        """,
+        (legacy_fingerprint, query_id),
+    )
+
+    restored = restore_search_pagination_state(connection, query_id)
+    proof = restore_search_continuity_proofs(connection, query_id)[0]
+    recovered_payload = _network_payload(
+        [
+            _network_item_with_telemetry("legacy-complete", "recovered-request"),
+            {"item_id": "legacy-incomplete", "title": "缺少价格的商品"},
+        ],
+        cursor="cursor-2",
+        has_more=True,
+        total_count=3,
+    )
+    recovered_page = parse_search_page(recovered_payload, {"current_page": 1}, cursor_in=None)
+
+    validate_search_continuity_page(recovered_page, proof)
+
+    assert restored.seen_fingerprints == frozenset({first_page.fingerprint})
+    assert proof.content_fingerprint == first_page.fingerprint
+    assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM query_item").fetchone()[0] == 2
+    assert (
+        connection.execute(
+            "SELECT json_type(parsed_snapshot_json, '$.content_fingerprint_version') FROM search_page"
+        ).fetchone()[0]
+        is None
+    )
+    assert (
+        connection.execute(
+            "SELECT json_type(parsed_snapshot_json, '$.item_snapshot_policy') FROM search_page"
+        ).fetchone()[0]
+        is None
+    )
+    assert (
+        connection.execute(
+            """
+            SELECT json_extract(
+                parsed_snapshot_json,
+                '$.raw_entries[0].data.item.main.clickParam.args.search_id'
+            )
+            FROM search_page WHERE query_id = ?
+            """,
+            (query_id,),
+        ).fetchone()[0]
+        == "legacy-request"
+    )
+
+
+def test_restore_rejects_legacy_semantic_duplicate_in_collecting_query(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    first_payload = _network_payload(
+        [_network_item_with_telemetry("legacy-duplicate", "first-request")],
+        cursor="cursor-2",
+        has_more=True,
+        total_count=2,
+    )
+    second_payload = _network_payload(
+        [_network_item_with_telemetry("legacy-duplicate", "second-request")],
+        cursor="cursor-3",
+        has_more=True,
+        total_count=2,
+    )
+    first_page = parse_search_page(first_payload, None, cursor_in=None)
+    first = commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=first_page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    second_page = parse_search_page(second_payload, None, cursor_in="cursor-2")
+    assert second_page.fingerprint == first_page.fingerprint
+    second = commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=first.job_revision,
+        expected_query_revision=first.query_revision,
+        page=second_page,
+        observed_at=datetime(2026, 7, 11, 8, 2, tzinfo=UTC),
+    )
+    assert second.decision.stop_reason is StopReason.DUPLICATE_PAGE
+
+    for page_number, legacy_payload in enumerate((first_payload, second_payload), start=1):
+        connection.execute(
+            """
+            UPDATE search_page
+            SET content_fingerprint = ?,
+                parsed_snapshot_json = json_remove(
+                    parsed_snapshot_json,
+                    '$.content_fingerprint_version'
+                )
+            WHERE query_id = ? AND page_number = ?
+            """,
+            (canonical_payload_fingerprint(legacy_payload), query_id, page_number),
+        )
+    connection.execute(
+        """
+        UPDATE query_variant
+        SET state = 'collecting', coverage_state = 'collecting',
+            stop_reason = NULL, finished_at = NULL
+        WHERE query_id = ?
+        """,
+        (query_id,),
+    )
+
+    with pytest.raises(SearchStateError, match="重复"):
+        restore_search_pagination_state(connection, query_id)
+
+
+def test_restore_rejects_repeated_cursor_in_collecting_query(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    first = commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=parse_search_page(
+            _network_payload(
+                [{"item_id": "cursor-item-1", "title": "第一页", "price_cents": 10000}],
+                cursor="cursor-loop",
+                has_more=True,
+                total_count=2,
+            ),
+            None,
+            cursor_in=None,
+        ),
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    second = commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=first.job_revision,
+        expected_query_revision=first.query_revision,
+        page=parse_search_page(
+            _network_payload(
+                [{"item_id": "cursor-item-2", "title": "第二页", "price_cents": 20000}],
+                cursor="cursor-loop",
+                has_more=True,
+                total_count=2,
+            ),
+            None,
+            cursor_in="cursor-loop",
+        ),
+        observed_at=datetime(2026, 7, 11, 8, 2, tzinfo=UTC),
+    )
+    assert second.decision.stop_reason is StopReason.DUPLICATE_PAGE
+    connection.execute(
+        """
+        UPDATE query_variant
+        SET state = 'collecting', coverage_state = 'collecting',
+            stop_reason = NULL, finished_at = NULL
+        WHERE query_id = ?
+        """,
+        (query_id,),
+    )
+
+    with pytest.raises(SearchStateError, match="重复"):
+        restore_search_pagination_state(connection, query_id)
+
+
+def test_restore_rejects_duplicate_stop_without_final_duplicate_evidence(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    first = commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=parse_search_page(
+            _network_payload(
+                [{"item_id": "normal-item-1", "title": "第一页", "price_cents": 10000}],
+                cursor="cursor-2",
+                has_more=True,
+                total_count=3,
+            ),
+            None,
+            cursor_in=None,
+        ),
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=first.job_revision,
+        expected_query_revision=first.query_revision,
+        page=parse_search_page(
+            _network_payload(
+                [{"item_id": "normal-item-2", "title": "第二页", "price_cents": 20000}],
+                cursor="cursor-3",
+                has_more=True,
+                total_count=3,
+            ),
+            None,
+            cursor_in="cursor-2",
+        ),
+        observed_at=datetime(2026, 7, 11, 8, 2, tzinfo=UTC),
+    )
+    connection.execute(
+        """
+        UPDATE query_variant
+        SET state = 'partial', coverage_state = 'partial',
+            stop_reason = 'duplicate_page', finished_at = ?
+        WHERE query_id = ?
+        """,
+        (datetime(2026, 7, 11, 8, 2, tzinfo=UTC).isoformat(), query_id),
+    )
+
+    with pytest.raises(SearchStateError, match="缺少最终页重复证据"):
+        restore_search_pagination_state(connection, query_id)
+
+
+def test_v2_restore_rejects_stored_content_fingerprint_mismatch(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    page = parse_search_page(
+        _network_payload(
+            [{"item_id": "v2-item", "title": "完整商品", "price_cents": 120000}],
+            cursor="cursor-2",
+            has_more=True,
+            total_count=2,
+        ),
+        None,
+        cursor_in=None,
+    )
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    assert (
+        connection.execute(
+            "SELECT json_extract(parsed_snapshot_json, '$.content_fingerprint_version') FROM search_page"
+        ).fetchone()[0]
+        == 2
+    )
+    connection.execute(
+        "UPDATE search_page SET content_fingerprint = ? WHERE query_id = ?",
+        ("0" * 64, query_id),
+    )
+
+    with pytest.raises(SearchStateError, match="v2"):
+        restore_search_pagination_state(connection, query_id)
+
+
+@pytest.mark.parametrize("fingerprint_version", [None, True, 1, 3, "2"])
+def test_restore_rejects_unknown_content_fingerprint_version(
+    fingerprint_version: object,
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    page = parse_search_page(
+        _network_payload(
+            [{"item_id": "unknown-version", "title": "完整商品", "price_cents": 120000}],
+            cursor=None,
+            has_more=False,
+            total_count=1,
+        ),
+        None,
+        cursor_in=None,
+    )
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    connection.execute(
+        """
+        UPDATE search_page
+        SET parsed_snapshot_json = json_set(
+            parsed_snapshot_json,
+            '$.content_fingerprint_version',
+            json(?)
+        )
+        WHERE query_id = ?
+        """,
+        (json.dumps(fingerprint_version), query_id),
+    )
+
+    with pytest.raises(SearchStateError, match="指纹版本"):
+        restore_search_pagination_state(connection, query_id)
+
+
+@pytest.mark.parametrize(
+    "inconsistency",
+    ["source", "snapshot_items", "item_snapshot", "query_item", "first_position", "new_item_count"],
+)
+def test_legacy_restore_rejects_inconsistent_snapshot_and_relations(
+    inconsistency: str,
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    page = parse_search_page(
+        _network_payload(
+            [
+                {"item_id": "legacy-complete", "title": "完整商品", "price_cents": 120000},
+                {"item_id": "legacy-incomplete", "title": "缺少价格的商品"},
+            ],
+            cursor="cursor-2",
+            has_more=True,
+            total_count=3,
+        ),
+        None,
+        cursor_in=None,
+    )
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    connection.execute(
+        """
+        UPDATE search_page
+        SET parsed_snapshot_json = json_remove(
+            parsed_snapshot_json,
+            '$.content_fingerprint_version'
+        )
+        WHERE query_id = ?
+        """,
+        (query_id,),
+    )
+
+    if inconsistency == "source":
+        connection.execute(
+            """
+            UPDATE search_page
+            SET parsed_snapshot_json = json_set(parsed_snapshot_json, '$.source', 'dom_fallback')
+            WHERE query_id = ?
+            """,
+            (query_id,),
+        )
+    elif inconsistency == "snapshot_items":
+        connection.execute(
+            """
+            UPDATE search_page
+            SET parsed_snapshot_json = json_remove(parsed_snapshot_json, '$.items[1]')
+            WHERE query_id = ?
+            """,
+            (query_id,),
+        )
+    elif inconsistency == "item_snapshot":
+        connection.execute(
+            "UPDATE item_snapshot SET list_position = list_position + 10 WHERE query_id = ?",
+            (query_id,),
+        )
+    elif inconsistency == "query_item":
+        connection.execute(
+            "DELETE FROM query_item WHERE query_id = ? AND item_id = 'legacy-incomplete'",
+            (query_id,),
+        )
+    elif inconsistency == "first_position":
+        connection.execute(
+            """
+            UPDATE query_item
+            SET first_position = first_position + 10
+            WHERE query_id = ? AND item_id = 'legacy-complete'
+            """,
+            (query_id,),
+        )
+    else:
+        connection.execute(
+            "UPDATE search_page SET new_item_count = new_item_count - 1 WHERE query_id = ?",
+            (query_id,),
+        )
+
+    with pytest.raises(SearchStateError):
+        restore_search_pagination_state(connection, query_id)
 
 
 def test_same_page_duplicate_ids_keep_first_position_and_raw_count() -> None:
@@ -443,17 +1050,48 @@ def test_duplicate_page_or_cursor_stops_with_partial_coverage(duplicate_kind: st
     assert second.state.page_count == 2
 
 
+def test_duplicate_page_takes_priority_over_non_cursor_parse_failure() -> None:
+    first_page = parse_search_page(
+        _network_payload(
+            [{"item_id": "duplicate-with-issue"}],
+            cursor="cursor-2",
+            has_more=True,
+            total_count=10,
+        ),
+        None,
+        cursor_in=None,
+    )
+    first = advance_search_pagination(SearchPaginationState.initial(), first_page)
+    unsafe_payload = _network_payload(
+        [{"item_id": "duplicate-with-issue"}],
+        cursor="cursor-3",
+        has_more=True,
+        total_count=10,
+    )
+    unsafe_data = unsafe_payload["data"]
+    assert isinstance(unsafe_data, dict)
+    unsafe_data["totalCount"] = "invalid"
+    unsafe_duplicate = parse_search_page(unsafe_payload, None, cursor_in="cursor-2")
+
+    second = advance_search_pagination(first.state, unsafe_duplicate)
+
+    assert unsafe_duplicate.pagination_safe is False
+    assert second.should_continue is False
+    assert second.stop_reason is StopReason.DUPLICATE_PAGE
+    assert second.coverage_state == "partial"
+
+
 def test_two_consecutive_pages_without_new_items_stop_partial() -> None:
     state = SearchPaginationState.initial()
     decisions: list[PaginationDecision] = []
-    for cursor_in, cursor_out in (
-        (None, "cursor-2"),
-        ("cursor-2", "cursor-3"),
-        ("cursor-3", "cursor-4"),
+    for cursor_in, cursor_out, item_ids in (
+        (None, "cursor-2", ("item-1", "item-2")),
+        ("cursor-2", "cursor-3", ("item-1",)),
+        ("cursor-3", "cursor-4", ("item-2",)),
     ):
         page = parse_search_page(
             _network_payload(
-                [{"item_id": "same-item"}],
+                [{"item_id": item_id} for item_id in item_ids],
                 cursor=cursor_out,
                 has_more=True,
                 total_count=10,
@@ -465,7 +1103,7 @@ def test_two_consecutive_pages_without_new_items_stop_partial() -> None:
         decisions.append(decision)
         state = decision.state
 
-    assert [len(decision.new_items) for decision in decisions] == [1, 0, 0]
+    assert [len(decision.new_items) for decision in decisions] == [2, 0, 0]
     assert decisions[1].should_continue is True
     assert decisions[1].state.consecutive_pages_without_new_items == 1
     assert decisions[2].should_continue is False
@@ -707,6 +1345,77 @@ def test_cursor_and_platform_count_are_optional_pagination_evidence(
     assert decision.stop_reason is expected_stop
 
 
+def test_checkpoint_keeps_identified_items_when_title_or_price_is_missing(
+    search_database: tuple[sqlite3.Connection, str, int, int, int],
+) -> None:
+    connection, job_id, query_id, job_revision, query_revision = search_database
+    missing_title = {
+        "item_id": "missing-title",
+        "price_cents": 220_000,
+        "original_price_cents": 269_900,
+        "region": "Shanghai",
+        "thumbnail_url": "https://gw.alicdn.com/missing-title.jpg",
+        "richTitle": [{"text": "Pad 7S Pro 12+256"}],
+    }
+    missing_price = {
+        "item_id": "missing-price",
+        "title": "Pad 7S Pro price pending",
+        "region": "Beijing",
+        "thumbnail_url": "https://img.alicdn.com/missing-price.jpg",
+    }
+    page = parse_search_page(
+        _network_payload(
+            [missing_title, missing_price],
+            cursor=None,
+            has_more=False,
+            total_count=2,
+        ),
+        None,
+        cursor_in=None,
+    )
+
+    commit_search_page_checkpoint(
+        connection,
+        job_id=job_id,
+        query_id=query_id,
+        expected_job_revision=job_revision,
+        expected_query_revision=query_revision,
+        page=page,
+        observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT item_id, title, price_cents, original_price_cents, region,
+                   thumbnail_url, list_snapshot_json
+            FROM item_snapshot ORDER BY list_position
+            """
+        )
+    )
+    assert len(rows) == 2
+    assert tuple(rows[0])[:6] == (
+        "missing-title",
+        None,
+        220_000,
+        269_900,
+        "Shanghai",
+        "https://gw.alicdn.com/missing-title.jpg",
+    )
+    assert json.loads(str(rows[0]["list_snapshot_json"])) == missing_title
+    assert tuple(rows[1])[:6] == (
+        "missing-price",
+        "Pad 7S Pro price pending",
+        None,
+        None,
+        "Beijing",
+        "https://img.alicdn.com/missing-price.jpg",
+    )
+    assert json.loads(str(rows[1]["list_snapshot_json"])) == missing_price
+    assert connection.execute("SELECT count(*) FROM query_item").fetchone()[0] == 2
+    assert connection.execute("SELECT count(*) FROM research_item").fetchone()[0] == 2
+
+
 def test_two_search_pages_are_atomically_persisted_and_restored(
     search_database: tuple[sqlite3.Connection, str, int, int, int],
 ) -> None:
@@ -743,7 +1452,7 @@ def test_two_search_pages_are_atomically_persisted_and_restored(
     assert resumed.seen_item_ids == frozenset({"item-1", "item-2"})
     assert resumed.next_cursor == "cursor-2"
     assert resumed.stopped is False
-    assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 2
     continuity_proofs = restore_search_continuity_proofs(connection, query_id)
     assert continuity_proofs == (
         SearchPageContinuityProof(
@@ -794,7 +1503,7 @@ def test_two_search_pages_are_atomically_persisted_and_restored(
         )
     ] == [(1, 2, 2, 2), (2, 2, 1, 2)]
     assert connection.execute("SELECT count(*) FROM catalog_item").fetchone()[0] == 3
-    assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 3
+    assert connection.execute("SELECT count(*) FROM item_snapshot").fetchone()[0] == 4
     assert connection.execute("SELECT count(*) FROM query_item").fetchone()[0] == 3
 
     assert connection.execute("SELECT count(*) FROM research_item").fetchone()[0] == 3
@@ -836,10 +1545,14 @@ def test_two_search_pages_are_atomically_persisted_and_restored(
     assert final_state.page_count == 2
 
 
-@pytest.mark.parametrize("drift", ["fingerprint", "cursor", "dom_page"])
-def test_search_continuity_proof_rejects_content_cursor_and_dom_page_drift(drift: str) -> None:
+@pytest.mark.parametrize("drift", ["item_id", "item_order", "cursor", "dom_page"])
+def test_search_continuity_proof_rejects_item_identity_order_cursor_and_dom_page_drift(drift: str) -> None:
+    original_items = [
+        {"item_id": "item-1", "title": "原始商品一", "price_cents": 120000},
+        {"item_id": "item-2", "title": "原始商品二", "price_cents": 130000},
+    ]
     base_payload = _network_payload(
-        [{"item_id": "item-1", "title": "原始商品", "price_cents": 120000}],
+        original_items,
         cursor="cursor-2",
         has_more=True,
         total_count=3,
@@ -855,9 +1568,17 @@ def test_search_continuity_proof_rejects_content_cursor_and_dom_page_drift(drift
         platform_item_count=original.platform_item_count,
     )
 
-    if drift == "fingerprint":
+    if drift == "item_id":
         payload = _network_payload(
-            [{"item_id": "item-1", "title": "内容已经漂移", "price_cents": 120000}],
+            [original_items[0], {"item_id": "item-3", "title": "替换商品", "price_cents": 130000}],
+            cursor="cursor-2",
+            has_more=True,
+            total_count=3,
+        )
+        page = parse_search_page(payload, {"current_page": 1}, cursor_in=None)
+    elif drift == "item_order":
+        payload = _network_payload(
+            list(reversed(original_items)),
             cursor="cursor-2",
             has_more=True,
             total_count=3,
@@ -865,7 +1586,7 @@ def test_search_continuity_proof_rejects_content_cursor_and_dom_page_drift(drift
         page = parse_search_page(payload, {"current_page": 1}, cursor_in=None)
     elif drift == "cursor":
         payload = _network_payload(
-            [{"item_id": "item-1", "title": "原始商品", "price_cents": 120000}],
+            original_items,
             cursor="changed-cursor",
             has_more=True,
             total_count=3,
@@ -1060,11 +1781,13 @@ def test_cursorless_replay_requires_next_dom_page_number_before_write(
     assert tuple(checkpoint_row) == (committed.query_revision, 1)
 
 
+@pytest.mark.parametrize("duplicate_kind", ["fingerprint", "cursor"])
 def test_duplicate_terminal_page_is_saved_as_partial_evidence(
+    duplicate_kind: str,
     search_database: tuple[sqlite3.Connection, str, int, int, int],
 ) -> None:
     connection, job_id, query_id, job_revision, query_revision = search_database
-    payload = _network_payload(
+    first_payload = _network_payload(
         [{"item_id": "same-item", "title": "重复页", "price_cents": 10000}],
         cursor="cursor-2",
         has_more=True,
@@ -1076,8 +1799,20 @@ def test_duplicate_terminal_page_is_saved_as_partial_evidence(
         query_id=query_id,
         expected_job_revision=job_revision,
         expected_query_revision=query_revision,
-        page=parse_search_page(payload, None, cursor_in=None),
+        page=parse_search_page(first_payload, None, cursor_in=None),
         observed_at=datetime(2026, 7, 11, 8, 1, tzinfo=UTC),
+    )
+    second_payload = _network_payload(
+        [
+            {
+                "item_id": "same-item" if duplicate_kind == "fingerprint" else "other-item",
+                "title": "重复内容" if duplicate_kind == "fingerprint" else "重复游标",
+                "price_cents": 10000 if duplicate_kind == "fingerprint" else 20000,
+            }
+        ],
+        cursor="cursor-3" if duplicate_kind == "fingerprint" else "cursor-2",
+        has_more=True,
+        total_count=2,
     )
     duplicate = commit_search_page_checkpoint(
         connection,
@@ -1085,7 +1820,7 @@ def test_duplicate_terminal_page_is_saved_as_partial_evidence(
         query_id=query_id,
         expected_job_revision=first.job_revision,
         expected_query_revision=first.query_revision,
-        page=parse_search_page(payload, None, cursor_in="cursor-2"),
+        page=parse_search_page(second_payload, None, cursor_in="cursor-2"),
         observed_at=datetime(2026, 7, 11, 8, 2, tzinfo=UTC),
     )
 

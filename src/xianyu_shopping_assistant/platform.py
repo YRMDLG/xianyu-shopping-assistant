@@ -34,6 +34,28 @@ _NATURAL_RESPONSE_WAIT_SECONDS: Final = 10.0
 _CHALLENGE_POLL_SECONDS: Final = 0.05
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_SELLER_PROFILE_EVIDENCE_KEYS: Final = frozenset(
+    {
+        "nick",
+        "displayName",
+        "display_name",
+        "uniqueName",
+        "creditLevel",
+        "sellerCreditLevel",
+        "buyerCreditLevel",
+        "itemCount",
+        "ratingCount",
+        "followerCount",
+        "publicMetrics",
+        "public_metrics",
+        "replyRatio24h",
+        "replyInterval",
+        "userRegDay",
+        "publishCity",
+        "zhimaLevelInfo",
+        "ylzTags",
+    }
+)
 _NEXT_PAGE_SELECTOR: Final = (
     "button[class*='search-pagination-arrow-container']:has([class*='search-pagination-arrow-right']):not([disabled])"
 )
@@ -41,6 +63,7 @@ _NEXT_PAGE_SELECTOR: Final = (
 _SEARCH_DOM_SCRIPT: Final = r"""
 ({ expectedPage }) => {
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const bounded = (value, maxLength) => Array.from(clean(value)).slice(0, maxLength).join('');
   const cards = Array.from(document.querySelectorAll('a[href*="/item?id="]')).slice(0, 200);
   const items = cards.map((card) => {
     const href = card.href || card.getAttribute('href') || '';
@@ -55,6 +78,10 @@ _SEARCH_DOM_SCRIPT: Final = r"""
       '[class*="price-desc"] [title], [class*="price-desc"] [style*="line-through"]'
     );
     const image = card.querySelector('img[src]');
+    const briefNode = card.querySelector(
+      '[class*="row2-wrap"], [class*="item-desc"], [class*="item-description"]'
+    );
+    const description = bounded(briefNode?.innerText, 300);
     return {
       item_id: itemId,
       title: clean(card.querySelector('[class*="row1-wrap-title"], [class*="main-title"]')?.textContent),
@@ -62,6 +89,7 @@ _SEARCH_DOM_SCRIPT: Final = r"""
       original_price: clean(originalNode?.getAttribute('title') || originalNode?.textContent),
       region: clean(card.querySelector('[class*="row4-wrap-seller"] [class*="seller-text"]')?.textContent),
       thumbnail_url: image?.src || null,
+      description: description || null,
       url: href,
     };
   }).filter((item) => item.item_id && item.title);
@@ -89,13 +117,13 @@ _SEARCH_DOM_SCRIPT: Final = r"""
 """
 
 _DETAIL_DOM_SCRIPT: Final = r"""
-() => {
+({ expectedItemId }) => {
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const identifier = (value) => {
     const text = clean(value);
     return /^[A-Za-z0-9_-]{1,128}$/.test(text) ? text : '';
   };
-  const collectStructuredIds = (keys) => {
+  const collectStructuredIds = () => {
     const found = new Set();
     const scripts = Array.from(document.querySelectorAll(
       'script[type="application/ld+json"], script#__NEXT_DATA__, script[type="application/json"][data-page]'
@@ -103,23 +131,23 @@ _DETAIL_DOM_SCRIPT: Final = r"""
     for (const script of scripts) {
       let value;
       try { value = JSON.parse(script.textContent || ''); } catch (_) { continue; }
-      const queue = [[value, 0]];
-      let visited = 0;
-      while (queue.length && visited < 256) {
-        const [node, depth] = queue.shift();
-        visited += 1;
-        if (depth > 8 || node === null || typeof node !== 'object') continue;
-        if (Array.isArray(node)) {
-          for (const child of node.slice(0, 64)) queue.push([child, depth + 1]);
-          continue;
-        }
-        for (const [key, child] of Object.entries(node)) {
-          if (keys.has(key)) {
-            const id = identifier(child);
-            if (id) found.add(id);
-          } else if (child !== null && typeof child === 'object') {
-            queue.push([child, depth + 1]);
-          }
+      const candidates = [
+        value?.data?.itemDO,
+        value?.data?.item,
+        value?.itemDO,
+        value?.item,
+        value?.props?.pageProps?.data?.itemDO,
+        value?.props?.pageProps?.data?.item,
+        value?.props?.pageProps?.itemDO,
+        value?.props?.pageProps?.item,
+      ];
+      for (const node of candidates) {
+        if (node === null || typeof node !== 'object' || Array.isArray(node)) continue;
+        for (const key of ['itemId', 'item_id']) {
+          if (!(key in node)) continue;
+          const id = identifier(node[key]);
+          if (!id) return null;
+          found.add(id);
         }
       }
     }
@@ -133,23 +161,36 @@ _DETAIL_DOM_SCRIPT: Final = r"""
     '[class*="item-detail"], [class*="detail-container"], main'
   );
   if (!root) return null;
-  const identityIds = collectStructuredIds(new Set(['itemId', 'item_id']));
-  for (const node of Array.from(root.querySelectorAll('[data-item-id], [data-itemid]')).slice(0, 64)) {
-    const id = identifier(node.getAttribute('data-item-id') || node.getAttribute('data-itemid'));
-    if (id) identityIds.add(id);
+  const primaryIds = new Set();
+  const rawRootId = root.getAttribute('data-item-id') || root.getAttribute('data-itemid');
+  if (rawRootId) {
+    const rootId = identifier(rawRootId);
+    if (!rootId) return null;
+    primaryIds.add(rootId);
   }
-  const rootId = identifier(root.getAttribute('data-item-id') || root.getAttribute('data-itemid'));
-  if (rootId) identityIds.add(rootId);
   const canonical = document.querySelector('link[rel="canonical"][href]');
-  try {
-    const url = new URL(canonical?.href || '');
-    if (url.protocol === 'https:' && url.hostname === 'www.goofish.com' && url.pathname.replace(/\/$/, '') === '/item') {
-      const id = identifier(url.searchParams.get('id'));
-      if (id) identityIds.add(id);
-    }
-  } catch (_) {}
+  if (canonical) {
+    try {
+      const url = new URL(canonical.href);
+      const ids = url.searchParams.getAll('id');
+      if (
+        url.protocol !== 'https:' || url.hostname !== 'www.goofish.com'
+        || url.username || url.password || (url.port && url.port !== '443') || url.hash
+        || !['/item', '/item/'].includes(url.pathname) || ids.length !== 1
+      ) return null;
+      const id = identifier(ids[0]);
+      if (!id) return null;
+      primaryIds.add(id);
+    } catch (_) { return null; }
+  }
+  let identityIds = primaryIds;
+  if (identityIds.size === 0) {
+    identityIds = collectStructuredIds();
+    if (identityIds === null) return null;
+  }
   if (identityIds.size !== 1) return null;
   const [pageItemId] = identityIds;
+  if (pageItemId !== expectedItemId) return null;
   const title = clean(root.querySelector('h1, [class*="item-title"], [class*="main-title"]')?.textContent);
   const description = clean(root.querySelector('[class*="desc"], [class*="description"]')?.textContent);
   const priceText = clean(root.querySelector('[class*="price"]')?.textContent);
@@ -157,10 +198,39 @@ _DETAIL_DOM_SCRIPT: Final = r"""
   const sellerLink = root.querySelector('a[href*="/personal?userId="]');
   let sellerId = '';
   try { sellerId = new URL(sellerLink?.href || '', document.baseURI).searchParams.get('userId') || ''; } catch (_) {}
-  const imageUrls = Array.from(root.querySelectorAll('img[src]'))
-    .map((node) => node.src || '')
-    .filter((url) => /^https:\/\/(gw|img|g-search1)\.alicdn\.com\//.test(url))
-    .slice(0, 20);
+  const gallerySelectors = [
+    '[data-testid="item-gallery"]',
+    '[data-testid="image-gallery"]',
+    '[class*="item-gallery"]',
+    '[class*="detail-gallery"]',
+    '[class*="image-gallery"]',
+    '[class*="item-image-list"]',
+    '[class*="detail-image-list"]',
+    '[class*="image-viewer"]',
+  ];
+  const galleryRoots = gallerySelectors
+    .flatMap((selector) => Array.from(root.querySelectorAll(selector)))
+    .slice(0, 8);
+  const imageNodes = galleryRoots.flatMap((galleryRoot) =>
+    Array.from(galleryRoot.querySelectorAll('img[src], img[data-src]'))
+  );
+  const allowedImageHosts = new Set(['gw.alicdn.com', 'img.alicdn.com', 'g-search1.alicdn.com']);
+  const safeImageUrl = (value) => {
+    try {
+      const url = new URL(value, document.baseURI);
+      return url.protocol === 'https:' && allowedImageHosts.has(url.hostname.toLowerCase())
+        && !url.username && !url.password && (!url.port || url.port === '443')
+        && Boolean(url.pathname) && !url.hash;
+    } catch (_) { return false; }
+  };
+  const imageUrls = Array.from(new Set(imageNodes
+    .filter((node) => !node.closest(
+      '[class*="avatar"], [class*="seller"], [class*="recommend"], '
+      + '[class*="related"], [class*="guess"]'
+    ))
+    .map((node) => node.currentSrc || node.src || node.getAttribute('data-src') || '')
+    .filter((url) => safeImageUrl(url))))
+    .slice(0, 30);
   return {
     item_id: pageItemId,
     title: title || null,
@@ -181,7 +251,7 @@ _DETAIL_DOM_SCRIPT: Final = r"""
 """
 
 _SELLER_DOM_SCRIPT: Final = r"""
-() => {
+({ expectedSellerId }) => {
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const identifier = (value) => {
     const text = clean(value);
@@ -189,30 +259,29 @@ _SELLER_DOM_SCRIPT: Final = r"""
   };
   const collectStructuredIds = () => {
     const found = new Set();
-    const keys = new Set(['sellerId', 'seller_id', 'userId', 'user_id']);
     const scripts = Array.from(document.querySelectorAll(
       'script[type="application/ld+json"], script#__NEXT_DATA__, script[type="application/json"][data-page]'
     )).slice(0, 16);
     for (const script of scripts) {
       let value;
       try { value = JSON.parse(script.textContent || ''); } catch (_) { continue; }
-      const queue = [[value, 0]];
-      let visited = 0;
-      while (queue.length && visited < 256) {
-        const [node, depth] = queue.shift();
-        visited += 1;
-        if (depth > 8 || node === null || typeof node !== 'object') continue;
-        if (Array.isArray(node)) {
-          for (const child of node.slice(0, 64)) queue.push([child, depth + 1]);
-          continue;
-        }
-        for (const [key, child] of Object.entries(node)) {
-          if (keys.has(key)) {
-            const id = identifier(child);
-            if (id) found.add(id);
-          } else if (child !== null && typeof child === 'object') {
-            queue.push([child, depth + 1]);
-          }
+      const candidates = [
+        value?.data?.module?.base,
+        value?.data?.userDO,
+        value?.data?.user,
+        value?.data?.sellerDO,
+        value?.data?.seller,
+        value?.props?.pageProps?.data?.module?.base,
+        value?.props?.pageProps?.data?.userDO,
+        value?.props?.pageProps?.data?.user,
+      ];
+      for (const node of candidates) {
+        if (node === null || typeof node !== 'object' || Array.isArray(node)) continue;
+        for (const key of ['sellerId', 'seller_id', 'userId', 'user_id']) {
+          if (!(key in node)) continue;
+          const id = identifier(node[key]);
+          if (!id) return null;
+          found.add(id);
         }
       }
     }
@@ -222,31 +291,37 @@ _SELLER_DOM_SCRIPT: Final = r"""
     '[class*="personal-header"], [class*="user-header"], [class*="profile-header"], main'
   );
   if (!root) return null;
-  const identityIds = collectStructuredIds();
-  for (const node of Array.from(root.querySelectorAll(
-    '[data-seller-id], [data-sellerid], [data-user-id], [data-userid]'
-  )).slice(0, 64)) {
-    const id = identifier(
-      node.getAttribute('data-seller-id') || node.getAttribute('data-sellerid')
-      || node.getAttribute('data-user-id') || node.getAttribute('data-userid')
-    );
-    if (id) identityIds.add(id);
+  const primaryIds = new Set();
+  const rawRootId = root.getAttribute('data-seller-id') || root.getAttribute('data-sellerid')
+    || root.getAttribute('data-user-id') || root.getAttribute('data-userid');
+  if (rawRootId) {
+    const rootId = identifier(rawRootId);
+    if (!rootId) return null;
+    primaryIds.add(rootId);
   }
-  const rootId = identifier(
-    root.getAttribute('data-seller-id') || root.getAttribute('data-sellerid')
-    || root.getAttribute('data-user-id') || root.getAttribute('data-userid')
-  );
-  if (rootId) identityIds.add(rootId);
   const canonical = document.querySelector('link[rel="canonical"][href]');
-  try {
-    const url = new URL(canonical?.href || '');
-    if (url.protocol === 'https:' && url.hostname === 'www.goofish.com' && url.pathname.replace(/\/$/, '') === '/personal') {
-      const id = identifier(url.searchParams.get('userId'));
-      if (id) identityIds.add(id);
-    }
-  } catch (_) {}
+  if (canonical) {
+    try {
+      const url = new URL(canonical.href);
+      const ids = url.searchParams.getAll('userId');
+      if (
+        url.protocol !== 'https:' || url.hostname !== 'www.goofish.com'
+        || url.username || url.password || (url.port && url.port !== '443') || url.hash
+        || !['/personal', '/personal/'].includes(url.pathname) || ids.length !== 1
+      ) return null;
+      const id = identifier(ids[0]);
+      if (!id) return null;
+      primaryIds.add(id);
+    } catch (_) { return null; }
+  }
+  let identityIds = primaryIds;
+  if (identityIds.size === 0) {
+    identityIds = collectStructuredIds();
+    if (identityIds === null) return null;
+  }
   if (identityIds.size !== 1) return null;
   const [pageSellerId] = identityIds;
+  if (pageSellerId !== expectedSellerId) return null;
   const displayName = clean(root.querySelector(
     '[class*="user-name"], [class*="nick"], h1'
   )?.textContent);
@@ -461,12 +536,8 @@ class GoofishPagePlatform:
                     target_url=target_url,
                     api_path=_DETAIL_API_PATH,
                     dom_script=_DETAIL_DOM_SCRIPT,
-                    dom_argument={"itemId": normalized_id},
-                    response_identity=lambda payload: _payload_matches_identifier(
-                        payload,
-                        normalized_id,
-                        keys=frozenset({"itemId", "item_id"}),
-                    ),
+                    dom_argument={"expectedItemId": normalized_id},
+                    response_identity=lambda payload: _detail_payload_matches_identifier(payload, normalized_id),
                     request_identity=lambda candidate: _id_request_matches(
                         candidate,
                         normalized_id,
@@ -513,13 +584,8 @@ class GoofishPagePlatform:
                     target_url=target_url,
                     api_path=_SELLER_API_PATH,
                     dom_script=_SELLER_DOM_SCRIPT,
-                    dom_argument={"sellerId": normalized_id},
-                    response_identity=lambda payload: _payload_matches_identifier(
-                        payload,
-                        normalized_id,
-                        keys=frozenset({"sellerId", "seller_id", "userId", "user_id"}),
-                        allow_missing=True,
-                    ),
+                    dom_argument={"expectedSellerId": normalized_id},
+                    response_identity=lambda payload: _seller_payload_matches_identifier(payload, normalized_id),
                     request_identity=lambda candidate: _id_request_matches(
                         candidate,
                         normalized_id,
@@ -1179,14 +1245,81 @@ def _is_search_payload(payload: object) -> bool:
     return isinstance(data, dict) and isinstance(cast(Mapping[str, object], data).get("resultList"), list)
 
 
-def _payload_matches_identifier(
-    payload: object,
+def _detail_payload_matches_identifier(payload: object, expected: str) -> bool:
+    root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
+    data_value = None if root is None else root.get("data")
+    data = cast(Mapping[str, object], data_value) if isinstance(data_value, dict) else None
+    if data is None:
+        return False
+    return _authoritative_nodes_match_identifier(
+        (data.get("itemDO"), data.get("item")),
+        expected,
+        keys=("itemId", "item_id"),
+        allow_missing=False,
+    )
+
+
+def _seller_payload_matches_identifier(payload: object, expected: str) -> bool:
+    root = cast(Mapping[str, object], payload) if isinstance(payload, dict) else None
+    data_value = None if root is None else root.get("data")
+    data = cast(Mapping[str, object], data_value) if isinstance(data_value, dict) else None
+    if data is None:
+        return False
+    module_value = data.get("module")
+    module = cast(Mapping[str, object], module_value) if isinstance(module_value, dict) else None
+    nodes = (
+        None if module is None else module.get("base"),
+        data.get("userDO"),
+        data.get("user"),
+        data.get("sellerDO"),
+        data.get("seller"),
+        data.get("profile"),
+    )
+    if not _authoritative_nodes_match_identifier(
+        nodes,
+        expected,
+        keys=("sellerId", "seller_id", "userId", "user_id"),
+        allow_missing=True,
+    ):
+        return False
+    for value in nodes:
+        node = cast(Mapping[str, object], value) if isinstance(value, dict) else None
+        if node is not None and _SELLER_PROFILE_EVIDENCE_KEYS.intersection(node):
+            return True
+    tabs_value = None if module is None else module.get("tabs")
+    tabs = cast(Mapping[str, object], tabs_value) if isinstance(tabs_value, dict) else None
+    if tabs is None:
+        return False
+    for value in (tabs.get("item"), tabs.get("rate")):
+        tab = cast(Mapping[str, object], value) if isinstance(value, dict) else None
+        number = None if tab is None else tab.get("number")
+        if type(number) is int and number >= 0:
+            return True
+    return False
+
+
+def _authoritative_nodes_match_identifier(
+    nodes: tuple[object | None, ...],
     expected: str,
     *,
-    keys: frozenset[str],
-    allow_missing: bool = False,
+    keys: tuple[str, ...],
+    allow_missing: bool,
 ) -> bool:
-    found = _collect_named_scalars(payload, keys)
+    found: set[str] = set()
+    for value in nodes:
+        if not isinstance(value, dict):
+            continue
+        node = cast(Mapping[str, object], value)
+        for key in keys:
+            if key not in node:
+                continue
+            identifier = node[key]
+            if not isinstance(identifier, (str, int)) or isinstance(identifier, bool):
+                return False
+            normalized = str(identifier)
+            if _IDENTIFIER.fullmatch(normalized) is None:
+                return False
+            found.add(normalized)
     return (not found and allow_missing) or found == {expected}
 
 

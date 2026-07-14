@@ -8,7 +8,7 @@ from typing import Final, cast
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, field_validator
 
 _CHINESE_CHARACTER = re.compile(r"[\u3400-\u9fff]")
-CURRENT_ANALYSIS_VERSION: Final = 3
+CURRENT_ANALYSIS_VERSION: Final = 5
 _JSON_OBJECT_ADAPTER = TypeAdapter(
     dict[str, JsonValue],
     config=ConfigDict(strict=True, allow_inf_nan=False),

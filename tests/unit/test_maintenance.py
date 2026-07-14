@@ -17,6 +17,7 @@ import pytest
 import xianyu_shopping_assistant.mcp_server as mcp_server_module
 from xianyu_shopping_assistant.collector import ItemDetailCapture, SearchPageCapture
 from xianyu_shopping_assistant.config import APP_DIRECTORY_NAME, ConfigurationError, load_config
+from xianyu_shopping_assistant.doctor import DoctorError, assert_lifecycle_idle, diagnose_database
 from xianyu_shopping_assistant.enrichment import ImageFetchCapture, SellerProfileCapture
 from xianyu_shopping_assistant.maintenance import run_retention_cleanup
 from xianyu_shopping_assistant.models import TaskState
@@ -74,6 +75,17 @@ class NoCallPlatform:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class FailingClosePlatform(NoCallPlatform):
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+        self.closed = True
+        raise RuntimeError("离线平台关闭失败")
 
 
 class NoCallImageFetcher:
@@ -553,6 +565,158 @@ async def test_runtime_throttles_maintenance_heartbeats_for_large_directories(
     assert heartbeat_calls < 10
     assert len(tuple(config.paths.images_dir.iterdir())) == 200
     assert platform.closed is True
+
+
+@pytest.mark.asyncio
+async def test_runtime_closes_database_when_platform_close_fails(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    platform = FailingClosePlatform()
+    runtime = create_runtime(
+        config,
+        dependencies=RuntimeDependencies(
+            page_session=cast(PageSession, object()),
+            login_session=SavedLoginSession(),
+            platform=platform,
+            image_fetcher=NoCallImageFetcher(),
+            clock=lambda: NOW,
+        ),
+    )
+
+    await runtime.start()
+    with pytest.raises(RuntimeError, match="离线平台关闭失败"):
+        await runtime.stop()
+    with pytest.raises(RuntimeError, match="离线平台关闭失败"):
+        await runtime.stop()
+
+    wal_path = config.paths.database_path.with_name(f"{config.paths.database_path.name}-wal")
+    assert platform.closed is True
+    assert platform.close_calls == 2
+    assert not wal_path.exists() or wal_path.stat().st_size == 0
+    assert diagnose_database(config.paths.database_path).active_operation is False
+
+
+@pytest.mark.parametrize("attempt_status", ["reserved", "started"])
+def test_doctor_blocks_every_unfinished_shortlist_refresh_attempt_after_budget_settles(
+    tmp_path: Path,
+    attempt_status: str,
+) -> None:
+    database_path = tmp_path / "research.sqlite3"
+    connection = initialize_database(database_path)
+    job = (
+        ResearchRepository(connection)
+        .create_or_reuse_job(
+            ResearchRequest(original_keyword=f"刷新审计-{attempt_status}"),
+            now=NOW,
+        )
+        .job
+    )
+    query_id = ResearchRepository(connection).get_query_checkpoints(job.job_id)[0].query_id
+    timestamp = NOW.isoformat(timespec="milliseconds")
+    item_id = f"refresh-{attempt_status}"
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (item_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(job_id, item_id, first_query_id, first_seen_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (job.job_id, item_id, query_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, seller_status,
+            requested_at, updated_at, availability_requested, availability_status
+        ) VALUES (?, ?, 1, 1, 'succeeded', ?, ?, 1, 'pending')
+        """,
+        (job.job_id, item_id, timestamp, timestamp),
+    )
+    budget = connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome
+        ) VALUES (?, ?, 'detail', ?, ?, 'completed')
+        """,
+        (f"refresh-{attempt_status}", job.job_id, timestamp, timestamp),
+    )
+    assert budget.lastrowid is not None
+    connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at
+        ) VALUES (?, ?, ?, 1, ?, ?, ?)
+        """,
+        (
+            job.job_id,
+            item_id,
+            budget.lastrowid,
+            attempt_status,
+            timestamp,
+            timestamp if attempt_status == "started" else None,
+        ),
+    )
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+
+    diagnosis = diagnose_database(database_path)
+
+    assert diagnosis.inflight_budget_count == 0
+    assert diagnosis.active_detail_attempt_count == 0
+    assert diagnosis.active_seller_attempt_count == 0
+    assert diagnosis.active_shortlist_refresh_attempt_count == 1
+    assert diagnosis.collecting_availability_count == 0
+    assert any("未收敛短名单在售刷新尝试：1" in line for line in diagnosis.lines())
+    with pytest.raises(DoctorError, match="短名单在售刷新尝试"):
+        assert_lifecycle_idle(database_path, now=NOW)
+
+
+def test_doctor_blocks_collecting_shortlist_availability_without_an_active_attempt(tmp_path: Path) -> None:
+    database_path = tmp_path / "research.sqlite3"
+    connection = initialize_database(database_path)
+    job = (
+        ResearchRepository(connection)
+        .create_or_reuse_job(
+            ResearchRequest(original_keyword="刷新状态审计"),
+            now=NOW,
+        )
+        .job
+    )
+    query_id = ResearchRepository(connection).get_query_checkpoints(job.job_id)[0].query_id
+    timestamp = NOW.isoformat(timespec="milliseconds")
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES ('refresh-state', ?, ?)",
+        (timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(job_id, item_id, first_query_id, first_seen_at, last_seen_at)
+        VALUES (?, 'refresh-state', ?, ?, ?)
+        """,
+        (job.job_id, query_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, seller_status,
+            requested_at, updated_at, availability_requested, availability_status
+        ) VALUES (?, 'refresh-state', 1, 1, 'succeeded', ?, ?, 1, 'collecting')
+        """,
+        (job.job_id, timestamp, timestamp),
+    )
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+
+    diagnosis = diagnose_database(database_path)
+
+    assert diagnosis.active_shortlist_refresh_attempt_count == 0
+    assert diagnosis.collecting_availability_count == 1
+    assert any("正在刷新短名单在售状态：1" in line for line in diagnosis.lines())
+    with pytest.raises(DoctorError, match="短名单在售状态处于刷新中"):
+        assert_lifecycle_idle(database_path, now=NOW)
 
 
 @pytest.mark.asyncio

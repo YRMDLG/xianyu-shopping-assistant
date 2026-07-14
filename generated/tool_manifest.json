@@ -27,16 +27,16 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "confirm"
+        ],
         "properties": {
           "confirm": {
             "type": "boolean",
             "const": true,
             "description": "\u5fc5\u987b\u4e3a true\uff0c\u8868\u793a\u7528\u6237\u786e\u8ba4\u6253\u5f00\u53ef\u89c1\u767b\u5f55\u7a97\u53e3"
           }
-        },
-        "required": [
-          "confirm"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/login/open",
@@ -49,12 +49,15 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "original_keyword"
+        ],
         "properties": {
           "original_keyword": {
             "type": "string",
             "minLength": 1,
             "maxLength": 120,
-            "example": "\u5c0f\u7c737sPRO12+256",
+            "example": "\u5c0f\u7c73pad7S Pro 12+256",
             "description": "\u7528\u6237\u539f\u59cb\u5173\u952e\u8bcd\uff0c\u5fc5\u987b\u9010\u5b57\u4fdd\u7559\u5e76\u4f5c\u4e3a\u7b2c\u4e00\u4e2a\u67e5\u8be2"
           },
           "alias_keyword": {
@@ -131,11 +134,86 @@
               "maxLength": 40
             },
             "description": "\u6700\u591a 30 \u4e2a\u660e\u786e\u6392\u9664\u8bcd"
+          },
+          "selection_profile": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "description": "\u72ec\u7acb\u4e8e\u7814\u7a76\u8bf7\u6c42\u6307\u7eb9\u7684\u672c\u5730\u9009\u54c1\u7b5b\u9009\u6863\u6848\uff1b\u91cd\u590d\u8bf7\u6c42\u53ef\u66f4\u65b0\u6863\u6848\u800c\u4e0d\u65b0\u589e\u5e73\u53f0\u5bfc\u822a",
+            "properties": {
+              "min_price": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "multipleOf": 0.01,
+                "description": "\u5217\u8868\u786c\u7b5b\u4f7f\u7528\u7684\u6700\u4f4e\u4eba\u6c11\u5e01\u4ef7\u683c\uff1b\u672a\u8bbe\u7f6e\u65f6\u4e3a null"
+              },
+              "max_price": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "multipleOf": 0.01,
+                "description": "\u5217\u8868\u786c\u7b5b\u4f7f\u7528\u7684\u6700\u9ad8\u4eba\u6c11\u5e01\u4ef7\u683c\uff1b\u5fc5\u987b\u4e0d\u5c0f\u4e8e\u6700\u4f4e\u4ef7\u683c\uff0c\u672a\u8bbe\u7f6e\u65f6\u4e3a null"
+              },
+              "condition_terms": {
+                "type": "array",
+                "maxItems": 10,
+                "uniqueItems": true,
+                "description": "\u6700\u591a 10 \u4e2a\u8fd1\u65b0\u7a0b\u5ea6\u6216\u6210\u8272\u8bc1\u636e\u8bcd\uff1b\u672a\u8bbe\u7f6e\u65f6\u4e3a\u7a7a\u6570\u7ec4",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40
+                }
+              },
+              "defect_terms": {
+                "type": "array",
+                "maxItems": 30,
+                "uniqueItems": true,
+                "description": "\u6700\u591a 30 \u4e2a\u660e\u786e\u7455\u75b5\u8bcd\uff0c\u5217\u8868\u6216\u8be6\u60c5\u51fa\u73b0\u672a\u5426\u5b9a\u8bc1\u636e\u65f6\u7528\u4e8e\u6dd8\u6c70\u6216\u6807\u8bb0\u98ce\u9669",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40
+                }
+              },
+              "accepted_credit_levels": {
+                "type": "array",
+                "maxItems": 6,
+                "uniqueItems": true,
+                "description": "\u4ec5\u63a5\u53d7\u9875\u9762\u516c\u5f00\u5c55\u793a\u7684\u6587\u5b57\u4fe1\u7528\u7b49\u7ea7\uff1b\u672a\u8bbe\u7f6e\u65f6\u4e3a\u7a7a\u6570\u7ec4",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "\u6781\u597d",
+                    "\u4f18\u79c0",
+                    "\u826f\u597d",
+                    "\u4e2d\u7b49",
+                    "\u4e00\u822c",
+                    "\u8f83\u5dee"
+                  ]
+                }
+              },
+              "gift_terms": {
+                "type": "array",
+                "maxItems": 20,
+                "uniqueItems": true,
+                "description": "\u6700\u591a 20 \u4e2a\u9700\u8981\u533a\u5206\u968f\u5546\u54c1\u8d60\u9001\u3001\u52a0\u4ef7\u3001\u53e6\u552e\u6216\u4e0d\u786e\u5b9a\u7684\u8d60\u54c1\u8bcd",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40
+                }
+              }
+            }
           }
-        },
-        "required": [
-          "original_keyword"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/start",
@@ -148,6 +226,9 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
@@ -170,10 +251,7 @@
             "default": 0,
             "description": "\u4ec5\u7b49\u5f85\u672c\u5730\u4efb\u52a1 revision \u53d8\u5316\u7684\u6700\u957f\u79d2\u6570\uff1b\u4e0d\u4f1a\u589e\u52a0\u5e73\u53f0\u8bbf\u95ee"
           }
-        },
-        "required": [
-          "job_id"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/progress",
@@ -237,15 +315,27 @@
     },
     {
       "name": "xianyu_list_candidates",
-      "description": "\u5728\u5f53\u524d\u5206\u6790\u5feb\u7167\u4e0a\u5206\u9875\u8bfb\u53d6\u5019\u9009\u5e76\u6301\u4e45\u8bb0\u5f55\u5b8c\u6574\u7d27\u51d1\u626b\u63cf\u8bc1\u660e",
+      "description": "\u6309 final \u6216 provisional \u4f5c\u7528\u57df\u8bfb\u53d6\u672c\u5730\u5019\u9009\uff1b\u6682\u5b9a\u8bfb\u53d6\u4e0d\u8bbf\u95ee\u5e73\u53f0\u6216\u5199\u5165\u5206\u6790\u72b6\u6001",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
             "description": "\u672c\u5730\u751f\u6210\u7684\u7814\u7a76\u4efb\u52a1 ID"
+          },
+          "analysis_scope": {
+            "type": "string",
+            "enum": [
+              "final",
+              "provisional"
+            ],
+            "default": "final",
+            "description": "final \u8bfb\u53d6\u5b8c\u6574\u5206\u6790\u5feb\u7167\u5e76\u5141\u8bb8\u5f62\u6210\u626b\u63cf\u8bc1\u660e\uff1bprovisional \u4ec5\u5728\u8be6\u60c5\u91c7\u96c6\u6216\u8be6\u60c5\u9884\u7b97\u7b49\u5f85\u4e14 provisional_preview.ready=true \u65f6\u53ea\u8bfb\u5df2\u7f13\u5b58\u7684\u6709\u754c\u524d\u6cbf\uff0c\u4e0d\u4ea7\u751f\u5e73\u53f0\u5bfc\u822a\uff0c\u4e5f\u4e0d\u5199\u6301\u4e45\u8bc4\u5206\u3001\u6392\u540d\u3001\u626b\u63cf\u8bc1\u660e\u6216\u77ed\u540d\u5355"
           },
           "cursor": {
             "type": [
@@ -297,8 +387,42 @@
             "description": "summary \u8fd4\u56de\u5b8c\u6574\u5019\u9009\u6458\u8981\uff1bscan \u7701\u7565\u8bc4\u5206\u660e\u7ec6\u548c\u8bc1\u636e\u5bf9\u8c61\uff0c\u5e76\u7531\u670d\u52a1\u7aef\u6309 stable/all/50 \u7684\u8fde\u7eed\u6e38\u6807\u94fe\u6301\u4e45\u8bb0\u5f55\u5b8c\u6574\u626b\u63cf\u8bc1\u660e"
           }
         },
-        "required": [
-          "job_id"
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "analysis_scope": {
+                  "const": "provisional"
+                }
+              },
+              "required": [
+                "analysis_scope"
+              ]
+            },
+            "then": {
+              "properties": {
+                "cursor": {
+                  "type": "null"
+                },
+                "limit": {
+                  "maximum": 20
+                },
+                "relevance": {
+                  "enum": [
+                    "all",
+                    "relevant",
+                    "uncertain"
+                  ]
+                },
+                "order_by": {
+                  "const": "frontier"
+                },
+                "projection": {
+                  "const": "summary"
+                }
+              }
+            }
+          }
         ]
       },
       "x-openapi": {
@@ -312,6 +436,10 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "job_id",
+          "seller_candidate_ids"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
@@ -320,7 +448,7 @@
           },
           "seller_candidate_ids": {
             "type": "array",
-            "minItems": 1,
+            "minItems": 0,
             "maxItems": 20,
             "uniqueItems": true,
             "items": {
@@ -329,14 +457,14 @@
               "maxLength": 128,
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             },
-            "description": "\u6700\u591a 20 \u4e2a\u9700\u8981\u8865\u5145\u516c\u5f00\u5356\u5bb6\u9996\u5c4f\u753b\u50cf\u7684\u5019\u9009"
+            "description": "\u6700\u591a 20 \u4e2a\u9700\u8981\u8865\u5145\u516c\u5f00\u5356\u5bb6\u9996\u5c4f\u753b\u50cf\u7684\u5019\u9009\uff1b\u5b8c\u6574\u626b\u63cf\u540e\u786e\u8ba4\u6ca1\u6709\u5408\u683c\u5546\u54c1\u65f6\u5141\u8bb8\u4e3a\u7a7a"
           },
           "image_candidate_ids": {
             "type": [
               "array",
               "null"
             ],
-            "minItems": 1,
+            "minItems": 0,
             "maxItems": 10,
             "uniqueItems": true,
             "items": {
@@ -345,13 +473,25 @@
               "maxLength": 128,
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             },
-            "description": "\u6700\u591a 10 \u4e2a\u9700\u8981\u51c6\u5907\u56fe\u7247\u8bc1\u636e\u7684\u5019\u9009"
+            "description": "\u6700\u591a 10 \u4e2a\u9700\u8981\u51c6\u5907\u56fe\u7247\u8bc1\u636e\u7684\u5019\u9009\uff0c\u5fc5\u987b\u5c5e\u4e8e seller_candidate_ids"
+          },
+          "availability_candidate_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "minItems": 0,
+            "maxItems": 10,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            },
+            "description": "\u6700\u591a 10 \u4e2a\u5728\u6700\u7ec8\u63a8\u8350\u524d\u6267\u884c\u4e00\u6b21\u8be6\u60c5\u5728\u552e\u5237\u65b0\u7684\u5019\u9009\uff0c\u5fc5\u987b\u5c5e\u4e8e seller_candidate_ids"
           }
-        },
-        "required": [
-          "job_id",
-          "seller_candidate_ids"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/enrich",
@@ -360,15 +500,37 @@
     },
     {
       "name": "xianyu_get_candidate_details",
-      "description": "\u4ec5\u5728 awaiting_shortlist\u3001completed \u6216 partial \u4e14\u5f53\u524d\u5206\u6790\u5feb\u7167\u53ef\u7528\u65f6\u6279\u91cf\u8bfb\u53d6\u7f13\u5b58\u5019\u9009\u8be6\u60c5\uff0c\u5426\u5219\u8fd4\u56de analysis_not_ready",
+      "description": "final \u4ec5\u5728 awaiting_shortlist\u3001completed \u6216 partial \u8bfb\u53d6\u7f13\u5b58\u8be6\u60c5\uff0c\u5426\u5219 analysis_not_ready\uff1bprovisional \u53ea\u8bfb\u5df2\u7f13\u5b58\u8be6\u60c5",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "candidate_ids",
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{32}$",
             "description": "\u672c\u5730\u751f\u6210\u7684\u7814\u7a76\u4efb\u52a1 ID"
+          },
+          "analysis_scope": {
+            "type": "string",
+            "enum": [
+              "final",
+              "provisional"
+            ],
+            "default": "final",
+            "description": "final \u4ec5\u5728 awaiting_shortlist\u3001completed \u6216 partial \u4e14\u5206\u6790\u5feb\u7167\u53ef\u8bfb\u65f6\u4f7f\u7528\uff1bprovisional \u4ec5\u5728\u8be6\u60c5\u91c7\u96c6\u6216\u8be6\u60c5\u9884\u7b97\u7b49\u5f85\u4e14 provisional_preview.ready=true \u65f6\u53ea\u8bfb\u5df2\u7f13\u5b58\u8be6\u60c5\uff0c\u4e0d\u4ea7\u751f\u5e73\u53f0\u5bfc\u822a\u6216\u8865\u6293"
+          },
+          "snapshot_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "default": null,
+            "description": "\u5019\u9009\u5217\u8868\u8fd4\u56de\u7684\u4efb\u52a1 revision\uff1bprovisional \u5fc5\u987b\u539f\u6837\u4f20\u5165\u4ee5\u62d2\u7edd\u8de8\u8c03\u7528\u62fc\u63a5\u4e0d\u540c\u7f13\u5b58\u5feb\u7167\uff0cfinal \u53ef\u7701\u7565"
           },
           "candidate_ids": {
             "type": "array",
@@ -384,9 +546,30 @@
             "description": "\u5f53\u524d\u4efb\u52a1\u4e2d\u7684 1 \u81f3 10 \u4e2a\u5019\u9009 ID\uff0c\u9650\u5236\u5b8c\u6574\u8be6\u60c5\u54cd\u5e94\u5927\u5c0f"
           }
         },
-        "required": [
-          "candidate_ids",
-          "job_id"
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "analysis_scope": {
+                  "const": "provisional"
+                }
+              },
+              "required": [
+                "analysis_scope"
+              ]
+            },
+            "then": {
+              "required": [
+                "snapshot_revision"
+              ],
+              "properties": {
+                "snapshot_revision": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
         ]
       },
       "x-openapi": {
@@ -400,6 +583,10 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "candidate_ids",
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
@@ -426,11 +613,7 @@
             "default": 5,
             "description": "\u6bcf\u4e2a\u5019\u9009\u6700\u591a\u8bfb\u53d6 5 \u5f20\u51c0\u5316\u56fe\u7247"
           }
-        },
-        "required": [
-          "candidate_ids",
-          "job_id"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/candidate-images",
@@ -443,6 +626,9 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
@@ -454,10 +640,7 @@
             "default": true,
             "description": "\u662f\u5426\u9644\u5e26\u672c\u5730\u8bc4\u5206\u6700\u9ad8\u7684\u7d27\u51d1\u5019\u9009\u6458\u8981"
           }
-        },
-        "required": [
-          "job_id"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/report",
@@ -470,6 +653,10 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "format",
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
@@ -489,11 +676,7 @@
             "default": true,
             "description": "\u662f\u5426\u5305\u542b\u7531\u5217\u8868\u6216\u8be6\u60c5\u8bc1\u636e\u660e\u786e\u6392\u9664\u7684\u539f\u59cb\u5217\u8868\u9879"
           }
-        },
-        "required": [
-          "format",
-          "job_id"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/export",
@@ -506,6 +689,10 @@
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
+        "required": [
+          "confirm",
+          "job_id"
+        ],
         "properties": {
           "job_id": {
             "type": "string",
@@ -517,11 +704,7 @@
             "const": true,
             "description": "\u5fc5\u987b\u4e3a true\uff0c\u8868\u793a\u786e\u8ba4\u53d6\u6d88\u8be5\u672c\u5730\u4efb\u52a1"
           }
-        },
-        "required": [
-          "confirm",
-          "job_id"
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/cancel",

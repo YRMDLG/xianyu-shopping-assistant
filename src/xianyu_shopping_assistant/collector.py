@@ -10,7 +10,9 @@ from hashlib import sha256
 from typing import Final, Protocol, cast
 from urllib.parse import urlsplit
 
+from xianyu_shopping_assistant.config import normalize_allowed_image_url
 from xianyu_shopping_assistant.details import (
+    POLICY_VERSION,
     DetailParseError,
     ParsedItemDetail,
     classify_item_detail_exclusion,
@@ -49,17 +51,21 @@ from xianyu_shopping_assistant.search import (
     restore_search_pagination_state,
     validate_search_continuity_page,
 )
+from xianyu_shopping_assistant.selection import (
+    ProductContext,
+    SelectionPriority,
+    SelectionProfile,
+    evaluate_hard_eligibility,
+    evaluate_list_candidate,
+    extract_detail_signals,
+    rank_list_candidate_for_detail,
+    serialize_detail_signals,
+)
+from xianyu_shopping_assistant.snapshot_evidence import JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
 _TERMINAL_QUERY_STATES: Final = frozenset({"completed", "partial"})
 _ELIGIBLE_RELEVANCE: Final = frozenset({"relevant", "uncertain"})
-_ALLOWED_IMAGE_HOSTS: Final = frozenset(
-    {
-        "gw.alicdn.com",
-        "img.alicdn.com",
-        "g-search1.alicdn.com",
-    }
-)
 
 
 class CollectorError(RuntimeError):
@@ -312,6 +318,8 @@ class ResearchCollector:
         worker_fence: WorkerFence,
         now: datetime,
     ) -> None:
+        profile_record = self._jobs.ensure_selection_profile(job.job_id, now=now)
+        product_context = ProductContext.from_keywords(request.original_keyword, request.alias_keyword)
         with self._leases.fenced_transaction(worker_fence, now=now):
             _require_job_state(
                 self._connection,
@@ -334,17 +342,39 @@ class ResearchCollector:
                     target_model=request.original_keyword,
                     exclude_terms=request.exclude_terms,
                 )
-                detail_status = "not_applicable" if decision.relevance == "excluded" else "pending"
+                selection = evaluate_list_candidate(
+                    item,
+                    decision.relevance,
+                    profile_record.profile,
+                    product_context=product_context,
+                )
+                detail_status = "pending" if selection.selected else "not_applicable"
+                selection_evidence = {
+                    "profile_hash": profile_record.profile_hash,
+                    "profile_revision": profile_record.revision,
+                    "profile_source": profile_record.source,
+                    "classification_policy_version": POLICY_VERSION,
+                    "selected": selection.selected,
+                    "priority": int(selection.priority),
+                    "reason": selection.reason,
+                    "evidence": list(selection.evidence),
+                }
                 self._connection.execute(
                     """
                     UPDATE research_item
-                    SET relevance = ?, exclusion_reason = ?, detail_status = ?
+                    SET relevance = ?, exclusion_reason = ?, detail_status = ?,
+                        detail_selected = ?, detail_selection_reason = ?,
+                        detail_priority = ?, selection_evidence_json = ?
                     WHERE job_id = ? AND item_id = ?
                     """,
                     (
                         decision.relevance.value,
                         decision.exclusion_reason,
                         detail_status,
+                        int(selection.selected),
+                        selection.reason,
+                        int(selection.priority),
+                        _canonical_json(selection_evidence),
                         job.job_id,
                         item.item_id,
                     ),
@@ -404,17 +434,15 @@ class ResearchCollector:
         worker_fence: WorkerFence,
         now: datetime,
     ) -> None:
-        candidate = self._connection.execute(
-            """
-            SELECT item_id
-            FROM research_item
-            WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
-              AND detail_status = 'pending'
-            ORDER BY first_seen_at, item_id
-            LIMIT 1
-            """,
-            (job.job_id,),
-        ).fetchone()
+        profile_record = self._jobs.ensure_selection_profile(job.job_id, now=now)
+        request = self._jobs.get_research_request(job.job_id)
+        product_context = ProductContext.from_keywords(request.original_keyword, request.alias_keyword)
+        candidate = _next_detail_candidate(
+            self._connection,
+            job.job_id,
+            request=request,
+            profile=profile_record.profile,
+        )
         if candidate is None:
             self._finalize_detail_stage(job, worker_fence=worker_fence, now=now)
             return
@@ -472,6 +500,10 @@ class ResearchCollector:
                     job=job,
                     item_id=item_id,
                     result=result,
+                    profile=profile_record.profile,
+                    product_context=product_context,
+                    profile_revision=profile_record.revision,
+                    profile_source=profile_record.source,
                     observed_at=_ensure_utc(self._clock()),
                 ),
                 failure_checkpoint=lambda connection, budget_event_id: _commit_detail_failure(
@@ -727,12 +759,27 @@ class ResearchCollector:
                 job,
                 expected_state=TaskState.COLLECTING_DETAILS,
             )
+            invalid_closure = int(
+                self._connection.execute(
+                    """
+                    SELECT count(*) FROM research_item
+                    WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+                      AND (
+                          (detail_selected = 1 AND detail_status = 'not_applicable')
+                          OR (detail_selected = 0 AND detail_status = 'pending')
+                      )
+                    """,
+                    (job.job_id,),
+                ).fetchone()[0]
+            )
+            if invalid_closure:
+                raise CollectorStateError("候选筛选状态闭包不一致，禁止结束详情阶段。")
             pending = int(
                 self._connection.execute(
                     """
                     SELECT count(*) FROM research_item
                     WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
-                      AND detail_status = 'pending'
+                      AND detail_selected = 1 AND detail_status = 'pending'
                     """,
                     (job.job_id,),
                 ).fetchone()[0]
@@ -746,13 +793,9 @@ class ResearchCollector:
                     (job.job_id,),
                 ).fetchone()[0]
             )
-            scoreable = int(
+            unique_items = int(
                 self._connection.execute(
-                    """
-                    SELECT count(*) FROM research_item
-                    WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
-                      AND detail_status = 'succeeded'
-                    """,
+                    "SELECT count(*) FROM research_item WHERE job_id = ?",
                     (job.job_id,),
                 ).fetchone()[0]
             )
@@ -760,7 +803,7 @@ class ResearchCollector:
             conclusion = str(row["coverage_conclusion"] or "")
             if failed:
                 conclusion = f"{conclusion} 共有 {failed} 个候选详情未能形成完整结构化证据。".strip()
-            target_state = "awaiting_shortlist" if scoreable else "enriching"
+            target_state = "awaiting_shortlist" if unique_items else "enriching"
             cursor = self._connection.execute(
                 """
                 UPDATE research_job
@@ -784,7 +827,8 @@ class ResearchCollector:
 
 def _classification_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite3.Row, ...]:
     rows = connection.execute(
-        """
+        f"""
+        WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
         SELECT
             ri.item_id,
             COALESCE(qi.first_position, 1) AS first_position,
@@ -798,18 +842,70 @@ def _classification_rows(connection: sqlite3.Connection, job_id: str) -> tuple[s
         FROM research_item ri
         LEFT JOIN query_item qi
           ON qi.query_id = ri.first_query_id AND qi.item_id = ri.item_id
-        LEFT JOIN item_snapshot snapshot
-          ON snapshot.snapshot_id = (
-              SELECT max(s2.snapshot_id)
-              FROM item_snapshot s2
-              WHERE s2.job_id = ri.job_id AND s2.item_id = ri.item_id
-          )
-        WHERE ri.job_id = ?
+        LEFT JOIN latest_item_snapshot_evidence snapshot
+          ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
+        WHERE ri.job_id = ?1
         ORDER BY ri.first_seen_at, ri.item_id
         """,
         (job_id,),
     )
     return tuple(rows)
+
+
+def _next_detail_candidate(
+    connection: sqlite3.Connection,
+    job_id: str,
+    *,
+    request: ResearchRequest,
+    profile: SelectionProfile,
+) -> sqlite3.Row | None:
+    rows = tuple(
+        connection.execute(
+            f"""
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+            SELECT
+                ri.item_id,
+                ri.detail_priority,
+                ri.first_seen_at,
+                COALESCE(qi.first_position, 1) AS first_position,
+                snapshot.title,
+                snapshot.price_cents,
+                snapshot.original_price_cents,
+                snapshot.region,
+                snapshot.thumbnail_url,
+                snapshot.list_position,
+                snapshot.list_snapshot_json
+            FROM research_item ri
+            LEFT JOIN query_item qi
+              ON qi.query_id = ri.first_query_id AND qi.item_id = ri.item_id
+            LEFT JOIN latest_item_snapshot_evidence snapshot
+              ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
+            WHERE ri.job_id = ?1 AND ri.relevance IN ('relevant', 'uncertain')
+              AND ri.detail_selected = 1 AND ri.detail_status = 'pending'
+            """,
+            (job_id,),
+        )
+    )
+    if not rows:
+        return None
+
+    gift_terms = tuple(sorted({*request.include_terms, *profile.gift_terms}))
+
+    def sort_key(row: sqlite3.Row) -> tuple[int, int, int, int, int, str, str]:
+        rank = rank_list_candidate_for_detail(
+            _search_item_from_row(row),
+            preferred_min_price_cents=request.min_price_cents,
+            preferred_max_price_cents=request.max_price_cents,
+            gift_terms=gift_terms,
+        )
+        return (
+            int(row["detail_priority"]),
+            *rank.sort_key,
+            str(row["first_seen_at"]),
+            str(row["item_id"]),
+        )
+
+    return min(rows, key=sort_key)
 
 
 def _commit_search_continuity_checkpoint(
@@ -1007,7 +1103,10 @@ def _prepare_detail_attempt(
         (budget_event_id,),
     ).fetchone()
     candidate = connection.execute(
-        "SELECT relevance, detail_status FROM research_item WHERE job_id = ? AND item_id = ?",
+        """
+        SELECT relevance, detail_selected, detail_status
+        FROM research_item WHERE job_id = ? AND item_id = ?
+        """,
         (job_id, item_id),
     ).fetchone()
     if (
@@ -1017,6 +1116,7 @@ def _prepare_detail_attempt(
         or str(event["outcome"]) != "reserved"
         or candidate is None
         or str(candidate["relevance"]) not in _ELIGIBLE_RELEVANCE
+        or not bool(candidate["detail_selected"])
         or str(candidate["detail_status"]) != "pending"
     ):
         raise CollectorStateError("详情预算预留与候选检查点不一致。")
@@ -1043,6 +1143,10 @@ def _commit_detail_result(
     job: JobRecord,
     item_id: str,
     result: _DetailCollectionResult,
+    profile: SelectionProfile,
+    product_context: ProductContext,
+    profile_revision: int,
+    profile_source: str,
     observed_at: datetime,
 ) -> None:
     detail = result.detail
@@ -1115,8 +1219,9 @@ def _commit_detail_result(
         INSERT INTO item_detail(
             job_id, item_id, attempt_id, seller_id, collected_at, title,
             price_cents, original_price_cents, description, condition_text,
-            published_at, interaction_metrics_json, detail_snapshot_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            published_at, interaction_metrics_json, detail_snapshot_json,
+            availability_status, public_comments_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             job.job_id,
@@ -1132,14 +1237,18 @@ def _commit_detail_result(
             detail.published_at,
             _canonical_json(detail.interaction_metrics),
             _canonical_json(snapshot),
+            detail.availability_status.value,
+            _canonical_json(list(detail.public_comments)),
         ),
     )
     detail_id = detail_cursor.lastrowid
     if detail_id is None:
         raise CollectorPersistenceError("详情记录未生成本地标识。")
     for position, image_url in enumerate(detail.image_urls, start=1):
+        if normalize_allowed_image_url(image_url) != image_url:
+            raise CollectorPersistenceError("详情图片地址未保持规范化 HTTPS。")
         host = urlsplit(image_url).hostname
-        if host is None or host.lower() not in _ALLOWED_IMAGE_HOSTS:
+        if host is None:
             raise CollectorPersistenceError("详情图片域名未通过持久化白名单。")
         connection.execute(
             """
@@ -1159,26 +1268,98 @@ def _commit_detail_result(
         target_model=request.original_keyword,
         exclude_terms=request.exclude_terms,
     )
+    detail_signals = extract_detail_signals(
+        detail.title,
+        detail.description,
+        detail.condition_text,
+        None if detail.seller is None else detail.seller.public_metrics,
+        profile,
+        product_context=product_context,
+    )
+    serialized_signals = serialize_detail_signals(
+        detail_signals,
+        profile=profile,
+        profile_revision=profile_revision,
+        profile_source=profile_source,
+        calculation_source="detail_capture",
+        computed_at=timestamp,
+    )
     if exclusion is None:
+        selection_row = connection.execute(
+            """
+            SELECT relevance, detail_selected, detail_selection_reason, detail_priority,
+                   selection_evidence_json
+            FROM research_item WHERE job_id = ? AND item_id = ?
+            """,
+            (job.job_id, item_id),
+        ).fetchone()
+        if selection_row is None:
+            raise CollectorPersistenceError("详情提交时无法读取候选筛选证据。")
+        selection_evidence = _json_object(str(selection_row["selection_evidence_json"]))
+        hard_eligibility = evaluate_hard_eligibility(
+            profile=profile,
+            profile_revision=profile_revision,
+            relevance=str(selection_row["relevance"]),
+            detail_status="succeeded",
+            detail_selected=bool(selection_row["detail_selected"]),
+            availability_status=detail.availability_status.value,
+            price_cents=detail.price_cents,
+            selection_evidence=selection_evidence,
+            detail_signals=serialized_signals,
+        )
+        selection_evidence["hard_eligibility"] = {
+            "eligible": hard_eligibility.eligible,
+            "evidence_valid": hard_eligibility.evidence_valid,
+            "reason": hard_eligibility.reason,
+            "evidence": list(hard_eligibility.evidence),
+        }
+        selected = hard_eligibility.eligible
+        selection_reason = str(selection_row["detail_selection_reason"]) if selected else hard_eligibility.reason
+        selection_priority = int(selection_row["detail_priority"]) if selected else int(SelectionPriority.EXCLUDED)
+        selection_evidence.update(
+            {
+                "selected": selected,
+                "reason": selection_reason,
+                "priority": selection_priority,
+            }
+        )
         item_cursor = connection.execute(
             """
             UPDATE research_item
-            SET detail_status = 'succeeded', last_seen_at = max(last_seen_at, ?)
+            SET detail_status = 'succeeded', detail_signals_json = ?,
+                detail_selected = ?, detail_selection_reason = ?, detail_priority = ?,
+                selection_evidence_json = ?, last_seen_at = max(last_seen_at, ?)
             WHERE job_id = ? AND item_id = ? AND relevance IN ('relevant', 'uncertain')
-              AND detail_status = 'pending'
+              AND detail_selected = 1 AND detail_status = 'pending'
             """,
-            (timestamp, job.job_id, item_id),
+            (
+                _canonical_json(serialized_signals),
+                int(selected),
+                selection_reason,
+                selection_priority,
+                _canonical_json(selection_evidence),
+                timestamp,
+                job.job_id,
+                item_id,
+            ),
         )
     else:
         item_cursor = connection.execute(
             """
             UPDATE research_item
             SET relevance = 'excluded', exclusion_reason = ?, detail_status = 'succeeded',
-                last_seen_at = max(last_seen_at, ?)
+                detail_selected = 0, detail_selection_reason = 'detail_excluded',
+                detail_signals_json = ?, last_seen_at = max(last_seen_at, ?)
             WHERE job_id = ? AND item_id = ? AND relevance IN ('relevant', 'uncertain')
-              AND detail_status = 'pending'
+              AND detail_selected = 1 AND detail_status = 'pending'
             """,
-            (exclusion.exclusion_reason, timestamp, job.job_id, item_id),
+            (
+                exclusion.exclusion_reason,
+                _canonical_json(serialized_signals),
+                timestamp,
+                job.job_id,
+                item_id,
+            ),
         )
     if item_cursor.rowcount != 1:
         raise CollectorPersistenceError("详情提交时候选分类或状态已变化。")
@@ -1408,8 +1589,10 @@ def _detail_snapshot(detail: ParsedItemDetail) -> dict[str, object]:
         "description": detail.description,
         "condition_text": detail.condition_text,
         "published_at": detail.published_at,
+        "availability_status": detail.availability_status.value,
         "interaction_metrics": detail.interaction_metrics,
         "image_urls": list(detail.image_urls),
+        "public_comments": list(detail.public_comments),
         "seller": seller,
         "is_partial": detail.is_partial,
         "issues": list(detail.issues),
@@ -1457,6 +1640,15 @@ def _canonical_json(value: object) -> str:
         return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError):
         raise CollectorPersistenceError("采集检查点包含不可序列化字段。") from None
+
+
+def _json_object(value: str) -> dict[str, object]:
+    try:
+        parsed: object = json.loads(value)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    mapping = _as_mapping(parsed)
+    return {} if mapping is None else dict(mapping)
 
 
 def _ensure_utc(value: datetime) -> datetime:

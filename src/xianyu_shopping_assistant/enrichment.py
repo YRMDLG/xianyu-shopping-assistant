@@ -22,15 +22,22 @@ import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from xianyu_shopping_assistant.analysis import is_analysis_snapshot_current
-from xianyu_shopping_assistant.config import ALLOWED_IMAGE_HOSTS, DEFAULT_SAFETY_POLICY
+from xianyu_shopping_assistant.collector import ItemDetailCapture
+from xianyu_shopping_assistant.config import (
+    ALLOWED_IMAGE_HOSTS,
+    DEFAULT_SAFETY_POLICY,
+    normalize_allowed_image_url,
+)
+from xianyu_shopping_assistant.details import DetailParseError, ParsedItemDetail, parse_item_detail
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
-from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
+from xianyu_shopping_assistant.repository import JobRecord, RepositoryError, ResearchRepository
 from xianyu_shopping_assistant.safety import (
     BudgetWaitingError,
     GuardedPlatformNavigator,
     LoginPausedError,
     NavigationKind,
     NavigationResponse,
+    NavigationScope,
     PlatformCallBusyError,
     PlatformNavigationError,
     PlatformRecoveryWaitingError,
@@ -42,6 +49,7 @@ from xianyu_shopping_assistant.safety import (
     SafetyInputError,
     SafetyRepository,
 )
+from xianyu_shopping_assistant.selection import evaluate_hard_eligibility
 from xianyu_shopping_assistant.worker import WorkerFence, WorkerLeaseRepository
 
 _MAX_PROFILE_NODES: Final = 256
@@ -215,6 +223,12 @@ class _SellerCollectionResult:
     error_code: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RefreshCollectionResult:
+    detail: ParsedItemDetail | None
+    error_code: str | None = None
+
+
 class SellerProfilePlatform(Protocol):
     """卖家首屏传输端口。"""
 
@@ -222,6 +236,16 @@ class SellerProfilePlatform(Protocol):
         self,
         seller_id: str,
     ) -> NavigationResponse[SellerProfileCapture]: ...
+
+
+class ItemRefreshPlatform(Protocol):
+    """最终短名单商品详情的单次只读刷新端口。"""
+
+    async def fetch_item_detail(
+        self,
+        *,
+        item_id: str,
+    ) -> NavigationResponse[ItemDetailCapture]: ...
 
 
 class ImageFetcher(Protocol):
@@ -479,6 +503,7 @@ class ResearchEnricher:
         image_fetcher: ImageFetcher,
         image_store: ImageStore,
         *,
+        detail_platform: ItemRefreshPlatform | None = None,
         clock: Callable[[], datetime] | None = None,
         login_available: Callable[[], bool] | None = None,
     ) -> None:
@@ -486,6 +511,7 @@ class ResearchEnricher:
             raise EnrichmentStateError("数据库连接必须启用外键约束。")
         self._connection = connection
         self._seller_platform = seller_platform
+        self._detail_platform = detail_platform
         self._image_fetcher = image_fetcher
         self._image_store = image_store
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -501,6 +527,7 @@ class ResearchEnricher:
         *,
         seller_candidate_ids: Sequence[str],
         image_candidate_ids: Sequence[str] = (),
+        availability_candidate_ids: Sequence[str] = (),
         now: datetime | None = None,
     ) -> JobRecord:
         """原子校验短名单，按调用顺序建立补证据队列。"""
@@ -509,7 +536,7 @@ class ResearchEnricher:
             seller_candidate_ids,
             label="卖家候选",
             maximum=DEFAULT_SAFETY_POLICY.max_seller_candidates,
-            required=True,
+            required=False,
         )
         images = _validate_candidate_ids(
             image_candidate_ids,
@@ -517,8 +544,16 @@ class ResearchEnricher:
             maximum=DEFAULT_SAFETY_POLICY.max_image_candidates,
             required=False,
         )
+        availability = _validate_candidate_ids(
+            availability_candidate_ids,
+            label="在售刷新候选",
+            maximum=10,
+            required=False,
+        )
         if not set(images).issubset(sellers):
             raise EnrichmentInputError("图片候选必须是卖家候选的子集。")
+        if not set(availability).issubset(sellers):
+            raise EnrichmentInputError("在售刷新候选必须是卖家候选的子集。")
 
         timestamp = _format_time(_ensure_utc(now))
         with self._transaction():
@@ -534,7 +569,7 @@ class ResearchEnricher:
             existing = tuple(
                 self._connection.execute(
                     """
-                    SELECT item_id, seller_requested, image_requested
+                    SELECT item_id, seller_requested, image_requested, availability_requested
                     FROM candidate_enrichment
                     WHERE job_id = ? ORDER BY shortlist_rank
                     """,
@@ -566,22 +601,25 @@ class ResearchEnricher:
                 or research_item_count != int(scan["expected_total"])
             ):
                 raise EnrichmentStateError("完整候选扫描证明与当前候选集不一致。")
-            requested_member_count = int(
-                self._connection.execute(
-                    f"""
-                    SELECT count(*) FROM candidate_scan_item
-                    WHERE job_id = ? AND item_id IN ({",".join("?" for _ in sellers)})
-                    """,
-                    (normalized_job_id, *sellers),
-                ).fetchone()[0]
-            )
+            requested_member_count = 0
+            if sellers:
+                requested_member_count = int(
+                    self._connection.execute(
+                        f"""
+                        SELECT count(*) FROM candidate_scan_item
+                        WHERE job_id = ? AND item_id IN ({",".join("?" for _ in sellers)})
+                        """,
+                        (normalized_job_id, *sellers),
+                    ).fetchone()[0]
+                )
             if requested_member_count != len(sellers):
                 raise EnrichmentInputError("短名单包含未由完整扫描签发的候选。")
-            if existing:
+            shortlist_bound = scan["shortlist_bound_at"] is not None
+            if existing or shortlist_bound:
                 if (
                     state not in _POST_SHORTLIST_STATES
-                    or scan["shortlist_bound_at"] is None
-                    or not _shortlist_matches(existing, sellers, images)
+                    or not shortlist_bound
+                    or not _shortlist_matches(existing, sellers, images, availability)
                 ):
                     raise EnrichmentInputError("该任务已经提交过不同的短名单。")
             else:
@@ -597,6 +635,7 @@ class ResearchEnricher:
                     raise EnrichmentStateError("完整候选扫描证明不属于当前评分快照。")
                 evidence = _load_shortlist_evidence(self._connection, normalized_job_id, sellers)
                 image_set = set(images)
+                availability_set = set(availability)
                 for rank, item_id in enumerate(sellers, start=1):
                     row = evidence[item_id]
                     seller_status = "pending" if _is_safe_platform_seller_id(row["seller_id"]) else "skipped"
@@ -606,12 +645,15 @@ class ResearchEnricher:
                         if image_requested
                         else "not_requested"
                     )
+                    availability_requested = item_id in availability_set
+                    availability_status = "pending" if availability_requested else "not_requested"
                     self._connection.execute(
                         """
                         INSERT INTO candidate_enrichment(
                             job_id, item_id, shortlist_rank, seller_requested, image_requested,
-                            seller_status, image_status, requested_at, updated_at
-                        ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)
+                            seller_status, image_status, requested_at, updated_at,
+                            availability_requested, availability_status
+                        ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             normalized_job_id,
@@ -622,6 +664,8 @@ class ResearchEnricher:
                             image_status,
                             timestamp,
                             timestamp,
+                            int(availability_requested),
+                            availability_status,
                         ),
                     )
                 scan_cursor = self._connection.execute(
@@ -658,7 +702,7 @@ class ResearchEnricher:
         worker_fence: WorkerFence,
         now: datetime,
     ) -> None:
-        """优先推进一个唯一卖家；没有卖家时最多处理一张图片。"""
+        """依次推进一个卖家、一张图片或一个最终在售刷新。"""
         if self._run_lock.locked():
             raise EnrichmentRunBusyError("同一补证据器实例已有步骤正在执行。")
         async with self._run_lock:
@@ -688,6 +732,15 @@ class ResearchEnricher:
                     worker_fence=worker_fence,
                     now=current_time,
                 )
+                return
+            refresh_item_id = self._next_refresh(fresh.job_id)
+            if refresh_item_id is not None:
+                await self._run_refresh_step(
+                    fresh,
+                    item_id=refresh_item_id,
+                    worker_fence=worker_fence,
+                    now=current_time,
+                )
 
     def evidence_complete(self, job_id: str) -> bool:
         """仅在补证据任务仍活动且所有请求状态终结时返回真。"""
@@ -709,13 +762,29 @@ class ResearchEnricher:
                         AND (
                             candidate.seller_status NOT IN ({placeholders})
                             OR candidate.image_status NOT IN ({placeholders})
+                            OR candidate.availability_status NOT IN ({placeholders})
                         )
                   )
             )
             """,
-            (job_id, *terminal, *terminal),
+            (job_id, *terminal, *terminal, *terminal),
         ).fetchone()
-        return bool(row is not None and row[0])
+        if row is not None and row[0]:
+            return True
+        empty_bound = self._connection.execute(
+            """
+            SELECT 1 FROM research_job job
+            JOIN candidate_scan scan ON scan.job_id = job.job_id
+            WHERE job.job_id = ? AND job.state = 'enriching'
+              AND job.cancel_requested = 0 AND scan.shortlist_bound_at IS NOT NULL
+              AND NOT EXISTS(
+                  SELECT 1 FROM candidate_enrichment candidate
+                  WHERE candidate.job_id = job.job_id
+              )
+            """,
+            (job_id,),
+        ).fetchone()
+        return empty_bound is not None
 
     def _next_seller(self, job_id: str) -> str | None:
         row = self._connection.execute(
@@ -749,6 +818,19 @@ class ResearchEnricher:
             """,
             (job_id, DEFAULT_SAFETY_POLICY.max_images_per_candidate),
         ).fetchone()
+
+    def _next_refresh(self, job_id: str) -> str | None:
+        row = self._connection.execute(
+            """
+            SELECT item_id FROM candidate_enrichment
+            WHERE job_id = ? AND availability_requested = 1
+              AND availability_status = 'pending'
+            ORDER BY shortlist_rank, item_id
+            LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+        return None if row is None else str(row["item_id"])
 
     async def _run_seller_step(
         self,
@@ -838,7 +920,8 @@ class ResearchEnricher:
     ) -> None:
         image_id = int(image["image_id"])
         item_id = str(image["item_id"])
-        source_url = str(image["source_url"])
+        stored_source_url = str(image["source_url"])
+        source_url = normalize_allowed_image_url(stored_source_url) or stored_source_url
         if not self._assert_image_step(job, image_id=image_id, worker_fence=worker_fence, now=now):
             return
 
@@ -938,6 +1021,143 @@ class ResearchEnricher:
                 cached_name=cached_name,
                 observed_at=checkpoint_time,
             )
+
+    async def _run_refresh_step(
+        self,
+        job: JobRecord,
+        *,
+        item_id: str,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> None:
+        if self._settle_existing_refresh(
+            job,
+            item_id=item_id,
+            worker_fence=worker_fence,
+            now=now,
+        ):
+            return
+        if self._detail_platform is None:
+            raise EnrichmentStateError("当前运行时没有装配短名单在售刷新端口。")
+        if not self._ensure_login(job, worker_fence=worker_fence):
+            return
+        sequence = (
+            int(
+                self._connection.execute(
+                    "SELECT count(*) FROM shortlist_refresh_attempt WHERE job_id = ?",
+                    (job.job_id,),
+                ).fetchone()[0]
+            )
+            + 1
+        )
+        item_key = sha256(item_id.encode("utf-8")).hexdigest()[:16]
+        operation_key = f"refresh-{job.job_id}-{sequence}-{item_key}"
+
+        async def fetch_and_parse() -> NavigationResponse[_RefreshCollectionResult]:
+            if self._detail_platform is None:
+                raise EnrichmentStateError("短名单在售刷新端口在调用前失效。")
+            response = await self._detail_platform.fetch_item_detail(item_id=item_id)
+            try:
+                detail = parse_item_detail(
+                    response.value.network_payload,
+                    response.value.dom_payload,
+                    expected_item_id=item_id,
+                )
+            except DetailParseError:
+                result = _RefreshCollectionResult(detail=None, error_code="refresh_parse_error")
+            else:
+                result = _RefreshCollectionResult(detail=detail)
+            return NavigationResponse(value=result, evidence=response.evidence)
+
+        navigator = GuardedPlatformNavigator(self._safety, worker_fence, clock=self._clock)
+        await self._run_refresh_navigation(
+            navigator.execute(
+                job_id=job.job_id,
+                expected_job_revision=job.revision,
+                kind=NavigationKind.DETAIL,
+                scope=NavigationScope.SHORTLIST_REFRESH,
+                operation_key=operation_key,
+                operation=fetch_and_parse,
+                prepare_call=lambda connection, budget_event_id: _prepare_refresh_attempt(
+                    connection,
+                    budget_event_id=budget_event_id,
+                    job_id=job.job_id,
+                    item_id=item_id,
+                ),
+                commit_success=lambda connection, result: _commit_refresh_result(
+                    connection,
+                    budget_event_id=_budget_event_id(connection, operation_key),
+                    job=job,
+                    item_id=item_id,
+                    result=result,
+                    observed_at=_ensure_utc(self._clock()),
+                ),
+                failure_checkpoint=lambda connection, budget_event_id: _commit_refresh_failure(
+                    connection,
+                    budget_event_id=budget_event_id,
+                    job=job,
+                    item_id=item_id,
+                    error_code="platform_navigation_failed",
+                    observed_at=_ensure_utc(self._clock()),
+                ),
+                cancelled_checkpoint=lambda connection, budget_event_id: _commit_refresh_cancelled(
+                    connection,
+                    budget_event_id=budget_event_id,
+                    job_id=job.job_id,
+                    item_id=item_id,
+                    observed_at=_ensure_utc(self._clock()),
+                ),
+                now=now,
+            ),
+            job_id=job.job_id,
+            item_id=item_id,
+            operation_key=operation_key,
+        )
+
+    def _settle_existing_refresh(
+        self,
+        job: JobRecord,
+        *,
+        item_id: str,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> bool:
+        snapshot = self._connection.execute(
+            "SELECT 1 FROM shortlist_refresh_snapshot WHERE job_id = ? AND item_id = ?",
+            (job.job_id, item_id),
+        ).fetchone()
+        called_attempt = self._connection.execute(
+            """
+            SELECT attempt.status
+            FROM shortlist_refresh_attempt attempt
+            JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
+            WHERE attempt.job_id = ? AND attempt.item_id = ?
+              AND event.platform_called_at IS NOT NULL
+            ORDER BY attempt.attempt_number DESC LIMIT 1
+            """,
+            (job.job_id, item_id),
+        ).fetchone()
+        if snapshot is None and called_attempt is None:
+            return False
+        target_status = "succeeded" if snapshot is not None else "failed"
+        if snapshot is None and str(called_attempt["status"]) in {"reserved", "started"}:
+            raise EnrichmentStateError("在售刷新结果未知，必须先由 worker 崩溃恢复收敛。")
+        with self._leases.fenced_transaction(worker_fence, now=now):
+            if not _enrichment_job_is_current(self._connection, job):
+                return True
+            cursor = self._connection.execute(
+                """
+                UPDATE candidate_enrichment
+                SET availability_status = ?, updated_at = ?
+                WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+                  AND availability_status IN ('pending', 'collecting')
+                """,
+                (target_status, _format_time(now), job.job_id, item_id),
+            )
+            if cursor.rowcount != 1:
+                raise EnrichmentStateError("在售刷新复用检查点没有匹配的短名单候选。")
+            _bump_enrichment_job(self._connection, job, now)
+        return True
 
     def _settle_existing_seller(
         self,
@@ -1059,6 +1279,42 @@ class ResearchEnricher:
                 return
             raise
 
+    async def _run_refresh_navigation(
+        self,
+        navigation: Awaitable[object],
+        *,
+        job_id: str,
+        item_id: str,
+        operation_key: str,
+    ) -> None:
+        try:
+            await navigation
+        except BudgetWaitingError:
+            if self._job_state_settled(job_id, TaskState.WAITING_BUDGET):
+                return
+            raise
+        except LoginPausedError:
+            if self._job_state_settled(job_id, TaskState.PAUSED_LOGIN):
+                return
+            raise
+        except RiskPausedError:
+            if self._job_state_settled(job_id, TaskState.PAUSED_RISK):
+                return
+            raise
+        except SafetyInputError:
+            current = self._jobs.get_job(job_id)
+            if current is not None and current.state is TaskState.CANCELLED:
+                return
+            raise
+        except ReservationUsedError:
+            if _refresh_cancelled_is_settled(self._connection, job_id, item_id, operation_key):
+                return
+            raise
+        except PlatformNavigationError:
+            if _refresh_failure_is_settled(self._connection, job_id, item_id, operation_key):
+                return
+            raise
+
     def _job_state_settled(self, job_id: str, expected: TaskState) -> bool:
         current = self._jobs.get_job(job_id)
         gate = self._connection.execute(
@@ -1127,6 +1383,8 @@ def _parse_profile_payload(
     expected_seller_id: str,
     source: str,
 ) -> tuple[ParsedSellerProfile | None, bool]:
+    if _authoritative_profile_mismatch(payload, expected_seller_id):
+        return None, True
     module_profile, module_mismatch = _parse_module_profile(
         payload,
         expected_seller_id=expected_seller_id,
@@ -1167,6 +1425,27 @@ def _parse_profile_payload(
         ),
         False,
     )
+
+
+def _authoritative_profile_mismatch(payload: object | None, expected_seller_id: str) -> bool:
+    root = _as_mapping(payload)
+    data = None if root is None else _as_mapping(root.get("data"))
+    module = None if data is None else _as_mapping(data.get("module"))
+    nodes = (
+        None if module is None else _as_mapping(module.get("base")),
+        None if data is None else _as_mapping(data.get("userDO")),
+        None if data is None else _as_mapping(data.get("user")),
+        None if data is None else _as_mapping(data.get("sellerDO")),
+        None if data is None else _as_mapping(data.get("seller")),
+        None if data is None else _as_mapping(data.get("profile")),
+    )
+    for node in nodes:
+        if node is None:
+            continue
+        identifiers, invalid_id = _profile_identifiers(node)
+        if invalid_id or any(identifier != expected_seller_id for identifier in identifiers):
+            return True
+    return False
 
 
 def _parse_module_profile(
@@ -1370,6 +1649,262 @@ def _prepare_seller_attempt(
     )
     if cursor.rowcount != pending:
         raise EnrichmentPersistenceError("卖家候选无法原子进入采集中状态。")
+
+
+def _prepare_refresh_attempt(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    job_id: str,
+    item_id: str,
+) -> None:
+    event = connection.execute(
+        "SELECT job_id, navigation_kind, outcome, reserved_at FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    candidate = connection.execute(
+        """
+        SELECT availability_requested, availability_status
+        FROM candidate_enrichment WHERE job_id = ? AND item_id = ?
+        """,
+        (job_id, item_id),
+    ).fetchone()
+    called = connection.execute(
+        """
+        SELECT 1 FROM shortlist_refresh_attempt attempt
+        JOIN budget_event old_event ON old_event.budget_event_id = attempt.budget_event_id
+        WHERE attempt.job_id = ? AND attempt.item_id = ?
+          AND old_event.platform_called_at IS NOT NULL
+        LIMIT 1
+        """,
+        (job_id, item_id),
+    ).fetchone()
+    if (
+        event is None
+        or str(event["job_id"]) != job_id
+        or str(event["navigation_kind"]) != NavigationKind.DETAIL.value
+        or str(event["outcome"]) != "reserved"
+        or candidate is None
+        or not bool(candidate["availability_requested"])
+        or str(candidate["availability_status"]) != "pending"
+        or called is not None
+    ):
+        raise EnrichmentStateError("在售刷新预算预留与短名单检查点不一致。")
+    attempt_number = int(
+        connection.execute(
+            """
+            SELECT COALESCE(max(attempt_number), 0) + 1
+            FROM shortlist_refresh_attempt WHERE job_id = ? AND item_id = ?
+            """,
+            (job_id, item_id),
+        ).fetchone()[0]
+    )
+    connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status, reserved_at
+        ) VALUES (?, ?, ?, ?, 'reserved', ?)
+        """,
+        (job_id, item_id, budget_event_id, attempt_number, str(event["reserved_at"])),
+    )
+    cursor = connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET availability_status = 'collecting', updated_at = ?
+        WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+          AND availability_status = 'pending'
+        """,
+        (str(event["reserved_at"]), job_id, item_id),
+    )
+    if cursor.rowcount != 1:
+        raise EnrichmentPersistenceError("在售刷新候选无法原子进入采集中状态。")
+
+
+def _commit_refresh_result(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    job: JobRecord,
+    item_id: str,
+    result: _RefreshCollectionResult,
+    observed_at: datetime,
+) -> None:
+    detail = result.detail
+    if detail is None:
+        _commit_refresh_failure(
+            connection,
+            budget_event_id=budget_event_id,
+            job=job,
+            item_id=item_id,
+            error_code=result.error_code or "refresh_parse_error",
+            observed_at=observed_at,
+        )
+        return
+    if detail.item_id != item_id:
+        raise EnrichmentPersistenceError("在售刷新解析结果身份与短名单候选不一致。")
+    event, attempt = _refresh_event_and_attempt(
+        connection,
+        budget_event_id=budget_event_id,
+        job_id=job.job_id,
+        item_id=item_id,
+    )
+    timestamp = _format_time(observed_at)
+    safe_details = {
+        "source": detail.source.value,
+        "availability_status": detail.availability_status.value,
+        "issues": list(detail.issues),
+    }
+    cursor = connection.execute(
+        """
+        UPDATE shortlist_refresh_attempt
+        SET status = 'succeeded', started_at = COALESCE(started_at, ?),
+            finished_at = ?, error_code = NULL, safe_details_json = ?
+        WHERE refresh_attempt_id = ? AND status = 'reserved'
+        """,
+        (
+            str(event["platform_called_at"] or event["reserved_at"]),
+            timestamp,
+            _canonical_json(safe_details),
+            int(attempt["refresh_attempt_id"]),
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise EnrichmentPersistenceError("在售刷新尝试状态已变化，禁止重复提交。")
+    snapshot = {
+        "source": detail.source.value,
+        "item_id": detail.item_id,
+        "availability_status": detail.availability_status.value,
+        "title": detail.title,
+        "price_cents": detail.price_cents,
+        "public_comments": list(detail.public_comments),
+        "issues": list(detail.issues),
+    }
+    connection.execute(
+        """
+        INSERT INTO shortlist_refresh_snapshot(
+            refresh_attempt_id, job_id, item_id, availability_status,
+            checked_at, title, price_cents, source, refresh_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            int(attempt["refresh_attempt_id"]),
+            job.job_id,
+            item_id,
+            detail.availability_status.value,
+            timestamp,
+            detail.title,
+            detail.price_cents,
+            detail.source.value,
+            _canonical_json(snapshot),
+        ),
+    )
+    candidate_cursor = connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET availability_status = 'succeeded', updated_at = ?
+        WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+          AND availability_status = 'collecting'
+        """,
+        (timestamp, job.job_id, item_id),
+    )
+    if candidate_cursor.rowcount != 1:
+        raise EnrichmentPersistenceError("在售刷新结果没有匹配的短名单候选。")
+    _bump_enrichment_job(connection, job, observed_at)
+
+
+def _commit_refresh_failure(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    job: JobRecord,
+    item_id: str,
+    error_code: str,
+    observed_at: datetime,
+) -> None:
+    event, attempt = _refresh_event_and_attempt(
+        connection,
+        budget_event_id=budget_event_id,
+        job_id=job.job_id,
+        item_id=item_id,
+    )
+    timestamp = _format_time(observed_at)
+    cursor = connection.execute(
+        """
+        UPDATE shortlist_refresh_attempt
+        SET status = 'permanent_failure', started_at = COALESCE(started_at, ?),
+            finished_at = ?, error_code = ?, safe_details_json = ?
+        WHERE refresh_attempt_id = ? AND status = 'reserved'
+        """,
+        (
+            str(event["platform_called_at"] or event["reserved_at"]),
+            timestamp,
+            error_code,
+            _canonical_json({"error_code": error_code}),
+            int(attempt["refresh_attempt_id"]),
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise EnrichmentPersistenceError("失败在售刷新尝试状态已变化。")
+    candidate_cursor = connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET availability_status = 'failed', updated_at = ?
+        WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+          AND availability_status = 'collecting'
+        """,
+        (timestamp, job.job_id, item_id),
+    )
+    if candidate_cursor.rowcount != 1:
+        raise EnrichmentPersistenceError("失败在售刷新没有匹配的短名单候选。")
+    _bump_enrichment_job(connection, job, observed_at, allow_cancelled=True)
+
+
+def _commit_refresh_cancelled(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    job_id: str,
+    item_id: str,
+    observed_at: datetime,
+) -> None:
+    event, attempt = _refresh_event_and_attempt(
+        connection,
+        budget_event_id=budget_event_id,
+        job_id=job_id,
+        item_id=item_id,
+    )
+    job = connection.execute(
+        "SELECT state, cancel_requested FROM research_job WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if job is None or str(job["state"]) != TaskState.CANCELLED.value or not bool(job["cancel_requested"]):
+        raise EnrichmentPersistenceError("在售刷新取消检查点缺少已取消任务。")
+    timestamp = _format_time(observed_at)
+    cursor = connection.execute(
+        """
+        UPDATE shortlist_refresh_attempt
+        SET status = 'cancelled', started_at = COALESCE(started_at, ?),
+            finished_at = ?, error_code = 'cancelled_during_platform_call',
+            safe_details_json = '{"error_code":"cancelled_during_platform_call"}'
+        WHERE refresh_attempt_id = ? AND status = 'reserved'
+        """,
+        (
+            str(event["platform_called_at"] or event["reserved_at"]),
+            timestamp,
+            int(attempt["refresh_attempt_id"]),
+        ),
+    )
+    if cursor.rowcount != 1:
+        raise EnrichmentPersistenceError("在售刷新取消尝试状态已变化。")
+    connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET availability_status = 'failed', updated_at = ?
+        WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+          AND availability_status IN ('pending', 'collecting')
+        """,
+        (timestamp, job_id, item_id),
+    )
 
 
 def _commit_seller_result(
@@ -1693,6 +2228,35 @@ def _seller_event_and_attempt(
     return event, attempt
 
 
+def _refresh_event_and_attempt(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    job_id: str,
+    item_id: str,
+) -> tuple[sqlite3.Row, sqlite3.Row]:
+    event = connection.execute(
+        "SELECT * FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    attempt = connection.execute(
+        "SELECT * FROM shortlist_refresh_attempt WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    if (
+        event is None
+        or attempt is None
+        or str(event["job_id"]) != job_id
+        or str(event["navigation_kind"]) != NavigationKind.DETAIL.value
+        or str(event["outcome"]) != "platform_called"
+        or str(attempt["job_id"]) != job_id
+        or str(attempt["item_id"]) != item_id
+        or str(attempt["status"]) != "reserved"
+    ):
+        raise EnrichmentPersistenceError("在售刷新尝试与已授权预算事件不一致。")
+    return event, attempt
+
+
 def _update_seller_candidates(
     connection: sqlite3.Connection,
     job_id: str,
@@ -1796,16 +2360,73 @@ def _seller_cancelled_is_settled(
     )
 
 
+def _refresh_failure_is_settled(
+    connection: sqlite3.Connection,
+    job_id: str,
+    item_id: str,
+    operation_key: str,
+) -> bool:
+    row = connection.execute(
+        """
+        SELECT attempt.status, enrichment.availability_status
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt
+          ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment enrichment
+          ON enrichment.job_id = attempt.job_id AND enrichment.item_id = attempt.item_id
+        WHERE event.reservation_id = ? AND attempt.job_id = ? AND attempt.item_id = ?
+        """,
+        (operation_key, job_id, item_id),
+    ).fetchone()
+    return bool(
+        row is not None and str(row["status"]) == "permanent_failure" and str(row["availability_status"]) == "failed"
+    )
+
+
+def _refresh_cancelled_is_settled(
+    connection: sqlite3.Connection,
+    job_id: str,
+    item_id: str,
+    operation_key: str,
+) -> bool:
+    row = connection.execute(
+        """
+        SELECT attempt.status, attempt.error_code
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt
+          ON attempt.budget_event_id = event.budget_event_id
+        WHERE event.reservation_id = ? AND attempt.job_id = ? AND attempt.item_id = ?
+        """,
+        (operation_key, job_id, item_id),
+    ).fetchone()
+    return bool(
+        row is not None
+        and str(row["status"]) == "cancelled"
+        and str(row["error_code"]) in {"cancelled_before_platform_call", "cancelled_during_platform_call"}
+    )
+
+
 def _load_shortlist_evidence(
     connection: sqlite3.Connection,
     job_id: str,
     item_ids: tuple[str, ...],
 ) -> dict[str, sqlite3.Row]:
+    if not item_ids:
+        return {}
+    try:
+        profile_record = ResearchRepository(connection).get_selection_profile(job_id)
+    except RepositoryError:
+        raise EnrichmentStateError("当前筛选档案无法通过完整性校验，不能提交短名单。") from None
+    if profile_record is None:
+        raise EnrichmentStateError("当前筛选档案缺失，不能提交短名单。")
     placeholders = ",".join("?" for _ in item_ids)
     rows = tuple(
         connection.execute(
             f"""
-            SELECT item.item_id, item.relevance, item.detail_status, detail.seller_id
+            SELECT item.item_id, item.relevance, item.detail_status,
+                   item.detail_selected, item.selection_evidence_json,
+                   item.detail_signals_json, detail.seller_id,
+                   detail.price_cents, detail.availability_status
             FROM research_item item
             JOIN item_detail detail
               ON detail.job_id = item.job_id AND detail.item_id = item.item_id
@@ -1817,12 +2438,44 @@ def _load_shortlist_evidence(
     evidence = {str(row["item_id"]): row for row in rows}
     if len(evidence) != len(item_ids):
         raise EnrichmentInputError("短名单包含跨任务、缺失详情或未知商品。")
-    if any(
-        str(row["relevance"]) not in _ELIGIBLE_RELEVANCE or str(row["detail_status"]) != "succeeded"
-        for row in evidence.values()
-    ):
-        raise EnrichmentInputError("短名单只能包含详情成功的相关或不确定商品。")
+    for row in evidence.values():
+        decision = evaluate_hard_eligibility(
+            profile=profile_record.profile,
+            profile_revision=profile_record.revision,
+            relevance=str(row["relevance"]),
+            detail_status=str(row["detail_status"]),
+            detail_selected=bool(row["detail_selected"]),
+            availability_status=str(row["availability_status"]),
+            price_cents=int(row["price_cents"]),
+            selection_evidence=_parse_shortlist_json_object(
+                row["selection_evidence_json"],
+                label="列表筛选证据",
+            ),
+            detail_signals=_parse_shortlist_json_object(
+                row["detail_signals_json"],
+                label="详情筛选信号",
+            ),
+        )
+        if not decision.evidence_valid:
+            raise EnrichmentStateError("短名单硬资格证据不完整或已过期，禁止继续补证据。")
+        if not decision.eligible:
+            raise EnrichmentInputError(f"短名单包含当前不符合硬资格的商品（{decision.reason}）。")
     return evidence
+
+
+def _parse_shortlist_json_object(value: object, *, label: str) -> dict[str, object]:
+    if not isinstance(value, str):
+        raise EnrichmentStateError(f"{label}不是 JSON 对象，不能提交短名单。")
+    try:
+        parsed = cast(object, json.loads(value))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise EnrichmentStateError(f"{label}不是有效 JSON，不能提交短名单。") from None
+    if not isinstance(parsed, dict):
+        raise EnrichmentStateError(f"{label}不是 JSON 对象，不能提交短名单。")
+    mapping = cast(dict[object, object], parsed)
+    if not all(isinstance(key, str) for key in mapping):
+        raise EnrichmentStateError(f"{label}不是 JSON 对象，不能提交短名单。")
+    return cast(dict[str, object], mapping)
 
 
 def _initial_image_status(connection: sqlite3.Connection, job_id: str, item_id: str) -> str:
@@ -1847,12 +2500,15 @@ def _shortlist_matches(
     rows: tuple[sqlite3.Row, ...],
     sellers: tuple[str, ...],
     images: tuple[str, ...],
+    availability: tuple[str, ...],
 ) -> bool:
     image_set = set(images)
+    availability_set = set(availability)
     return len(rows) == len(sellers) and all(
         str(row["item_id"]) == item_id
         and bool(row["seller_requested"])
         and bool(row["image_requested"]) == (item_id in image_set)
+        and bool(row["availability_requested"]) == (item_id in availability_set)
         for row, item_id in zip(rows, sellers, strict=True)
     )
 

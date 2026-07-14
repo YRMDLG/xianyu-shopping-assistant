@@ -93,7 +93,7 @@ def test_safety_defaults_and_host_allowlists_match_plan(tmp_path: Path) -> None:
         safety.detail.cooldown_seconds,
         safety.detail.two_hour_limit,
         safety.detail.daily_limit,
-    ) == (15, 30, 20, 600, 40, 120)
+    ) == (12, 24, 20, 300, 60, 180)
     assert (
         safety.seller.min_interval_seconds,
         safety.seller.max_interval_seconds,

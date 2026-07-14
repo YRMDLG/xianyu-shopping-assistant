@@ -112,6 +112,10 @@ class AssistantRuntime:
         self._worker_failure: BaseException | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._shutdown_completed = False
+        self._platform_closed = False
+        self._worker_connection_closed = False
+        self._service_connection_closed = False
         self._closed = False
 
     @property
@@ -180,7 +184,7 @@ class AssistantRuntime:
         try:
             await asyncio.shield(cleanup_task)
         except asyncio.CancelledError:
-            await cleanup_task
+            await _finish_cancelled_runtime_cleanup(cleanup_task)
             raise
 
     async def __aenter__(self) -> AssistantRuntime:
@@ -199,17 +203,45 @@ class AssistantRuntime:
             return
 
     async def _cleanup(self) -> None:
-        await self.service.begin_shutdown()
+        cleanup_error: BaseException | None = None
+        if not self._shutdown_completed:
+            await self.service.begin_shutdown()
+            self._shutdown_completed = True
         task = self._worker_task
         if task is not None:
             try:
                 await task
             except BaseException as error:
                 self._worker_failure = error
-        await self._platform.aclose()
-        self._worker_connection.close()
-        self.service.close()
-        self._closed = True
+        if not self._platform_closed:
+            try:
+                await self._platform.aclose()
+                self._platform_closed = True
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+        if not self._worker_connection_closed:
+            try:
+                self._worker_connection.close()
+                self._worker_connection_closed = True
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+        if not self._service_connection_closed:
+            with suppress(sqlite3.Error):
+                self._service_connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                # 其他 MCP 或只读观察者仍持有快照时保留 WAL，不能阻断连接关闭。
+            try:
+                self.service.close()
+                self._service_connection_closed = True
+            except BaseException as error:
+                if cleanup_error is None:
+                    cleanup_error = error
+        self._closed = self._platform_closed and self._worker_connection_closed and self._service_connection_closed
+        if cleanup_error is not None:
+            raise cleanup_error
+        if not self._closed:
+            raise RuntimeStateError("运行时清理未完成。")
 
 
 def create_runtime(
@@ -252,6 +284,7 @@ def create_runtime(
             platform,
             image_fetcher,
             ImageStore(runtime_config.paths.images_dir),
+            detail_platform=platform,
             clock=clock,
             login_available=login_available,
         )
@@ -274,6 +307,7 @@ def create_runtime(
             platform,
             image_fetcher,
             ImageStore(runtime_config.paths.images_dir),
+            detail_platform=platform,
             clock=clock,
             login_available=login_available,
         )
@@ -385,6 +419,15 @@ async def _finish_cancelled_maintenance(
             continue
     with suppress(RetentionCleanupCancelled):
         await cleanup_task
+
+
+async def _finish_cancelled_runtime_cleanup(cleanup_task: asyncio.Task[None]) -> None:
+    while not cleanup_task.done():
+        try:
+            await asyncio.wait({cleanup_task}, timeout=1.0)
+        except asyncio.CancelledError:
+            continue
+    cleanup_task.result()
 
 
 def _create_sessions(

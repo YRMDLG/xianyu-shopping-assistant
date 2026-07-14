@@ -13,10 +13,13 @@ from hashlib import sha256
 from typing import Final, cast
 from urllib.parse import parse_qs, urlsplit
 
+from xianyu_shopping_assistant.config import normalize_allowed_image_url
 from xianyu_shopping_assistant.models import StopReason, TaskState
 
 MAX_SEARCH_PAGES: Final = 200
 MAX_ITEMS_PER_PAGE: Final = 200
+_CONTENT_FINGERPRINT_VERSION: Final = 2
+_ITEM_SNAPSHOT_POLICY: Final = "identified_items_v1"
 _MAX_ITEM_ID_LENGTH: Final = 128
 _MAX_TITLE_LENGTH: Final = 1000
 _MAX_REGION_LENGTH: Final = 200
@@ -104,6 +107,8 @@ class ParsedSearchPage:
     def snapshot(self) -> dict[str, object]:
         """返回写入 search_page 的结构化证据。"""
         return {
+            "content_fingerprint_version": _CONTENT_FINGERPRINT_VERSION,
+            "item_snapshot_policy": _ITEM_SNAPSHOT_POLICY,
             "source": self.source.value,
             "raw_entries": list(self.raw_entries),
             "items": [
@@ -190,6 +195,13 @@ class SearchPageCommit:
     decision: PaginationDecision
 
 
+@dataclass(frozen=True, slots=True)
+class _StoredSearchPageIdentity:
+    fingerprint: str
+    ordered_items: tuple[tuple[str, int, int], ...]
+    complete_items: tuple[tuple[str, int], ...]
+
+
 def canonical_payload_fingerprint(payload: object) -> str:
     """对 JSON 兼容对象生成不受字典键顺序影响的稳定指纹。"""
     serialized = _canonical_json(payload)
@@ -219,7 +231,6 @@ def parse_search_page(
         source = SearchSource.NETWORK_RESPONSE
         raw_entries = _network_entries(network_data, fatal_issues)
         metadata = _network_metadata(network_data, dom, issues, fatal_issues)
-        selected_payload = network_payload
         item_parser = _parse_network_item
     else:
         source = SearchSource.DOM_FALLBACK
@@ -230,7 +241,6 @@ def parse_search_page(
         )
         raw_entries = _dom_entries(dom, fatal_issues)
         metadata = _dom_metadata(dom, fatal_issues)
-        selected_payload = dom_payload
         item_parser = _parse_dom_item
 
     raw_item_count = len(raw_entries)
@@ -277,10 +287,11 @@ def parse_search_page(
     page_number_evidence = _dom_page_number(dom, fatal_issues)
     if has_more is True and cursor_out is None and page_number_evidence is None:
         fatal_issues.append("cursorless_page_number_evidence_missing")
-    fingerprint = _payload_fingerprint_or_fallback(
-        selected_payload,
+    fingerprint = _search_page_content_fingerprint(
         source=source,
-        issues=fatal_issues,
+        raw_item_count=raw_item_count,
+        raw_entries_truncated=raw_entries_truncated,
+        items=parsed_items,
     )
     return ParsedSearchPage(
         source=source,
@@ -328,12 +339,16 @@ def advance_search_pagination(
 
     stop_reason: StopReason | None = None
     coverage_state = "collecting"
-    if not page.pagination_safe or cursor_chain_invalid or platform_count_invalid or terminal_count_invalid:
+    if cursor_chain_invalid:
         stop_reason = StopReason.PARSE_ERROR
         coverage_state = "partial"
         has_gaps = True
     elif repeated_page or repeated_cursor:
         stop_reason = StopReason.DUPLICATE_PAGE
+        coverage_state = "partial"
+        has_gaps = True
+    elif not page.pagination_safe or platform_count_invalid or terminal_count_invalid:
+        stop_reason = StopReason.PARSE_ERROR
         coverage_state = "partial"
         has_gaps = True
     elif page_count >= MAX_SEARCH_PAGES:
@@ -570,7 +585,7 @@ def restore_search_pagination_state(
     query = connection.execute(
         """
         SELECT state, coverage_state, page_count, raw_item_count,
-               unique_item_count, relevant_item_count
+               unique_item_count, relevant_item_count, stop_reason
         FROM query_variant WHERE query_id = ?
         """,
         (query_id,),
@@ -580,18 +595,47 @@ def restore_search_pagination_state(
     rows = tuple(
         connection.execute(
             """
-            SELECT page_number, cursor_in, cursor_out, content_fingerprint,
-                   raw_item_count, new_item_count, platform_item_count
+            SELECT page_id, query_id, page_number, cursor_in, cursor_out, content_fingerprint,
+                   raw_item_count, new_item_count, platform_item_count,
+                   source, parsed_snapshot_json
             FROM search_page WHERE query_id = ? ORDER BY page_number
             """,
             (query_id,),
         )
     )
     expected_page_count = int(query[2])
-    if len(rows) != expected_page_count or [int(row[0]) for row in rows] != list(range(1, expected_page_count + 1)):
+    if len(rows) != expected_page_count or [int(row["page_number"]) for row in rows] != list(
+        range(1, expected_page_count + 1)
+    ):
         raise SearchStateError("搜索页检查点存在页码孔洞。")
-    if sum(int(row[4]) for row in rows) != int(query[3]):
+    if sum(int(row["raw_item_count"]) for row in rows) != int(query[3]):
         raise SearchStateError("搜索页原始计数与关键词检查点不一致。")
+
+    stored_identities = tuple(_restore_stored_search_page_identity(connection, row) for row in rows)
+    seen_fingerprints: set[str] = set()
+    seen_cursors: set[str] = set()
+    duplicate_pages: list[int] = []
+    for row, identity in zip(rows, stored_identities, strict=True):
+        cursor_out = None if row["cursor_out"] is None else str(row["cursor_out"])
+        if identity.fingerprint in seen_fingerprints or (cursor_out is not None and cursor_out in seen_cursors):
+            duplicate_pages.append(int(row["page_number"]))
+        seen_fingerprints.add(identity.fingerprint)
+        if cursor_out is not None:
+            seen_cursors.add(cursor_out)
+
+    query_state = str(query[0])
+    coverage_state = str(query[1])
+    stop_reason = None if query[6] is None else str(query[6])
+    allows_terminal_duplicate = (
+        duplicate_pages == [expected_page_count]
+        and query_state == "partial"
+        and coverage_state == "partial"
+        and stop_reason == StopReason.DUPLICATE_PAGE.value
+    )
+    if duplicate_pages and not allows_terminal_duplicate:
+        raise SearchStateError("搜索历史包含与停止状态不一致的重复页或重复游标。")
+    if not duplicate_pages and stop_reason == StopReason.DUPLICATE_PAGE.value:
+        raise SearchStateError("重复页停止状态缺少最终页重复证据。")
 
     seen_item_ids = frozenset(
         str(row[0])
@@ -617,24 +661,23 @@ def restore_search_pagination_state(
     previous_cursor: str | None = None
     has_gaps = str(query[1]) == "partial"
     for row in rows:
-        cursor_in = None if row[1] is None else str(row[1])
+        cursor_in = None if row["cursor_in"] is None else str(row["cursor_in"])
         if cursor_in != previous_cursor:
             raise SearchStateError("搜索页游标链存在孔洞。")
-        previous_cursor = None if row[2] is None else str(row[2])
+        previous_cursor = None if row["cursor_out"] is None else str(row["cursor_out"])
 
     consecutive_no_new = 0
     for row in reversed(rows):
-        if int(row[5]) != 0:
+        if int(row["new_item_count"]) != 0:
             break
         consecutive_no_new += 1
-    platform_counts = [int(row[6]) for row in rows if row[6] is not None]
-    query_state = str(query[0])
+    platform_counts = [int(row["platform_item_count"]) for row in rows if row["platform_item_count"] is not None]
     return SearchPaginationState(
         page_count=expected_page_count,
         raw_item_count=int(query[3]),
         seen_item_ids=seen_item_ids,
-        seen_fingerprints=frozenset(str(row[3]) for row in rows),
-        seen_cursors=frozenset(str(row[2]) for row in rows if row[2] is not None),
+        seen_fingerprints=frozenset(seen_fingerprints),
+        seen_cursors=frozenset(seen_cursors),
         consecutive_pages_without_new_items=consecutive_no_new,
         platform_item_count=max(platform_counts, default=None),
         next_cursor=previous_cursor if query_state in {"pending", "collecting"} else None,
@@ -652,8 +695,9 @@ def restore_search_continuity_proofs(
     rows = tuple(
         connection.execute(
             """
-            SELECT page_number, cursor_in, cursor_out, content_fingerprint,
-                   platform_item_count, parsed_snapshot_json
+            SELECT page_id, query_id, page_number, cursor_in, cursor_out, content_fingerprint,
+                   raw_item_count, new_item_count, platform_item_count, source,
+                   parsed_snapshot_json
             FROM search_page WHERE query_id = ? ORDER BY page_number
             """,
             (query_id,),
@@ -664,13 +708,8 @@ def restore_search_continuity_proofs(
 
     proofs: list[SearchPageContinuityProof] = []
     for row in rows:
-        try:
-            decoded: object = json.loads(str(row["parsed_snapshot_json"]))
-        except (json.JSONDecodeError, TypeError, ValueError):
-            raise SearchStateError("搜索页连续性快照不是有效 JSON。") from None
-        if not isinstance(decoded, dict):
-            raise SearchStateError("搜索页连续性快照不是结构化对象。")
-        snapshot = cast(Mapping[str, object], decoded)
+        snapshot = _decode_stored_search_page_snapshot(row["parsed_snapshot_json"])
+        identity = _restore_stored_search_page_identity(connection, row, snapshot=snapshot)
         page_number = int(row["page_number"])
         cursor_in = None if row["cursor_in"] is None else str(row["cursor_in"])
         cursor_out = None if row["cursor_out"] is None else str(row["cursor_out"])
@@ -702,7 +741,7 @@ def restore_search_continuity_proofs(
                 page_number=page_number,
                 cursor_in=cursor_in,
                 cursor_out=cursor_out,
-                content_fingerprint=str(row["content_fingerprint"]),
+                content_fingerprint=identity.fingerprint,
                 page_number_evidence=page_number_evidence,
                 has_more=raw_has_more,
                 platform_item_count=stored_platform_count,
@@ -1035,10 +1074,10 @@ def _build_item(
         f"item_{raw_position}_region_invalid",
         issues,
     )
-    normalized_thumbnail = _optional_item_text(
+    normalized_thumbnail = _optional_thumbnail_url(
         thumbnail_url,
-        _MAX_URL_LENGTH,
         f"item_{raw_position}_thumbnail_invalid",
+        f"item_{raw_position}_thumbnail_unsafe",
         issues,
     )
     snapshot = _normalize_json_value(raw_item)
@@ -1092,31 +1131,30 @@ def _persist_search_item(
         """,
         (item.item_id, observed_at, observed_at),
     )
-    if item.title is not None and item.price_cents is not None:
-        connection.execute(
-            """
-            INSERT INTO item_snapshot(
-                job_id, query_id, page_id, item_id, captured_at, list_position,
-                title, price_cents, original_price_cents, region, thumbnail_url,
-                content_hash, list_snapshot_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                query_id,
-                page_id,
-                item.item_id,
-                observed_at,
-                item.raw_position,
-                item.title,
-                item.price_cents,
-                item.original_price_cents,
-                item.region,
-                item.thumbnail_url,
-                item.content_hash,
-                _canonical_json(item.list_snapshot),
-            ),
-        )
+    connection.execute(
+        """
+        INSERT INTO item_snapshot(
+            job_id, query_id, page_id, item_id, captured_at, list_position,
+            title, price_cents, original_price_cents, region, thumbnail_url,
+            content_hash, list_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            query_id,
+            page_id,
+            item.item_id,
+            observed_at,
+            item.raw_position,
+            item.title,
+            item.price_cents,
+            item.original_price_cents,
+            item.region,
+            item.thumbnail_url,
+            item.content_hash,
+            _canonical_json(item.list_snapshot),
+        ),
+    )
     connection.execute(
         """
         INSERT INTO query_item(
@@ -1213,6 +1251,22 @@ def _optional_item_text(
     if normalized is None:
         issues.append(issue)
     return normalized
+
+
+def _optional_thumbnail_url(
+    field: tuple[object, bool],
+    invalid_issue: str,
+    unsafe_issue: str,
+    issues: list[str],
+) -> str | None:
+    normalized = _optional_item_text(field, _MAX_URL_LENGTH, invalid_issue, issues)
+    if normalized is None:
+        return None
+    safe_url = normalize_allowed_image_url(normalized)
+    if safe_url is None:
+        issues.append(unsafe_issue)
+        return None
+    return safe_url
 
 
 def _item_identifier(value: object) -> str | None:
@@ -1422,17 +1476,234 @@ def _normalize_json_value(value: object) -> object:
     raise SearchParseError("搜索数据包含不支持的对象类型。")
 
 
-def _payload_fingerprint_or_fallback(
-    payload: object,
+def _search_page_content_fingerprint(
     *,
     source: SearchSource,
-    issues: list[str],
+    raw_item_count: int,
+    raw_entries_truncated: bool,
+    items: Sequence[ParsedSearchItem],
 ) -> str:
+    """只绑定稳定分页身份，排除每次请求都会变化的平台遥测字段。"""
+    return _search_page_identity_fingerprint(
+        source=source,
+        raw_item_count=raw_item_count,
+        raw_entries_truncated=raw_entries_truncated,
+        ordered_items=tuple((item.item_id, item.first_position) for item in items),
+    )
+
+
+def _search_page_identity_fingerprint(
+    *,
+    source: SearchSource,
+    raw_item_count: int,
+    raw_entries_truncated: bool,
+    ordered_items: Sequence[tuple[str, int]],
+) -> str:
+    return canonical_payload_fingerprint(
+        {
+            "source": source.value,
+            "raw_item_count": raw_item_count,
+            "raw_entries_truncated": raw_entries_truncated,
+            "ordered_items": [
+                {
+                    "item_id": item_id,
+                    "first_position": first_position,
+                }
+                for item_id, first_position in ordered_items
+            ],
+        }
+    )
+
+
+def _decode_stored_search_page_snapshot(raw_snapshot: object) -> Mapping[str, object]:
     try:
-        return canonical_payload_fingerprint(payload)
+        decoded: object = json.loads(str(raw_snapshot))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise SearchStateError("搜索页连续性快照不是有效 JSON。") from None
+    if not isinstance(decoded, dict):
+        raise SearchStateError("搜索页连续性快照不是结构化对象。")
+    return cast(Mapping[str, object], decoded)
+
+
+def _restore_stored_search_page_identity(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    snapshot: Mapping[str, object] | None = None,
+) -> _StoredSearchPageIdentity:
+    if snapshot is None:
+        snapshot = _decode_stored_search_page_snapshot(row["parsed_snapshot_json"])
+
+    has_version = "content_fingerprint_version" in snapshot
+    if has_version:
+        fingerprint_version = snapshot["content_fingerprint_version"]
+        if type(fingerprint_version) is not int or fingerprint_version != _CONTENT_FINGERPRINT_VERSION:
+            raise SearchStateError("搜索页连续性快照包含不支持的内容指纹版本。")
+
+    raw_source = snapshot.get("source")
+    if not isinstance(raw_source, str):
+        raise SearchStateError("搜索页连续性快照包含无效来源。")
+    try:
+        source = SearchSource(raw_source)
+    except ValueError:
+        raise SearchStateError("搜索页连续性快照包含无效来源。") from None
+    stored_source = row["source"]
+    if not isinstance(stored_source, str) or source.value != stored_source:
+        raise SearchStateError("搜索页连续性快照与已提交来源不一致。")
+
+    expected_raw_item_count = int(row["raw_item_count"])
+    raw_item_count = snapshot.get("raw_item_count")
+    if type(raw_item_count) is not int or raw_item_count < 0 or raw_item_count != expected_raw_item_count:
+        raise SearchStateError("搜索页连续性快照与已提交原始计数不一致。")
+    raw_entries_truncated = snapshot.get("raw_entries_truncated")
+    if type(raw_entries_truncated) is not bool or raw_entries_truncated is not (raw_item_count > MAX_ITEMS_PER_PAGE):
+        raise SearchStateError("搜索页连续性快照包含无效截断状态。")
+
+    raw_entries = snapshot.get("raw_entries")
+    expected_entry_count = min(raw_item_count, MAX_ITEMS_PER_PAGE)
+    if not isinstance(raw_entries, list):
+        raise SearchStateError("搜索页连续性快照与原始条目数量不一致。")
+    stored_raw_entries = cast(list[object], raw_entries)
+    if len(stored_raw_entries) != expected_entry_count:
+        raise SearchStateError("搜索页连续性快照与原始条目数量不一致。")
+    item_parser = _parse_network_item if source is SearchSource.NETWORK_RESPONSE else _parse_dom_item
+    reconstructed_items: list[ParsedSearchItem] = []
+    seen_on_page: dict[str, int] = {}
+    try:
+        for position, raw_entry in enumerate(stored_raw_entries, start=1):
+            item, _ = item_parser(raw_entry, position)
+            if item is None:
+                continue
+            existing_index = seen_on_page.get(item.item_id)
+            if existing_index is not None:
+                existing = reconstructed_items[existing_index]
+                if _item_completeness(item) > _item_completeness(existing):
+                    reconstructed_items[existing_index] = replace(
+                        item,
+                        first_position=existing.first_position,
+                    )
+                continue
+            seen_on_page[item.item_id] = len(reconstructed_items)
+            reconstructed_items.append(item)
     except SearchParseError:
-        issues.append("payload_fingerprint_invalid")
-        return canonical_payload_fingerprint({"source": source.value, "invalid_payload": True})
+        raise SearchStateError("搜索页连续性快照无法重建商品身份。") from None
+
+    raw_items = snapshot.get("items")
+    if not isinstance(raw_items, list):
+        raise SearchStateError("搜索页连续性快照缺少有序商品身份。")
+
+    snapshot_items: list[tuple[str, int, int]] = []
+    seen_item_ids: set[str] = set()
+    for raw_item in cast(list[object], raw_items):
+        item = _as_mapping(raw_item)
+        item_id = None if item is None else _item_identifier(item.get("item_id"))
+        first_position = None if item is None else item.get("first_position")
+        raw_position = None if item is None else item.get("raw_position")
+        if (
+            item_id is None
+            or item_id in seen_item_ids
+            or type(first_position) is not int
+            or type(raw_position) is not int
+            or not 1 <= first_position <= raw_position <= expected_entry_count
+        ):
+            raise SearchStateError("搜索页连续性快照包含无效有序商品身份。")
+        seen_item_ids.add(item_id)
+        snapshot_items.append((item_id, first_position, raw_position))
+
+    ordered_items = tuple((item.item_id, item.first_position, item.raw_position) for item in reconstructed_items)
+    if tuple(snapshot_items) != ordered_items:
+        raise SearchStateError("搜索页连续性快照与原始条目的有序商品身份不一致。")
+
+    fingerprint = _search_page_identity_fingerprint(
+        source=source,
+        raw_item_count=raw_item_count,
+        raw_entries_truncated=raw_entries_truncated,
+        ordered_items=tuple((item_id, first_position) for item_id, first_position, _ in ordered_items),
+    )
+    if has_version and row["content_fingerprint"] != fingerprint:
+        raise SearchStateError("搜索页内容指纹与 v2 连续性快照不一致。")
+
+    page_id = int(row["page_id"])
+    query_id = int(row["query_id"])
+    item_snapshot_policy = snapshot.get("item_snapshot_policy")
+    if item_snapshot_policy is not None and item_snapshot_policy != _ITEM_SNAPSHOT_POLICY:
+        raise SearchStateError("搜索页连续性快照包含不支持的商品快照策略。")
+    complete_items = tuple(
+        sorted(
+            (
+                (item.item_id, item.raw_position)
+                for item in reconstructed_items
+                if item.title is not None and item.price_cents is not None
+            ),
+            key=lambda item: (item[1], item[0]),
+        )
+    )
+    expected_snapshot_items = (
+        tuple((item.item_id, item.raw_position) for item in reconstructed_items)
+        if item_snapshot_policy == _ITEM_SNAPSHOT_POLICY
+        else complete_items
+    )
+    stored_snapshot_items = tuple(
+        (str(item_row["item_id"]), int(item_row["list_position"]))
+        for item_row in connection.execute(
+            """
+            SELECT item_id, list_position
+            FROM item_snapshot
+            WHERE page_id = ? AND query_id = ?
+            ORDER BY list_position, item_id
+            """,
+            (page_id, query_id),
+        )
+    )
+    if stored_snapshot_items != expected_snapshot_items:
+        raise SearchStateError("搜索页连续性快照与商品快照集合不一致。")
+
+    query_items = {
+        str(item_row["item_id"]): (int(item_row["first_page_id"]), int(item_row["first_position"]))
+        for item_row in connection.execute(
+            """
+            SELECT item_id, first_page_id, first_position
+            FROM query_item
+            WHERE query_id = ?
+            """,
+            (query_id,),
+        )
+    }
+    if any(item_id not in query_items for item_id, _, _ in ordered_items):
+        raise SearchStateError("搜索页连续性快照存在缺失的关键词商品关联。")
+
+    current_page_items = tuple(
+        sorted(
+            (
+                (item_id, first_position)
+                for item_id, first_position, _ in ordered_items
+                if query_items[item_id][0] == page_id
+            ),
+            key=lambda item: (item[1], item[0]),
+        )
+    )
+    stored_current_page_items = tuple(
+        sorted(
+            (
+                (item_id, first_position)
+                for item_id, (first_page_id, first_position) in query_items.items()
+                if first_page_id == page_id
+            ),
+            key=lambda item: (item[1], item[0]),
+        )
+    )
+    if current_page_items != stored_current_page_items:
+        raise SearchStateError("搜索页连续性快照与当前页首次商品关联不一致。")
+    if any(query_items[item_id][1] != first_position for item_id, first_position in current_page_items):
+        raise SearchStateError("搜索页连续性快照与当前页首次商品位置不一致。")
+    if len(current_page_items) != int(row["new_item_count"]):
+        raise SearchStateError("搜索页当前页首次商品数与已提交计数不一致。")
+
+    return _StoredSearchPageIdentity(
+        fingerprint=fingerprint,
+        ordered_items=ordered_items,
+        complete_items=complete_items,
+    )
 
 
 def _merge_platform_count(current: int | None, incoming: int | None) -> int | None:

@@ -26,6 +26,7 @@ import xianyu_shopping_assistant.platform as platform_module
 import xianyu_shopping_assistant.session as session_module
 from xianyu_shopping_assistant.config import AppConfig, load_config
 from xianyu_shopping_assistant.details import parse_item_detail
+from xianyu_shopping_assistant.doctor import diagnose_database
 from xianyu_shopping_assistant.enrichment import (
     ImageFetchCapture,
     parse_seller_profile,
@@ -41,6 +42,7 @@ from xianyu_shopping_assistant.repository import ResearchRepository
 from xianyu_shopping_assistant.runtime import (
     AssistantRuntime,
     RuntimeDependencies,
+    RuntimePlatform,
     RuntimeWorkerError,
     create_runtime,
 )
@@ -437,6 +439,26 @@ class RecordingConnectionFactory:
         return connection
 
 
+class FailOnceClosePlatform:
+    def __init__(self) -> None:
+        self.close_calls = 0
+        self.closed = False
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+        if self.close_calls == 1:
+            raise RuntimeError("首次关闭失败。")
+        self.closed = True
+
+
+class TrackingClosePlatform:
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
 @dataclass(slots=True)
 class MutableClock:
     value: datetime
@@ -469,6 +491,7 @@ def _paginated_network_search_payload(
     *,
     has_more: bool,
     next_cursor: str | None,
+    telemetry_token: str | None = None,
 ) -> dict[str, object]:
     payload = _network_search_payload(item_id)
     data = cast(dict[str, object], payload["data"])
@@ -478,6 +501,17 @@ def _paginated_network_search_payload(
         data.pop("nextCursor", None)
     else:
         data["nextCursor"] = next_cursor
+    if telemetry_token is not None:
+        payload["traceId"] = f"trace-{telemetry_token}"
+        item = cast(list[dict[str, object]], data["resultList"])[0]
+        item["clickParam"] = {
+            "args": {
+                "search_id": telemetry_token,
+                "rn": f"rn-{telemetry_token}",
+                "spm": f"spm-{telemetry_token}",
+            }
+        }
+        item["targetUrl"] = f"https://www.goofish.com/item?id={item_id}&track={telemetry_token}"
     return payload
 
 
@@ -1215,6 +1249,7 @@ async def test_rebuilt_platform_restores_committed_page_before_fetching_second_p
                     "page-1-item",
                     has_more=True,
                     next_cursor="cursor-2",
+                    telemetry_token="first-session",
                 ),
             ),
         ),
@@ -1241,6 +1276,7 @@ async def test_rebuilt_platform_restores_committed_page_before_fetching_second_p
                     "page-1-item",
                     has_more=True,
                     next_cursor="cursor-2",
+                    telemetry_token="recovered-session",
                 ),
                 request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
             ),
@@ -1284,6 +1320,9 @@ async def test_rebuilt_platform_restores_committed_page_before_fetching_second_p
         cursor_in=proof.cursor_in,
     )
     validate_search_continuity_page(recovered_page, proof)
+
+    assert parsed_first.raw_entries != recovered_page.raw_entries
+    assert parsed_first.fingerprint == recovered_page.fingerprint
 
     second = await restarted_platform.fetch_search_page(
         keyword=ORIGINAL_KEYWORD,
@@ -1447,6 +1486,77 @@ async def test_detail_and_seller_keep_matching_post_response_when_later_decoys_s
 
 
 @pytest.mark.asyncio
+async def test_detail_accepts_authoritative_item_with_unrelated_recommendation_ids() -> None:
+    payload = _network_detail_payload("item-a")
+    data = cast(dict[str, object], payload["data"])
+    data["recommendations"] = [
+        {"itemId": "recommended-b"},
+        {"item_id": "recommended-c"},
+    ]
+    page = ScriptedPage(
+        final_url=DETAIL_PAGE_URL,
+        responses=(ResponseScript(DETAIL_API_URL, payload=payload),),
+        dom_payload=_dom_detail_payload("wrong-dom-item"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,))))
+
+    capture = await platform.fetch_item_detail(item_id="item-a")
+
+    assert capture.value.network_payload == payload
+    assert page.emitted_responses[0].body_calls == 1
+
+
+def test_authoritative_detail_identity_rejects_decoy_match_and_conflicts() -> None:
+    matches = cast(
+        Callable[[object, str], bool],
+        platform_module.__dict__["_detail_payload_matches_identifier"],
+    )
+    wrong_primary = _network_detail_payload("item-b")
+    cast(dict[str, object], wrong_primary["data"])["recommendations"] = [{"itemId": "item-a"}]
+    conflicting_primary = _network_detail_payload("item-a")
+    cast(dict[str, object], conflicting_primary["data"])["item"] = {"itemId": "item-b"}
+
+    assert matches(wrong_primary, "item-a") is False
+    assert matches(conflicting_primary, "item-a") is False
+    assert matches({"data": {"recommendations": [{"itemId": "item-a"}]}}, "item-a") is False
+
+
+def test_authoritative_seller_identity_ignores_unrelated_items_but_rejects_profile_conflicts() -> None:
+    matches = cast(
+        Callable[[object, str], bool],
+        platform_module.__dict__["_seller_payload_matches_identifier"],
+    )
+    payload = _network_seller_payload("seller-a")
+    cast(dict[str, object], payload["data"])["recommendations"] = [{"sellerId": "seller-b"}]
+    conflicting = _network_seller_payload("seller-a")
+    cast(dict[str, object], conflicting["data"])["userDO"] = {"userId": "seller-b"}
+
+    assert matches(payload, "seller-a") is True
+    assert matches(conflicting, "seller-a") is False
+    assert matches({"data": {"module": {"base": {"nick": "卖家"}}}}, "seller-a") is True
+    assert matches({"data": {"module": {"base": {}}}}, "seller-a") is False
+    assert matches({"data": {}}, "seller-a") is False
+
+
+@pytest.mark.asyncio
+async def test_seller_empty_response_does_not_shadow_later_authoritative_profile() -> None:
+    page = ScriptedPage(
+        final_url=SELLER_PAGE_URL,
+        responses=(
+            ResponseScript(SELLER_API_URL, payload={"data": {}}),
+            ResponseScript(SELLER_API_URL, payload=_network_seller_payload("seller-a")),
+        ),
+        dom_payload=_dom_seller_payload("wrong-seller"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,))))
+
+    capture = await platform.fetch_seller_profile("seller-a")
+
+    assert capture.value.network_payload == _network_seller_payload("seller-a")
+    assert [response.body_calls for response in page.emitted_responses] == [1, 1]
+
+
+@pytest.mark.asyncio
 async def test_search_detail_and_seller_use_structured_dom_fallback_without_matching_network() -> None:
     pages = (
         ScriptedPage(final_url=SEARCH_PAGE_URL, dom_payload=_dom_search_payload()),
@@ -1499,6 +1609,38 @@ async def test_detail_and_seller_dom_fallback_require_independent_identity_sourc
     assert "data-seller-id" in seller_script
     assert "application/ld+json" in detail_script
     assert "application/ld+json" in seller_script
+    assert "root.querySelectorAll('[data-item-id]" not in detail_script
+    assert "root.querySelectorAll(" not in seller_script
+    assert "expectedItemId" in detail_script
+    assert "expectedSellerId" in seller_script
+    assert "value?.data?.itemDO" in detail_script
+    assert "value?.data?.module?.base" in seller_script
+    assert "const primaryIds = new Set()" in detail_script
+    assert "const primaryIds = new Set()" in seller_script
+    assert "if (identityIds.size === 0)" in detail_script
+    assert "if (identityIds.size === 0)" in seller_script
+    assert "searchParams.getAll('id')" in detail_script
+    assert "searchParams.getAll('userId')" in seller_script
+    assert detail_page.evaluate_calls[0][1] == ({"expectedItemId": "item-a"},)
+    assert seller_page.evaluate_calls[0][1] == ({"expectedSellerId": "seller-a"},)
+
+
+def test_dom_capture_bounds_visible_list_summary_and_scopes_detail_images_to_gallery() -> None:
+    search_script = cast(str, platform_module.__dict__["_SEARCH_DOM_SCRIPT"])
+    detail_script = cast(str, platform_module.__dict__["_DETAIL_DOM_SCRIPT"])
+
+    assert "briefNode?.innerText" in search_script
+    assert "description:" in search_script
+    assert "Array.from(clean(value)).slice(0, maxLength).join('')" in search_script
+    assert "bounded(briefNode?.innerText, 300)" in search_script
+
+    assert "const gallerySelectors = [" in detail_script
+    assert "galleryRoot.querySelectorAll('img[src], img[data-src]')" in detail_script
+    assert "root.querySelectorAll('img[src]')" not in detail_script
+    assert '[class*="avatar"]' in detail_script
+    assert '[class*="recommend"]' in detail_script
+    assert "new Set(imageNodes" in detail_script
+    assert ".slice(0, 30)" in detail_script
 
 
 @pytest.mark.asyncio
@@ -1955,6 +2097,25 @@ async def test_default_runtime_advances_mcp_job_across_independent_connections_w
 
 
 @pytest.mark.asyncio
+async def test_runtime_wires_detail_platform_into_both_enrichers(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    runtime = create_runtime(
+        config,
+        dependencies=_runtime_dependencies(ScriptedPageSession(()), RecordingConnectionFactory()),
+    )
+    try:
+        platform = runtime.__dict__["_platform"]
+        service_enricher = runtime.service.__dict__["_enrichment_submitter"]
+        pipeline = runtime.__dict__["_worker"].__dict__["_step_runner"]
+        worker_enricher = pipeline.__dict__["_enricher"]
+
+        assert service_enricher.__dict__["_detail_platform"] is platform
+        assert worker_enricher.__dict__["_detail_platform"] is platform
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_start_and_jobs_keep_one_worker_one_platform_call_and_no_double_budget(
     tmp_path: Path,
 ) -> None:
@@ -2026,3 +2187,189 @@ async def test_idle_runtime_stop_is_idempotent_and_closes_connections_lease_and_
     finally:
         await runtime.stop()
         observer.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_runtime_stop_checkpoints_wal_for_readonly_doctor(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    runtime = create_runtime(
+        config,
+        dependencies=_runtime_dependencies(ScriptedPageSession(()), RecordingConnectionFactory()),
+    )
+
+    await runtime.start()
+    await runtime.service.registry.invoke("xianyu_get_status", {})
+    await runtime.stop()
+
+    wal_path = config.paths.database_path.with_name(f"{config.paths.database_path.name}-wal")
+    assert not wal_path.exists() or wal_path.stat().st_size == 0
+    diagnosis = diagnose_database(config.paths.database_path)
+    assert diagnosis.active_operation is False
+    assert diagnosis.inflight_budget_count == 0
+
+
+@pytest.mark.asyncio
+async def test_runtime_stop_preserves_active_reader_when_wal_checkpoint_is_busy(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    runtime = create_runtime(
+        config,
+        dependencies=_runtime_dependencies(ScriptedPageSession(()), RecordingConnectionFactory()),
+    )
+    observer = initialize_database(config.paths.database_path)
+    observer.execute("BEGIN")
+    assert observer.execute("SELECT count(*) FROM worker_lease").fetchone()[0] == 0
+
+    await runtime.start()
+    await asyncio.sleep(0.05)
+    await runtime.stop()
+
+    wal_path = config.paths.database_path.with_name(f"{config.paths.database_path.name}-wal")
+    assert observer.execute("SELECT count(*) FROM worker_lease").fetchone()[0] == 0
+    assert wal_path.is_file() and wal_path.stat().st_size > 0
+    observer.execute("ROLLBACK")
+    observer.close()
+
+    assert not wal_path.exists() or wal_path.stat().st_size == 0
+    assert diagnose_database(config.paths.database_path).active_operation is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_stop_retries_platform_close_after_database_cleanup(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    platform = FailOnceClosePlatform()
+    connections = RecordingConnectionFactory()
+    runtime = create_runtime(
+        config,
+        dependencies=RuntimeDependencies(
+            page_session=cast(PageSession, ScriptedPageSession(())),
+            platform=cast(RuntimePlatform, platform),
+            image_fetcher=NoNetworkImageFetcher(),
+            connection_factory=connections,
+            clock=MutableClock(NOW),
+            poll_interval_seconds=0.001,
+        ),
+    )
+
+    await runtime.start()
+    with pytest.raises(RuntimeError, match="首次关闭失败"):
+        await runtime.stop()
+
+    assert platform.close_calls == 1
+    assert platform.closed is False
+    for connection in connections.connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+    await runtime.stop()
+    await runtime.stop()
+
+    assert platform.close_calls == 2
+    assert platform.closed is True
+    assert runtime.is_running is False
+
+
+@pytest.mark.asyncio
+async def test_runtime_retries_shutdown_before_closing_active_resources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    platform = TrackingClosePlatform()
+    connections = RecordingConnectionFactory()
+    runtime = create_runtime(
+        config,
+        dependencies=RuntimeDependencies(
+            page_session=cast(PageSession, ScriptedPageSession(())),
+            platform=cast(RuntimePlatform, platform),
+            image_fetcher=NoNetworkImageFetcher(),
+            connection_factory=connections,
+            clock=MutableClock(NOW),
+            poll_interval_seconds=0.001,
+        ),
+    )
+    original_begin_shutdown = runtime.service.begin_shutdown
+    shutdown_calls = 0
+
+    async def fail_once_before_shutdown() -> None:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        if shutdown_calls == 1:
+            raise RuntimeError("服务排空首次失败。")
+        await original_begin_shutdown()
+
+    monkeypatch.setattr(runtime.service, "begin_shutdown", fail_once_before_shutdown)
+    await runtime.start()
+
+    with pytest.raises(RuntimeError, match="服务排空首次失败"):
+        await runtime.stop()
+
+    assert platform.close_calls == 0
+    assert shutdown_calls == 1
+    assert all(connection.execute("SELECT 1").fetchone()[0] == 1 for connection in connections.connections)
+    status = await runtime.service.registry.invoke("xianyu_get_status", {})
+    assert isinstance(status, dict)
+
+    await runtime.stop()
+    await runtime.stop()
+
+    assert shutdown_calls == 2
+    assert platform.close_calls == 1
+    for connection in connections.connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+
+@pytest.mark.asyncio
+async def test_repeated_stop_cancellation_cannot_cancel_shared_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    platform = TrackingClosePlatform()
+    connections = RecordingConnectionFactory()
+    runtime = create_runtime(
+        config,
+        dependencies=RuntimeDependencies(
+            page_session=cast(PageSession, ScriptedPageSession(())),
+            platform=cast(RuntimePlatform, platform),
+            image_fetcher=NoNetworkImageFetcher(),
+            connection_factory=connections,
+            clock=MutableClock(NOW),
+            poll_interval_seconds=0.001,
+        ),
+    )
+    original_begin_shutdown = runtime.service.begin_shutdown
+    shutdown_started = asyncio.Event()
+    release_shutdown = asyncio.Event()
+
+    async def blocked_shutdown() -> None:
+        shutdown_started.set()
+        await release_shutdown.wait()
+        await original_begin_shutdown()
+
+    monkeypatch.setattr(runtime.service, "begin_shutdown", blocked_shutdown)
+    await runtime.start()
+    cancelled_stop = asyncio.create_task(runtime.stop())
+    await shutdown_started.wait()
+    concurrent_stop = asyncio.create_task(runtime.stop())
+    await asyncio.sleep(0)
+
+    cancelled_stop.cancel()
+    await asyncio.sleep(0)
+    cancelled_stop.cancel()
+    await asyncio.sleep(0)
+
+    assert cancelled_stop.done() is False
+    assert concurrent_stop.done() is False
+    assert platform.close_calls == 0
+    assert all(connection.execute("SELECT 1").fetchone()[0] == 1 for connection in connections.connections)
+
+    release_shutdown.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_stop
+    await concurrent_stop
+
+    assert platform.close_calls == 1
+    for connection in connections.connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")

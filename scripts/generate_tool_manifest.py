@@ -63,12 +63,7 @@ def _render_manifest(spec: dict[str, object]) -> bytes:
             {
                 "name": name,
                 "description": description,
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": schema["properties"],
-                    "required": schema["required"],
-                },
+                "inputSchema": schema,
                 "x-openapi": {"path": path, "method": method},
             }
         )
@@ -105,10 +100,10 @@ def _request_schema(operation: dict[str, object], *, name: str) -> dict[str, obj
     if any(not isinstance(field, str) or field not in properties for field in required_values):
         raise ValueError(f"工具 {name} 的必填字段无效。")
     _assert_no_reference(schema, name=name)
-    return {
-        "properties": properties,
-        "required": sorted(cast(list[str], required_values)),
-    }
+    normalized = dict(schema)
+    normalized["properties"] = properties
+    normalized["required"] = sorted(cast(list[str], required_values))
+    return normalized
 
 
 def _string_mapping(value: object, label: str) -> dict[str, object]:

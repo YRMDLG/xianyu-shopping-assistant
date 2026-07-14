@@ -244,6 +244,81 @@ function Assert-NoReparseTree {
     }
 }
 
+function Assert-PluginBundle {
+    param([Parameter(Mandatory = $true)][string]$PluginRoot)
+
+    Assert-NoReparseTree -Path $PluginRoot -Label "插件目录"
+    $manifestPath = Join-Path $PluginRoot ".codex-plugin\plugin.json"
+    $mcpPath = Join-Path $PluginRoot ".mcp.json"
+    $skillPath = Join-Path $PluginRoot "skills\xianyu-buying-assistant\SKILL.md"
+    foreach ($requiredPath in ($manifestPath, $mcpPath, $skillPath)) {
+        if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
+            throw "插件缺少必要文件：$requiredPath"
+        }
+    }
+
+    try {
+        $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $manifestPath | ConvertFrom-Json
+        $mcp = Get-Content -Raw -Encoding UTF8 -LiteralPath $mcpPath | ConvertFrom-Json
+    }
+    catch {
+        throw "插件 JSON 无法解析：$($_.Exception.Message)"
+    }
+    $rootProperties = @($mcp.PSObject.Properties.Name)
+    if ($mcp -isnot [System.Management.Automation.PSCustomObject] -or
+        $rootProperties.Count -ne 1 -or
+        -not ($rootProperties -ccontains "mcpServers") -or
+        $mcp.mcpServers -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "插件 MCP 配置根只能包含唯一 mcpServers 对象。"
+    }
+    $serverNames = @($mcp.mcpServers.PSObject.Properties.Name)
+    if ($serverNames.Count -ne 1 -or -not ($serverNames -ccontains $PluginName)) {
+        throw "插件 MCP 配置只能声明唯一只读服务。"
+    }
+    if ([string]$manifest.name -ne $PluginName) {
+        throw "插件清单名称与目录不一致。"
+    }
+    if (-not $manifest.version -or -not $manifest.interface -or -not $manifest.interface.displayName) {
+        throw "插件清单缺少版本或 interface.displayName。"
+    }
+    if (-not $mcp.mcpServers -or -not $mcp.mcpServers.$PluginName) {
+        throw "插件 MCP 配置缺少只读服务声明。"
+    }
+    $mcpServer = $mcp.mcpServers.$PluginName
+    $serverProperties = @($mcpServer.PSObject.Properties.Name)
+    $expectedServerProperties = @("command", "args", "cwd")
+    if ($mcpServer -isnot [System.Management.Automation.PSCustomObject] -or
+        $serverProperties.Count -ne $expectedServerProperties.Count -or
+        @($expectedServerProperties | Where-Object { -not ($serverProperties -ccontains $_) }).Count -ne 0) {
+        throw "插件 MCP 服务只能包含 command、args 和 cwd。"
+    }
+    $mcpArguments = @($mcpServer.args)
+    $expectedMcpArguments = @(
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "./scripts/start-mcp.ps1"
+    )
+    $mcpArgumentsMatch = $mcpArguments.Count -eq $expectedMcpArguments.Count
+    if ($mcpArgumentsMatch) {
+        for ($index = 0; $index -lt $expectedMcpArguments.Count; $index++) {
+            if ([string]$mcpArguments[$index] -cne $expectedMcpArguments[$index]) {
+                $mcpArgumentsMatch = $false
+                break
+            }
+        }
+    }
+    if ([string]$mcpServer.command -cne "powershell.exe" -or
+        [string]$mcpServer.cwd -cne "." -or
+        $mcpServer.args -isnot [System.Array] -or
+        -not $mcpArgumentsMatch) {
+        throw "插件 MCP 启动声明不完整，可能污染 stdio 协议或越过插件根目录。"
+    }
+}
+
 function Assert-NoFixedRuntimeProcess {
     $runningPython = @(
         Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction Stop | Where-Object {
@@ -539,6 +614,7 @@ try {
     Assert-NoReparseTree -Path $PluginSource -Label "项目插件源码"
     Get-ChildItem -LiteralPath $PluginSource -Force | Copy-Item -Destination $pluginStage -Recurse -Force
     Assert-NoReparseTree -Path $pluginStage -Label "插件更新暂存目录"
+    Assert-PluginBundle -PluginRoot $pluginStage
     $stageManifestBefore = Read-JsonObject `
         -Path (Join-Path $pluginStage ".codex-plugin\plugin.json") `
         -Label "暂存插件清单"
@@ -608,6 +684,7 @@ try {
     Assert-NoReparseTree -Path $PluginSource -Label "项目插件源码"
     Assert-NoReparseTree -Path $PluginTarget -Label "已安装插件目录"
     Assert-NoReparseTree -Path $pluginStage -Label "插件更新暂存目录"
+    Assert-PluginBundle -PluginRoot $pluginStage
     $lifecycleJournal = New-LifecycleTransactionJournal -LifecycleDirectory $LifecycleDirectory `
         -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `
         -OperationKind "update" -OperationId $token -RuntimeRoot $RuntimeRoot -PluginLive $PluginTarget `

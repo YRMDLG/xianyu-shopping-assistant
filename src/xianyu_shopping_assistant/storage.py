@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import json
 import sqlite3
+import unicodedata
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from time import sleep
-from typing import Final
+from types import CodeType
+from typing import Final, TypedDict, cast
 
-LATEST_SCHEMA_VERSION: Final = 7
+from xianyu_shopping_assistant.snapshot_evidence import LATEST_ITEM_SNAPSHOT_EVIDENCE_VIEW_SQL
+
+LATEST_SCHEMA_VERSION: Final = 10
 
 
 class StorageError(RuntimeError):
@@ -22,6 +28,36 @@ class Migration:
     version: int
     name: str
     statements: tuple[str, ...]
+    data_step: str | None = None
+    data_step_version: int | None = None
+    data_step_material: str | None = None
+
+
+_BACKFILL_SELECTION_PROFILES_V1_MATERIAL: Final = (
+    '{"algorithm":"selection_profile_backfill","conformance_cases":['
+    "{}"
+    ',{"condition_terms":["  九五Ｓ新  ","九五s新","近乎全新"],'
+    '"max_price_cents":250000,"min_price_cents":200000}'
+    ',{"condition_terms":[],"max_price_cents":100000000000,"min_price_cents":0}'
+    ',{"min_price_cents":true}'
+    ',{"max_price_cents":1,"min_price_cents":2}'
+    ',{"condition_terms":"九五新"}'
+    ',{"condition_terms":["---"]}'
+    ',{"condition_terms":["1","2","3","4","5","6","7","8","9","10","11"]}'
+    '],"max_condition_terms":10,"max_price_cents":100000000000,"max_term_length":40,'
+    '"normalization":["NFKC","strip","casefold","collapse_whitespace",'
+    '"require_alnum","sorted_unique"],"profile_version":1}'
+)
+
+
+class _SelectionProfileBackfillSpecification(TypedDict):
+    algorithm: str
+    conformance_cases: list[object]
+    max_condition_terms: int
+    max_price_cents: int
+    max_term_length: int
+    normalization: list[str]
+    profile_version: int
 
 
 _MIGRATIONS: Final = (
@@ -1245,6 +1281,395 @@ _MIGRATIONS: Final = (
             """,
         ),
     ),
+    Migration(
+        version=8,
+        name="requeue_legacy_detail_parse_errors",
+        statements=(
+            """
+            UPDATE research_job
+            SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE cancel_requested = 0
+              AND analysis_version = 0
+              AND analysis_revision = 0
+              AND (
+                    state = 'collecting_details'
+                    OR (
+                        state IN ('waiting_budget', 'paused_login', 'paused_risk')
+                        AND blocked_from_state = 'collecting_details'
+                    )
+                  )
+              AND EXISTS (
+                    SELECT 1
+                    FROM research_item item
+                    JOIN detail_attempt attempt
+                      ON attempt.job_id = item.job_id AND attempt.item_id = item.item_id
+                    JOIN budget_event event
+                      ON event.budget_event_id = attempt.budget_event_id
+                     AND event.job_id = attempt.job_id
+                    WHERE item.job_id = research_job.job_id
+                      AND item.relevance IN ('relevant', 'uncertain')
+                      AND item.detail_status = 'failed'
+                      AND attempt.status = 'permanent_failure'
+                      AND attempt.error_code = 'detail_parse_error'
+                      AND attempt.attempt_number = (
+                            SELECT max(latest.attempt_number)
+                            FROM detail_attempt latest
+                            WHERE latest.job_id = attempt.job_id
+                              AND latest.item_id = attempt.item_id
+                        )
+                      AND event.navigation_kind = 'detail'
+                      AND event.outcome = 'completed'
+                      AND event.platform_called_at IS NOT NULL
+                      AND NOT EXISTS (
+                            SELECT 1 FROM item_detail detail
+                            WHERE detail.job_id = item.job_id
+                              AND detail.item_id = item.item_id
+                        )
+                )
+            """,
+            """
+            UPDATE research_item
+            SET detail_status = 'pending'
+            WHERE relevance IN ('relevant', 'uncertain')
+              AND detail_status = 'failed'
+              AND EXISTS (
+                    SELECT 1
+                    FROM research_job job
+                    WHERE job.job_id = research_item.job_id
+                      AND job.cancel_requested = 0
+                      AND job.analysis_version = 0
+                      AND job.analysis_revision = 0
+                      AND (
+                            job.state = 'collecting_details'
+                            OR (
+                                job.state IN ('waiting_budget', 'paused_login', 'paused_risk')
+                                AND job.blocked_from_state = 'collecting_details'
+                            )
+                          )
+                )
+              AND EXISTS (
+                    SELECT 1
+                    FROM detail_attempt attempt
+                    JOIN budget_event event
+                      ON event.budget_event_id = attempt.budget_event_id
+                     AND event.job_id = attempt.job_id
+                    WHERE attempt.job_id = research_item.job_id
+                      AND attempt.item_id = research_item.item_id
+                      AND attempt.status = 'permanent_failure'
+                      AND attempt.error_code = 'detail_parse_error'
+                      AND attempt.attempt_number = (
+                            SELECT max(latest.attempt_number)
+                            FROM detail_attempt latest
+                            WHERE latest.job_id = attempt.job_id
+                              AND latest.item_id = attempt.item_id
+                        )
+                      AND event.navigation_kind = 'detail'
+                      AND event.outcome = 'completed'
+                      AND event.platform_called_at IS NOT NULL
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM item_detail detail
+                    WHERE detail.job_id = research_item.job_id
+                      AND detail.item_id = research_item.item_id
+                )
+            """,
+        ),
+    ),
+    Migration(
+        version=9,
+        name="add_two_stage_selection_and_shortlist_refresh",
+        statements=(
+            """
+            CREATE TABLE item_snapshot_v9 (
+                snapshot_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                query_id INTEGER NOT NULL,
+                page_id INTEGER NOT NULL,
+                item_id TEXT NOT NULL,
+                captured_at TEXT NOT NULL,
+                list_position INTEGER NOT NULL CHECK (list_position >= 1),
+                title TEXT,
+                price_cents INTEGER CHECK (price_cents IS NULL OR price_cents >= 0),
+                original_price_cents INTEGER CHECK (
+                    original_price_cents IS NULL OR original_price_cents >= 0
+                ),
+                region TEXT,
+                thumbnail_url TEXT,
+                content_hash TEXT NOT NULL CHECK (length(content_hash) = 64),
+                list_snapshot_json TEXT NOT NULL CHECK (json_valid(list_snapshot_json)),
+                FOREIGN KEY (query_id, job_id)
+                    REFERENCES query_variant(query_id, job_id) ON DELETE CASCADE,
+                FOREIGN KEY (page_id, query_id)
+                    REFERENCES search_page(page_id, query_id) ON DELETE CASCADE,
+                FOREIGN KEY (item_id) REFERENCES catalog_item(item_id) ON DELETE RESTRICT,
+                UNIQUE (page_id, list_position)
+            ) STRICT
+            """,
+            """
+            INSERT INTO item_snapshot_v9(
+                snapshot_id, job_id, query_id, page_id, item_id, captured_at,
+                list_position, title, price_cents, original_price_cents, region,
+                thumbnail_url, content_hash, list_snapshot_json
+            )
+            SELECT
+                snapshot_id, job_id, query_id, page_id, item_id, captured_at,
+                list_position, title, price_cents, original_price_cents, region,
+                thumbnail_url, content_hash, list_snapshot_json
+            FROM item_snapshot
+            """,
+            """
+            DROP TABLE item_snapshot
+            """,
+            """
+            ALTER TABLE item_snapshot_v9 RENAME TO item_snapshot
+            """,
+            """
+            CREATE INDEX item_snapshot_item_time
+            ON item_snapshot(item_id, captured_at DESC)
+            """,
+            """
+            CREATE INDEX item_snapshot_page_position
+            ON item_snapshot(page_id, list_position)
+            """,
+            """
+            CREATE TABLE selection_profile (
+                job_id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+                profile_hash TEXT NOT NULL CHECK (length(profile_hash) = 64),
+                profile_json TEXT NOT NULL CHECK (
+                    json_valid(profile_json) AND json_type(profile_json) = 'object'
+                ),
+                source TEXT NOT NULL CHECK (source IN ('initial', 'refined', 'migrated')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE INDEX selection_profile_updated
+            ON selection_profile(updated_at, job_id)
+            """,
+            """
+            ALTER TABLE research_item
+            ADD COLUMN detail_selected INTEGER NOT NULL DEFAULT 1
+                CHECK (detail_selected IN (0, 1))
+            """,
+            """
+            ALTER TABLE research_item
+            ADD COLUMN detail_selection_reason TEXT NOT NULL DEFAULT 'legacy_unfiltered'
+                CHECK (length(detail_selection_reason) BETWEEN 1 AND 80)
+            """,
+            """
+            ALTER TABLE research_item
+            ADD COLUMN detail_priority INTEGER NOT NULL DEFAULT 0
+                CHECK (detail_priority BETWEEN 0 AND 1000)
+            """,
+            """
+            ALTER TABLE research_item
+            ADD COLUMN selection_evidence_json TEXT NOT NULL DEFAULT '{}'
+                CHECK (
+                    json_valid(selection_evidence_json)
+                    AND json_type(selection_evidence_json) = 'object'
+                )
+            """,
+            """
+            ALTER TABLE research_item
+            ADD COLUMN detail_signals_json TEXT NOT NULL DEFAULT '{}'
+                CHECK (
+                    json_valid(detail_signals_json)
+                    AND json_type(detail_signals_json) = 'object'
+                )
+            """,
+            """
+            UPDATE research_item
+            SET detail_selected = CASE WHEN relevance = 'excluded' THEN 0 ELSE 1 END,
+                detail_selection_reason = CASE
+                    WHEN relevance = 'excluded' THEN 'relevance_excluded'
+                    ELSE 'legacy_unfiltered'
+                END,
+                detail_priority = CASE
+                    WHEN relevance = 'relevant' THEN 0
+                    WHEN relevance = 'uncertain' THEN 1
+                    ELSE 100
+                END
+            """,
+            """
+            CREATE INDEX research_item_detail_funnel
+            ON research_item(
+                job_id, detail_selected, detail_status, detail_priority,
+                first_seen_at, item_id
+            )
+            """,
+            """
+            ALTER TABLE item_detail
+            ADD COLUMN availability_status TEXT NOT NULL DEFAULT 'unknown'
+                CHECK (availability_status IN ('available', 'unavailable', 'unknown'))
+            """,
+            """
+            ALTER TABLE item_detail
+            ADD COLUMN public_comments_json TEXT NOT NULL DEFAULT '[]'
+                CHECK (
+                    json_valid(public_comments_json)
+                    AND json_type(public_comments_json) = 'array'
+                )
+            """,
+            """
+            ALTER TABLE candidate_enrichment
+            ADD COLUMN availability_requested INTEGER NOT NULL DEFAULT 0
+                CHECK (availability_requested IN (0, 1))
+            """,
+            """
+            ALTER TABLE candidate_enrichment
+            ADD COLUMN availability_status TEXT NOT NULL DEFAULT 'not_requested'
+                CHECK (availability_status IN (
+                    'not_requested', 'pending', 'collecting', 'succeeded', 'failed', 'skipped'
+                ))
+            """,
+            """
+            CREATE TABLE shortlist_refresh_attempt (
+                refresh_attempt_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                budget_event_id INTEGER NOT NULL UNIQUE,
+                attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+                status TEXT NOT NULL CHECK (status IN (
+                    'reserved', 'started', 'succeeded', 'transient_failure',
+                    'permanent_failure', 'paused_login', 'paused_risk', 'cancelled'
+                )),
+                reserved_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                error_code TEXT,
+                safe_details_json TEXT NOT NULL DEFAULT '{}' CHECK (
+                    json_valid(safe_details_json) AND json_type(safe_details_json) = 'object'
+                ),
+                FOREIGN KEY (job_id, item_id)
+                    REFERENCES candidate_enrichment(job_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY (budget_event_id, job_id)
+                    REFERENCES budget_event(budget_event_id, job_id) ON DELETE RESTRICT,
+                UNIQUE (job_id, item_id, attempt_number),
+                UNIQUE (refresh_attempt_id, job_id, item_id),
+                CHECK (status = 'reserved' OR started_at IS NOT NULL),
+                CHECK (status IN ('reserved', 'started') OR finished_at IS NOT NULL)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX shortlist_refresh_attempt_resume
+            ON shortlist_refresh_attempt(job_id, status, reserved_at)
+            """,
+            """
+            CREATE TABLE shortlist_refresh_snapshot (
+                refresh_snapshot_id INTEGER PRIMARY KEY,
+                refresh_attempt_id INTEGER NOT NULL UNIQUE,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                availability_status TEXT NOT NULL CHECK (
+                    availability_status IN ('available', 'unavailable', 'unknown')
+                ),
+                checked_at TEXT NOT NULL,
+                title TEXT,
+                price_cents INTEGER CHECK (price_cents IS NULL OR price_cents >= 0),
+                source TEXT NOT NULL CHECK (source IN ('network_response', 'dom_fallback')),
+                refresh_snapshot_json TEXT NOT NULL CHECK (
+                    json_valid(refresh_snapshot_json)
+                    AND json_type(refresh_snapshot_json) = 'object'
+                ),
+                FOREIGN KEY (refresh_attempt_id, job_id, item_id)
+                    REFERENCES shortlist_refresh_attempt(
+                        refresh_attempt_id, job_id, item_id
+                    ) ON DELETE CASCADE,
+                UNIQUE (job_id, item_id)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX shortlist_refresh_snapshot_job_time
+            ON shortlist_refresh_snapshot(job_id, checked_at, item_id)
+            """,
+        ),
+    ),
+    Migration(
+        version=10,
+        name="backfill_selection_profiles_and_restore_candidate_scan",
+        statements=(
+            """
+            CREATE INDEX item_snapshot_job_item_latest
+            ON item_snapshot(job_id, item_id, snapshot_id DESC)
+            """,
+            f"""
+            CREATE VIEW latest_item_snapshot_evidence AS
+            {LATEST_ITEM_SNAPSHOT_EVIDENCE_VIEW_SQL}
+            """,
+            """
+            UPDATE research_job
+            SET state = 'awaiting_shortlist', blocked_from_state = NULL,
+                resume_at = NULL, pause_reason = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE state = 'enriching' AND cancel_requested = 0 AND finished_at IS NULL
+              AND EXISTS (
+                    SELECT 1 FROM research_item item
+                    WHERE item.job_id = research_job.job_id
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM candidate_enrichment enrichment
+                    WHERE enrichment.job_id = research_job.job_id
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM candidate_scan scan
+                    WHERE scan.job_id = research_job.job_id
+                      AND scan.complete = 1 AND scan.shortlist_bound_at IS NOT NULL
+                )
+            """,
+            """
+            UPDATE research_job
+            SET state = 'awaiting_shortlist', blocked_from_state = NULL,
+                resume_at = NULL, pause_reason = NULL,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE state = 'waiting_budget' AND blocked_from_state = 'enriching'
+              AND cancel_requested = 0 AND finished_at IS NULL
+              AND EXISTS (
+                    SELECT 1 FROM research_item item
+                    WHERE item.job_id = research_job.job_id
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM candidate_enrichment enrichment
+                    WHERE enrichment.job_id = research_job.job_id
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM candidate_scan scan
+                    WHERE scan.job_id = research_job.job_id
+                      AND scan.complete = 1 AND scan.shortlist_bound_at IS NOT NULL
+                )
+            """,
+            """
+            UPDATE research_job
+            SET blocked_from_state = 'awaiting_shortlist',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                revision = revision + 1
+            WHERE state IN ('paused_login', 'paused_risk')
+              AND blocked_from_state = 'enriching'
+              AND cancel_requested = 0 AND finished_at IS NULL
+              AND EXISTS (
+                    SELECT 1 FROM research_item item
+                    WHERE item.job_id = research_job.job_id
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM candidate_enrichment enrichment
+                    WHERE enrichment.job_id = research_job.job_id
+                )
+              AND NOT EXISTS (
+                    SELECT 1 FROM candidate_scan scan
+                    WHERE scan.job_id = research_job.job_id
+                      AND scan.complete = 1 AND scan.shortlist_bound_at IS NOT NULL
+                )
+            """,
+        ),
+        data_step="backfill_selection_profiles_v1",
+        data_step_version=1,
+        data_step_material=_BACKFILL_SELECTION_PROFILES_V1_MATERIAL,
+    ),
 )
 
 
@@ -1266,6 +1691,9 @@ def open_database(database_path: Path) -> sqlite3.Connection:
             connection.close()
         raise
     except sqlite3.Error:
+        if connection is not None:
+            with suppress(sqlite3.Error):
+                connection.close()
         raise StorageError("数据库连接初始化失败。") from None
 
 
@@ -1313,6 +1741,15 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
                 continue
             for statement in migration.statements:
                 connection.execute(statement)
+            if migration.data_step is not None:
+                if migration.data_step_version is None or migration.data_step_material is None:
+                    raise StorageError("数据回填迁移缺少算法版本或不可变材料。")
+                _run_data_migration(
+                    connection,
+                    migration.data_step,
+                    migration.data_step_version,
+                    migration.data_step_material,
+                )
             connection.execute(
                 "INSERT INTO schema_migration(version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
                 (migration.version, migration.name, checksum, _utc_now()),
@@ -1326,6 +1763,9 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
     except sqlite3.Error:
         connection.rollback()
         raise StorageError("数据库迁移失败，所有变更已回滚。") from None
+    except Exception:
+        connection.rollback()
+        raise StorageError("数据库迁移执行异常，所有变更已回滚。") from None
 
 
 def get_schema_version(connection: sqlite3.Connection) -> int:
@@ -1365,6 +1805,20 @@ def _utc_now() -> str:
 
 def _migration_checksum(migration: Migration) -> str:
     payload = f"{migration.version}\n{migration.name}\n" + "\n-- statement --\n".join(migration.statements)
+    if migration.data_step is not None:
+        if migration.data_step_version is None or migration.data_step_material is None:
+            raise StorageError("数据回填迁移缺少算法版本或不可变材料。")
+        semantic_digest = _data_migration_semantic_digest(
+            migration.data_step,
+            migration.data_step_version,
+            migration.data_step_material,
+        )
+        payload += (
+            f"\n-- data step --\n{migration.data_step}\nversion={migration.data_step_version}"
+            f"\nmaterial={migration.data_step_material}\nsemantic={semantic_digest}"
+        )
+    elif migration.data_step_version is not None or migration.data_step_material is not None:
+        raise StorageError("没有数据回填步骤的迁移不能声明算法版本或材料。")
     return sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -1375,3 +1829,302 @@ def _validate_migration_plan() -> None:
         raise StorageError("迁移版本必须连续并与最新版本一致。")
     if len(set(names)) != len(names):
         raise StorageError("迁移名称不能重复。")
+    unknown_data_steps = sorted(
+        migration.data_step
+        for migration in _MIGRATIONS
+        if migration.data_step is not None and migration.data_step not in _DATA_MIGRATION_VERSIONS
+    )
+    if unknown_data_steps:
+        raise StorageError("迁移包含未知的数据回填步骤。")
+    invalid_data_step_versions = [
+        migration.name
+        for migration in _MIGRATIONS
+        if (
+            migration.data_step is None
+            and migration.data_step_version is not None
+            or migration.data_step is not None
+            and migration.data_step_version != _DATA_MIGRATION_VERSIONS.get(migration.data_step)
+        )
+    ]
+    if invalid_data_step_versions:
+        raise StorageError("迁移的数据回填算法版本与注册表不一致。")
+    invalid_data_step_materials = [
+        migration.name
+        for migration in _MIGRATIONS
+        if (
+            migration.data_step is None
+            and migration.data_step_material is not None
+            or migration.data_step is not None
+            and migration.data_step_material is None
+        )
+    ]
+    if invalid_data_step_materials:
+        raise StorageError("迁移的数据回填步骤与不可变材料不一致。")
+    for migration in _MIGRATIONS:
+        if migration.data_step is not None:
+            _migration_checksum(migration)
+
+
+_DATA_MIGRATION_VERSIONS: Final = {"backfill_selection_profiles_v1": 1}
+
+
+def _run_data_migration(connection: sqlite3.Connection, name: str, version: int, material: str) -> None:
+    if name != "backfill_selection_profiles_v1" or version != 1:
+        raise StorageError("迁移包含未知的数据回填步骤。")
+    _backfill_selection_profiles_v1(connection, material)
+
+
+# 冻结数据迁移函数禁止使用 docstring，避免 -OO 改写其代码对象指纹。
+def _backfill_selection_profiles_v1(connection: sqlite3.Connection, material: str) -> None:
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT job.job_id, job.requirement_json, job.created_at
+            FROM research_job job
+            LEFT JOIN selection_profile profile ON profile.job_id = job.job_id
+            WHERE profile.job_id IS NULL
+            ORDER BY job.created_at, job.job_id
+            """
+        )
+    )
+    migrated_at = _utc_now()
+    for row in rows:
+        profile_hash, profile_json = _selection_profile_v1_from_requirement_json(
+            str(row["requirement_json"]),
+            material,
+        )
+        connection.execute(
+            """
+            INSERT INTO selection_profile(
+                job_id, revision, profile_hash, profile_json, source,
+                created_at, updated_at
+            ) VALUES (?, 1, ?, ?, 'migrated', ?, ?)
+            """,
+            (
+                str(row["job_id"]),
+                profile_hash,
+                profile_json,
+                str(row["created_at"]),
+                migrated_at,
+            ),
+        )
+
+
+def _data_migration_semantic_digest(name: str, version: int, material: str) -> str:
+    if name != "backfill_selection_profiles_v1":
+        raise StorageError("迁移包含未知的数据回填步骤。")
+    specification = _selection_profile_backfill_specification(material)
+    raw_cases = specification["conformance_cases"]
+    outcomes: list[dict[str, object]] = []
+    for case in raw_cases:
+        requirement_json = json.dumps(case, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        try:
+            profile_hash, profile_json = _selection_profile_v1_from_requirement_json(requirement_json, material)
+        except StorageError:
+            outcomes.append({"status": "rejected"})
+        else:
+            outcomes.append(
+                {
+                    "profile_hash": profile_hash,
+                    "profile_json": profile_json,
+                    "status": "accepted",
+                }
+            )
+    semantic_payload = json.dumps(
+        {
+            "cases": raw_cases,
+            "data_step_version": version,
+            "implementation": _data_migration_implementation_digest(),
+            "outcomes": outcomes,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return sha256(semantic_payload.encode("utf-8")).hexdigest()
+
+
+def _data_migration_implementation_digest() -> str:
+    """绑定冻结数据迁移的可执行语义，不受源码路径、行号或注释影响。"""
+    implementations = (
+        _utc_now,
+        _run_data_migration,
+        _backfill_selection_profiles_v1,
+        _selection_profile_v1_from_requirement_json,
+        _selection_profile_backfill_specification,
+        _migrated_profile_price,
+        _migrated_profile_terms,
+    )
+    payload = [
+        {
+            "name": implementation.__name__,
+            "code": _normalized_code_object(implementation.__code__),
+        }
+        for implementation in implementations
+    ]
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalized_code_object(code: CodeType) -> dict[str, object]:
+    if code.co_consts and isinstance(code.co_consts[0], str):
+        raise StorageError("冻结数据迁移函数不能包含文档字符串，请改用普通注释。")
+    constants = [_normalized_code_constant(value) for value in code.co_consts]
+    return {
+        "argcount": code.co_argcount,
+        "cellvars": list(code.co_cellvars),
+        "code": code.co_code.hex(),
+        "constants": constants,
+        "exceptiontable": code.co_exceptiontable.hex(),
+        "flags": code.co_flags,
+        "freevars": list(code.co_freevars),
+        "kwonlyargcount": code.co_kwonlyargcount,
+        "names": list(code.co_names),
+        "nlocals": code.co_nlocals,
+        "posonlyargcount": code.co_posonlyargcount,
+        "stacksize": code.co_stacksize,
+    }
+
+
+def _normalized_code_constant(value: object) -> object:
+    if isinstance(value, CodeType):
+        return {"type": "code", "value": _normalized_code_object(value)}
+    if value is None:
+        return {"type": "none"}
+    if value is Ellipsis:
+        return {"type": "ellipsis"}
+    if type(value) is bool:
+        return {"type": "bool", "value": value}
+    if type(value) is int:
+        return {"type": "int", "value": value}
+    if type(value) is float:
+        return {"type": "float", "value": repr(value)}
+    if type(value) is complex:
+        return {"type": "complex", "value": repr(value)}
+    if type(value) is str:
+        return {"type": "str", "value": value}
+    if type(value) is bytes:
+        return {"type": "bytes", "value": value.hex()}
+    if isinstance(value, tuple):
+        tuple_value = cast(tuple[object, ...], value)
+        return {"type": "tuple", "value": [_normalized_code_constant(item) for item in tuple_value]}
+    if isinstance(value, frozenset):
+        frozenset_value = cast(frozenset[object], value)
+        normalized = [_normalized_code_constant(item) for item in frozenset_value]
+        normalized.sort(key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        return {"type": "frozenset", "value": normalized}
+    raise StorageError(f"数据迁移实现包含无法稳定摘要的常量类型：{type(value).__name__}。")
+
+
+def _selection_profile_v1_from_requirement_json(requirement_json: str, material: str) -> tuple[str, str]:
+    specification = _selection_profile_backfill_specification(material)
+    try:
+        parsed: object = json.loads(requirement_json)
+        if not isinstance(parsed, dict):
+            raise ValueError
+        raw_mapping = cast(dict[object, object], parsed)
+        if not all(isinstance(key, str) for key in raw_mapping):
+            raise ValueError
+        payload = cast(dict[str, object], raw_mapping)
+        min_price = _migrated_profile_price(payload.get("min_price_cents"), specification)
+        max_price = _migrated_profile_price(payload.get("max_price_cents"), specification)
+        if min_price is not None and max_price is not None and max_price < min_price:
+            raise ValueError
+        condition_terms = _migrated_profile_terms(payload.get("condition_terms", []), specification)
+        profile_payload = {
+            "version": int(specification["profile_version"]),
+            "min_price_cents": min_price,
+            "max_price_cents": max_price,
+            "condition_terms": list(condition_terms),
+            "defect_terms": [],
+            "accepted_credit_levels": [],
+            "gift_terms": [],
+        }
+        profile_json = json.dumps(
+            profile_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        raise StorageError("旧任务筛选档案无法从持久请求安全回填。") from None
+    return sha256(profile_json.encode("utf-8")).hexdigest(), profile_json
+
+
+def _selection_profile_backfill_specification(material: str) -> _SelectionProfileBackfillSpecification:
+    try:
+        parsed: object = json.loads(material)
+    except json.JSONDecodeError:
+        raise StorageError("数据回填不可变材料不是有效 JSON。") from None
+    if not isinstance(parsed, dict):
+        raise StorageError("数据回填不可变材料不是对象。")
+    raw_mapping = cast(dict[object, object], parsed)
+    if not all(isinstance(key, str) for key in raw_mapping):
+        raise StorageError("数据回填不可变材料不是对象。")
+    specification = cast(dict[str, object], raw_mapping)
+    canonical = json.dumps(specification, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    expected_fields = {
+        "algorithm",
+        "conformance_cases",
+        "max_condition_terms",
+        "max_price_cents",
+        "max_term_length",
+        "normalization",
+        "profile_version",
+    }
+    expected_normalization = [
+        "NFKC",
+        "strip",
+        "casefold",
+        "collapse_whitespace",
+        "require_alnum",
+        "sorted_unique",
+    ]
+    if (
+        canonical != material
+        or set(specification) != expected_fields
+        or specification.get("algorithm") != "selection_profile_backfill"
+        or specification.get("profile_version") != 1
+        or specification.get("max_price_cents") != 100_000_000_000
+        or specification.get("max_condition_terms") != 10
+        or specification.get("max_term_length") != 40
+        or specification.get("normalization") != expected_normalization
+        or not isinstance(specification.get("conformance_cases"), list)
+    ):
+        raise StorageError("数据回填不可变材料与实现契约不一致。")
+    return cast(_SelectionProfileBackfillSpecification, specification)
+
+
+def _migrated_profile_price(
+    value: object,
+    specification: _SelectionProfileBackfillSpecification,
+) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= int(specification["max_price_cents"]):
+        raise ValueError
+    return value
+
+
+def _migrated_profile_terms(
+    value: object,
+    specification: _SelectionProfileBackfillSpecification,
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ValueError
+    raw_terms = cast(list[object], value)
+    if len(raw_terms) > int(specification["max_condition_terms"]):
+        raise ValueError
+    normalized_terms: set[str] = set()
+    for value in raw_terms:
+        if type(value) is not str:
+            raise ValueError
+        term = " ".join(unicodedata.normalize("NFKC", value).strip().casefold().split())
+        if (
+            not term
+            or not any(character.isalnum() for character in term)
+            or len(term) > int(specification["max_term_length"])
+        ):
+            raise ValueError
+        normalized_terms.add(term)
+    return tuple(sorted(normalized_terms))

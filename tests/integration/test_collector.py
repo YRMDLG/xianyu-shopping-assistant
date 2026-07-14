@@ -7,10 +7,11 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 import pytest
 
+from xianyu_shopping_assistant import collector as collector_module
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.collector import (
     ItemDetailCapture,
@@ -23,6 +24,7 @@ from xianyu_shopping_assistant.safety import (
     BusinessCode,
     NavigationKind,
     NavigationResponse,
+    NavigationScope,
     PlatformNavigationError,
     ReservationDecision,
     ResponseEvidence,
@@ -30,6 +32,7 @@ from xianyu_shopping_assistant.safety import (
     WorkerLeaseLostError,
 )
 from xianyu_shopping_assistant.search import SearchPageContinuityProof
+from xianyu_shopping_assistant.selection import SelectionProfile
 from xianyu_shopping_assistant.storage import initialize_database
 from xianyu_shopping_assistant.worker import (
     WORKER_LEASE_TTL,
@@ -241,6 +244,37 @@ async def test_two_phase_collection_preserves_queries_deduplicates_and_persists_
         ("item-d", "excluded", "user_exclude_term", "not_applicable"),
         ("item-e", "relevant", None, "succeeded"),
     ]
+    profile = context.repository.ensure_selection_profile(context.job_id, now=context.clock.value)
+    selection_evidence = [
+        json.loads(str(row[0]))
+        for row in context.connection.execute(
+            "SELECT selection_evidence_json FROM research_item WHERE job_id = ?",
+            (context.job_id,),
+        )
+    ]
+    assert selection_evidence
+    assert all(evidence["profile_hash"] == profile.profile_hash for evidence in selection_evidence)
+    assert all(evidence["profile_revision"] == profile.revision for evidence in selection_evidence)
+    assert all(evidence["profile_source"] == profile.source for evidence in selection_evidence)
+    detail_signals = [
+        (json.loads(str(row[0])), str(row[1]))
+        for row in context.connection.execute(
+            """
+            SELECT item.detail_signals_json, detail.collected_at
+            FROM research_item item
+            JOIN item_detail detail
+              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
+            WHERE item.job_id = ?
+            """,
+            (context.job_id,),
+        )
+    ]
+    assert detail_signals
+    assert all(signals["profile_hash"] == profile.profile_hash for signals, _collected_at in detail_signals)
+    assert all(signals["profile_revision"] == profile.revision for signals, _collected_at in detail_signals)
+    assert all(signals["profile_source"] == profile.source for signals, _collected_at in detail_signals)
+    assert all(signals["calculation_source"] == "detail_capture" for signals, _collected_at in detail_signals)
+    assert all(signals["computed_at"] == collected_at for signals, collected_at in detail_signals)
     assert (
         context.connection.execute(
             "SELECT count(*) FROM research_item WHERE job_id = ?",
@@ -262,6 +296,17 @@ async def test_two_phase_collection_preserves_queries_deduplicates_and_persists_
         ).fetchone()[0]
         == 3
     )
+    assert [
+        str(row[0])
+        for row in context.connection.execute(
+            "SELECT source_url FROM item_image WHERE job_id = ? ORDER BY item_id, position",
+            (context.job_id,),
+        )
+    ] == [
+        "https://gw.alicdn.com/item-a-1.jpg",
+        "https://gw.alicdn.com/item-c-1.jpg",
+        "https://gw.alicdn.com/item-e-1.jpg",
+    ]
     assert [
         tuple(row)
         for row in context.connection.execute(
@@ -287,6 +332,188 @@ async def test_two_phase_collection_preserves_queries_deduplicates_and_persists_
             (context.job_id,),
         )
     ] == [(1, 1), (2, 2)]
+
+
+@pytest.mark.asyncio
+async def test_detail_classification_keeps_complete_fields_after_partial_rediscovery(
+    collector_context: CollectorContext,
+) -> None:
+    context = collector_context
+    complete = _search_item(
+        "item-a",
+        "小米 Pad 7S Pro 12+256 近乎全新无磕碰",
+        "2300",
+    )
+    context.port.set_search_page(
+        (ORIGINAL_KEYWORD, 1, None),
+        _search_capture([complete], total_count=1, next_cursor="original-page-2"),
+    )
+    context.port.set_search_page(
+        (ORIGINAL_KEYWORD, 2, "original-page-2"),
+        _search_capture([{"itemId": "item-a"}], total_count=1),
+    )
+    context.port.set_search_page(
+        (ALIAS_KEYWORD, 1, None),
+        _search_capture([{"itemId": "item-a"}], total_count=1),
+    )
+
+    await _run_until_state(context, TaskState.COLLECTING_DETAILS)
+
+    assert all(call.kind == "search" for call in context.port.calls)
+    rows = cast(Any, collector_module)._classification_rows(context.connection, context.job_id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert str(row["title"]) == complete["title"]
+    assert int(row["price_cents"]) == 230_000
+    assert str(row["region"]) == "杭州"
+    assert str(row["thumbnail_url"]) == "https://gw.alicdn.com/item-a-list.jpg"
+    assert json.loads(str(row["list_snapshot_json"])) == complete
+
+
+@pytest.mark.asyncio
+async def test_accessory_defects_remain_in_detail_queue_and_do_not_become_body_flags(
+    collector_context: CollectorContext,
+) -> None:
+    context = collector_context
+    context.repository.update_selection_profile(
+        context.job_id,
+        SelectionProfile.from_explicit(
+            defect_terms=("磕碰", "划痕"),
+            gift_terms=("保护壳", "键盘", "触控笔", "充电器"),
+        ),
+        now=context.clock.value,
+    )
+    accessory_title = "小米7sPRO12+256 平板无磕碰，赠送保护壳有划痕/键盘有磕碰"
+    context.port.set_search_page(
+        (ORIGINAL_KEYWORD, 1, None),
+        _search_capture(
+            [
+                _search_item("item-a", accessory_title, "1599"),
+                _search_item("item-b", "小米7sPRO12+256 配件专拍", "99"),
+            ],
+            total_count=4,
+            next_cursor="original-page-2",
+        ),
+    )
+    context.port.set_search_page(
+        (ALIAS_KEYWORD, 1, None),
+        _search_capture(
+            [
+                _search_item("item-a", accessory_title, "1599"),
+                _search_item("item-e", "小米 7S Pro 12+256 九五新", "1699"),
+                _search_item("item-b", "小米7sPRO12+256 配件专拍", "99"),
+            ],
+            total_count=3,
+        ),
+    )
+    context.port.set_item_detail(
+        "item-a",
+        _detail_capture(
+            "item-a",
+            "1599",
+            description="平板本体无磕碰，赠送保护壳有划痕/键盘有磕碰。",
+        ),
+    )
+
+    await _run_until_state(context, TaskState.AWAITING_SHORTLIST)
+
+    assert "item-a" in {call.item_id for call in context.port.calls if call.kind == "detail"}
+    row = context.connection.execute(
+        """
+        SELECT detail_selected, detail_status, selection_evidence_json, detail_signals_json
+        FROM research_item WHERE job_id = ? AND item_id = 'item-a'
+        """,
+        (context.job_id,),
+    ).fetchone()
+    assert row is not None
+    selection_evidence = json.loads(str(row["selection_evidence_json"]))
+    detail_signals = json.loads(str(row["detail_signals_json"]))
+    assert (int(row["detail_selected"]), str(row["detail_status"])) == (1, "succeeded")
+    assert selection_evidence["reason"] == "relevant_in_budget"
+    assert any(value.startswith("accessory_defect=") for value in selection_evidence["evidence"])
+    assert detail_signals["defect_flags"] == []
+    assert {flag["term"] for flag in detail_signals["accessory_defect_flags"]} == {"划痕"}
+    assert {flag["term"] for flag in detail_signals["uncertain_defect_flags"]} == {"磕碰"}
+
+
+@pytest.mark.asyncio
+async def test_detail_queue_prioritizes_high_potential_items_within_the_same_lane(
+    collector_context: CollectorContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = collector_context
+    context.repository.update_selection_profile(
+        context.job_id,
+        SelectionProfile.from_explicit(gift_terms=("原装键盘",)),
+        now=context.clock.value,
+    )
+    sparse_gift = _search_item(
+        "gift-sparse",
+        "小米7sPRO12+256 近乎全新，赠送原装键盘",
+        "2300",
+    )
+    sparse_gift.pop("region")
+    sparse_gift.pop("thumbnail_url")
+    context.port.set_search_page(
+        (ORIGINAL_KEYWORD, 1, None),
+        _search_capture(
+            [
+                _search_item("plain", "小米7sPRO12+256 自用平板", "2300"),
+                _search_item("near-new", "小米7sPRO12+256 近乎全新", "2300"),
+                sparse_gift,
+                _search_item(
+                    "gift-complete",
+                    "小米7sPRO12+256 近乎全新，赠送原装键盘",
+                    "2300",
+                ),
+                _search_item(
+                    "below-band",
+                    "小米7sPRO12+256 近乎全新，赠送原装键盘",
+                    "1900",
+                ),
+            ],
+            total_count=5,
+        ),
+    )
+    context.port.set_search_page(
+        (ALIAS_KEYWORD, 1, None),
+        _search_capture([], total_count=0),
+    )
+    for item_id in ("plain", "near-new", "gift-sparse", "gift-complete", "below-band"):
+        price = "1900" if item_id == "below-band" else "2300"
+        context.port.set_item_detail(item_id, _detail_capture(item_id, price))
+
+    await _run_until_state(context, TaskState.COLLECTING_DETAILS)
+    preferred_request = ResearchRequest(
+        original_keyword=ORIGINAL_KEYWORD,
+        alias_keyword=ALIAS_KEYWORD,
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        include_terms=("原装键盘",),
+        exclude_terms=("配件", "求购", "维修", "租赁"),
+    )
+
+    def get_preferred_request(_job_id: str) -> ResearchRequest:
+        return preferred_request
+
+    monkeypatch.setattr(
+        cast(Any, context.collector)._jobs,
+        "get_research_request",
+        get_preferred_request,
+    )
+    await _run_until_state(context, TaskState.AWAITING_SHORTLIST)
+
+    detail_ids = [call.item_id for call in context.port.calls if call.kind == "detail"]
+    assert detail_ids == ["gift-complete", "gift-sparse", "near-new", "plain", "below-band"]
+    assert len(context.port.calls) == 7
+    priorities = context.connection.execute(
+        """
+        SELECT DISTINCT detail_priority FROM research_item
+        WHERE job_id = ? AND detail_selected = 1
+        """,
+        (context.job_id,),
+    ).fetchall()
+    assert [int(row[0]) for row in priorities] == [0]
 
 
 @pytest.mark.asyncio
@@ -430,14 +657,14 @@ async def test_known_detail_failure_atomically_finishes_attempt_without_replay(
 
 
 @pytest.mark.asyncio
-async def test_all_detail_failures_enter_empty_evidence_analysis_without_shortlist(
+async def test_all_detail_failures_still_wait_for_complete_candidate_scan(
     collector_context: CollectorContext,
 ) -> None:
     context = collector_context
     await _run_until_state(context, TaskState.COLLECTING_DETAILS)
     context.port.failed_detail_ids.update({"item-a", "item-c", "item-e"})
 
-    await _run_until_state(context, TaskState.ENRICHING)
+    await _run_until_state(context, TaskState.AWAITING_SHORTLIST)
 
     detail_ids = [call.item_id for call in context.port.calls if call.kind == "detail"]
     assert all(isinstance(item_id, str) for item_id in detail_ids)
@@ -466,7 +693,7 @@ async def test_all_detail_failures_enter_empty_evidence_analysis_without_shortli
     ]
     job = context.repository.get_job(context.job_id)
     assert job is not None
-    assert job.state is TaskState.ENRICHING
+    assert job.state is TaskState.AWAITING_SHORTLIST
     assert job.coverage_state == "partial"
     assert (
         context.connection.execute(
@@ -475,6 +702,94 @@ async def test_all_detail_failures_enter_empty_evidence_analysis_without_shortli
         ).fetchone()[0]
         == 0
     )
+
+
+@pytest.mark.asyncio
+async def test_list_filter_skips_every_detail_but_still_waits_for_complete_candidate_scan(
+    collector_context: CollectorContext,
+) -> None:
+    context = collector_context
+    context.repository.update_selection_profile(
+        context.job_id,
+        SelectionProfile.from_explicit(
+            min_price_cents=200_000,
+            max_price_cents=250_000,
+        ),
+        now=context.clock.value,
+    )
+
+    await _run_until_state(context, TaskState.AWAITING_SHORTLIST)
+
+    assert [call for call in context.port.calls if call.kind == "detail"] == []
+    counts = context.connection.execute(
+        """
+        SELECT count(*) AS unique_items,
+               sum(relevance IN ('relevant', 'uncertain')) AS eligible_items,
+               sum(
+                   relevance IN ('relevant', 'uncertain')
+                   AND detail_selected = 0
+                   AND detail_status = 'not_applicable'
+               ) AS skipped_items
+        FROM research_item WHERE job_id = ?
+        """,
+        (context.job_id,),
+    ).fetchone()
+    assert counts is not None
+    assert tuple(counts) == (5, 3, 3)
+    current = context.repository.get_job(context.job_id)
+    assert current is not None and current.state is TaskState.AWAITING_SHORTLIST
+    assert current.finished_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("detail_selected", "detail_status"),
+    [
+        (1, "not_applicable"),
+        (0, "pending"),
+    ],
+)
+async def test_detail_stage_refuses_inconsistent_selection_status_closure(
+    collector_context: CollectorContext,
+    detail_selected: int,
+    detail_status: str,
+) -> None:
+    context = collector_context
+    await _run_until_state(context, TaskState.COLLECTING_DETAILS)
+    context.connection.execute(
+        """
+        UPDATE research_item
+        SET detail_selected = 0, detail_status = 'not_applicable'
+        WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+        """,
+        (context.job_id,),
+    )
+    candidate = context.connection.execute(
+        """
+        SELECT item_id FROM research_item
+        WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
+        ORDER BY item_id LIMIT 1
+        """,
+        (context.job_id,),
+    ).fetchone()
+    assert candidate is not None
+    context.connection.execute(
+        """
+        UPDATE research_item SET detail_selected = ?, detail_status = ?
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (detail_selected, detail_status, context.job_id, str(candidate["item_id"])),
+    )
+    context.connection.commit()
+    current = context.repository.get_job(context.job_id)
+    assert current is not None
+
+    with pytest.raises(collector_module.CollectorStateError, match="筛选状态闭包"):
+        await context.collector.run_step(
+            current,
+            worker_fence=context.fence,
+            now=context.clock.value,
+        )
 
 
 @pytest.mark.asyncio
@@ -1124,6 +1439,7 @@ async def test_cancel_before_reserve_is_zero_call_and_worker_step_survives(
         reservation_id: str,
         *,
         expected_job_revision: int,
+        scope: NavigationScope = NavigationScope.DEFAULT,
         worker_fence: WorkerFence | None = None,
         prepare_call: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
@@ -1138,6 +1454,7 @@ async def test_cancel_before_reserve_is_zero_call_and_worker_step_survives(
             kind,
             reservation_id,
             expected_job_revision=expected_job_revision,
+            scope=scope,
             worker_fence=worker_fence,
             prepare_call=prepare_call,
             now=now,
@@ -1188,6 +1505,7 @@ async def test_cancel_between_detail_reserve_and_authorize_is_fully_settled(
         safety: SafetyRepository,
         reservation_id: str,
         *,
+        scope: NavigationScope = NavigationScope.DEFAULT,
         worker_fence: WorkerFence | None = None,
         now: datetime | None = None,
     ) -> None:
@@ -1198,6 +1516,7 @@ async def test_cancel_between_detail_reserve_and_authorize_is_fully_settled(
         original_authorize(
             safety,
             reservation_id,
+            scope=scope,
             worker_fence=worker_fence,
             now=now,
         )
@@ -1444,7 +1763,7 @@ def _search_pages() -> dict[SearchKey, SearchPageCapture]:
     return {
         (ORIGINAL_KEYWORD, 1, None): _search_capture(
             [
-                _search_item("item-a", "小米7sPRO12+256 自用平板", "1599"),
+                _search_item("item-a", "小米7sPRO12+256 近乎全新自用平板", "1599"),
                 _search_item("item-b", "小米7sPRO12+256 配件专拍", "99"),
             ],
             total_count=4,
@@ -1459,7 +1778,7 @@ def _search_pages() -> dict[SearchKey, SearchPageCapture]:
         ),
         (ALIAS_KEYWORD, 1, None): _search_capture(
             [
-                _search_item("item-a", "小米7sPRO12+256 自用平板", "1599"),
+                _search_item("item-a", "小米7sPRO12+256 近乎全新自用平板", "1599"),
                 _search_item("item-e", "小米 7S Pro 12+256 九五新", "1699"),
                 _search_item("item-b", "小米7sPRO12+256 配件专拍", "99"),
             ],
@@ -1528,7 +1847,7 @@ def _detail_capture(
                         {"propertyText": "成色", "text": "95 新"},
                     ],
                     "imageInfos": [
-                        {"url": f"https://gw.alicdn.com/{item_id}-1.jpg"},
+                        {"url": f"http://gw.alicdn.com/{item_id}-1.jpg"},
                     ],
                 },
                 "sellerDO": {

@@ -10,6 +10,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import Literal, cast
+from urllib.parse import urlsplit
 
 import pytest
 from PIL import Image
@@ -21,7 +22,7 @@ from xianyu_shopping_assistant.collector import (
     ResearchCollector,
     SearchPageCapture,
 )
-from xianyu_shopping_assistant.config import AppConfig, load_config
+from xianyu_shopping_assistant.config import ALLOWED_IMAGE_HOSTS, AppConfig, load_config
 from xianyu_shopping_assistant.enrichment import (
     ImageFetchCapture,
     ImageFetcher,
@@ -639,6 +640,99 @@ def _large_candidate_scenario() -> Scenario:
 
 
 @pytest.mark.asyncio
+async def test_first_page_snapshot_is_ready_during_search_without_extra_platform_calls(
+    tmp_path: Path,
+    research_scenarios: dict[str, Scenario],
+) -> None:
+    scenario = research_scenarios["market"]
+    expected = _object(scenario.get("expected"), "market.expected")
+    harness = E2EHarness(tmp_path, scenario)
+    request = _json_mapping(_object(scenario.get("request"), "market.request"))
+    try:
+        job_id = await harness.start(request)
+        before_capture = await harness.invoke(
+            "xianyu_get_research_progress",
+            {"job_id": job_id, "wait_seconds": 0},
+        )
+        assert _object(before_capture.get("first_page_snapshot"), "采集前首屏快照")["ready"] is False
+        assert harness.platform.calls == []
+
+        await harness.step()
+        await harness.step()
+
+        first_search_call = PlatformCall(
+            kind="search",
+            keyword=ORIGINAL_KEYWORD,
+            page_number=1,
+            cursor=None,
+        )
+        assert harness.job().state is TaskState.COLLECTING_SEARCH
+        assert harness.platform.calls == [first_search_call]
+        query_rows_before = tuple(
+            tuple(row)
+            for row in harness.worker_connection.execute(
+                """
+                SELECT position, state, page_count, stop_reason
+                FROM query_variant WHERE job_id = ? ORDER BY position
+                """,
+                (job_id,),
+            )
+        )
+        assert query_rows_before == ((1, "collecting", 1, None), (2, "pending", 0, None))
+        calls_before = tuple(harness.platform.calls)
+        budget_before = _called_budget_count(harness.worker_connection)
+        pages_before = _sql_count(harness.worker_connection, "search_page", job_id)
+
+        progress = await harness.invoke(
+            "xianyu_get_research_progress",
+            {"job_id": job_id, "wait_seconds": 0},
+        )
+
+        snapshot = _object(progress.get("first_page_snapshot"), "首屏快照")
+        top_items = _object_list(snapshot.get("top_items"), "首屏候选")
+        first_page_ids = {"m7-alpha", "m7-accessory", "m7-ambiguous"}
+        assert progress["state"] == "collecting_search"
+        assert snapshot["ready"] is True
+        assert snapshot["keyword"] == ORIGINAL_KEYWORD
+        assert snapshot["source"] == "network_response"
+        assert snapshot["coverage"] == "first_page_only"
+        assert snapshot["raw_items"] == snapshot["parsed_items"] == len(first_page_ids)
+        assert {_required_text(item.get("candidate_id"), "首屏候选 ID") for item in top_items} <= first_page_ids
+        assert "m7-accessory" not in {_required_text(item.get("candidate_id"), "首屏候选 ID") for item in top_items}
+        assert tuple(harness.platform.calls) == calls_before
+        assert _called_budget_count(harness.worker_connection) == budget_before == 1
+        assert _sql_count(harness.worker_connection, "search_page", job_id) == pages_before == 1
+        query_rows_after = tuple(
+            tuple(row)
+            for row in harness.worker_connection.execute(
+                """
+                SELECT position, state, page_count, stop_reason
+                FROM query_variant WHERE job_id = ? ORDER BY position
+                """,
+                (job_id,),
+            )
+        )
+        assert query_rows_after == query_rows_before
+
+        await harness.step()
+        assert harness.platform.calls == [
+            first_search_call,
+            PlatformCall(
+                kind="search",
+                keyword=ORIGINAL_KEYWORD,
+                page_number=2,
+                cursor="market-original-page-2",
+            ),
+        ]
+        collecting_details = await harness.drive_until(lambda job: job.state is TaskState.COLLECTING_DETAILS)
+        assert collecting_details.state is TaskState.COLLECTING_DETAILS
+        assert len(harness.platform.calls) == _required_int(expected.get("search_calls"), "预期搜索调用数")
+        assert all(call.kind == "search" for call in harness.platform.calls)
+    finally:
+        await harness.close()
+
+
+@pytest.mark.asyncio
 async def test_market_workflow_resumes_without_replay_and_exports_complete_dataset(
     tmp_path: Path,
     research_scenarios: dict[str, Scenario],
@@ -1019,6 +1113,12 @@ async def test_mid_query_process_restart_revalidates_each_committed_page_then_co
         assert harness.platform.calls == [first_call, second_call]
 
         harness.crash_and_reopen_worker("mid-query-worker-b")
+        first_page_key = (ORIGINAL_KEYWORD, 1, None)
+        first_page_capture, first_page_evidence = harness.platform.search_pages[first_page_key]
+        harness.platform.search_pages[first_page_key] = (
+            _with_search_telemetry(first_page_capture, "recovered-session"),
+            first_page_evidence,
+        )
         await harness.step()
         first_recovery = PlatformCall(
             kind="search_recovery",
@@ -1533,6 +1633,28 @@ async def _yield_platform() -> None:
     await asyncio.sleep(0)
 
 
+def _with_search_telemetry(capture: SearchPageCapture, telemetry_token: str) -> SearchPageCapture:
+    network_payload = _json_mapping(_object(capture.network_payload, "搜索网络响应"))
+    network_payload["traceId"] = f"trace-{telemetry_token}"
+    data = _object(network_payload.get("data"), "搜索网络响应 data")
+    for position, item in enumerate(_object_list(data.get("resultList"), "搜索结果"), start=1):
+        item["clickParam"] = {
+            "args": {
+                "search_id": telemetry_token,
+                "rn": f"rn-{telemetry_token}",
+                "spm": f"spm-{telemetry_token}",
+                "position": position,
+            }
+        }
+        item_id = _required_text(item.get("itemId"), "搜索商品 ID")
+        item["targetUrl"] = f"https://www.goofish.com/item?id={item_id}&track={telemetry_token}"
+    return SearchPageCapture(
+        network_payload=network_payload,
+        dom_payload=capture.dom_payload,
+        continuity_page_number=capture.continuity_page_number,
+    )
+
+
 def _response_evidence(value: object) -> ResponseEvidence:
     if value is None:
         return ResponseEvidence(http_status=200)
@@ -1557,17 +1679,15 @@ def _assert_export(payload: Mapping[str, JsonValue], *, expected_item_ids: set[s
     assert sha256(path.read_bytes()).hexdigest() == digest
     assert payload.get("record_count") == expected_records
     exported_text = path.read_text(encoding="utf-8")
-    assert all(
-        forbidden not in exported_text.casefold()
-        for forbidden in (
-            "source_url",
-            "thumbnail_url",
-            "cached_relative_name",
-            "local_path",
-            "authorization",
-            "cookie",
-        )
+    forbidden_fields = (
+        "source_url",
+        "cached_name",
+        "cached_relative_name",
+        "local_path",
+        "authorization",
+        "cookie",
     )
+    assert all(forbidden not in exported_text.casefold() for forbidden in forbidden_fields)
     if payload.get("format") == "jsonl":
         rows = [json.loads(line) for line in exported_text.splitlines()]
         metadata_rows = [row for row in rows if row["record_type"] == "research_metadata"]
@@ -1577,19 +1697,58 @@ def _assert_export(payload: Mapping[str, JsonValue], *, expected_item_ids: set[s
         assert metadata_rows[0]["candidate_record_count"] == expected_records
         assert len(candidate_rows) == expected_records
         assert {str(row["item_id"]) for row in candidate_rows} == expected_item_ids
+        thumbnail_count = sum(_assert_safe_exported_thumbnail_fields(row) for row in candidate_rows)
+        assert thumbnail_count > 0 if expected_records else thumbnail_count == 0
     else:
         with path.open("r", encoding="utf-8", newline="") as stream:
             reader = csv.DictReader(stream)
             rows = list(reader)
             fieldnames = reader.fieldnames
         assert fieldnames is not None
-        assert all(forbidden not in name.casefold() for name in fieldnames for forbidden in ("url", "path", "cookie"))
+        assert "thumbnail_url" in fieldnames
+        assert all(forbidden not in name.casefold() for name in fieldnames for forbidden in forbidden_fields)
         metadata_rows = [row for row in rows if row["record_type"] == "research_metadata"]
         candidate_rows = [row for row in rows if row["record_type"] == "candidate"]
         assert len(rows) == expected_records + 1
         assert len(metadata_rows) == 1
         assert len(candidate_rows) == expected_records
         assert {row["item_id"] for row in candidate_rows} == expected_item_ids
+        thumbnail_count = 0
+        for row in candidate_rows:
+            thumbnail_count += _assert_safe_exported_thumbnail_fields({"thumbnail_url": row["thumbnail_url"]})
+            for column in ("list_evidence", "query_occurrences"):
+                if row[column]:
+                    thumbnail_count += _assert_safe_exported_thumbnail_fields(json.loads(row[column]))
+        assert thumbnail_count > 0 if expected_records else thumbnail_count == 0
+
+
+def _assert_safe_exported_thumbnail_fields(value: object) -> int:
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[object, object], value)
+        count = 0
+        for key, nested in mapping.items():
+            if key == "thumbnail_url":
+                if isinstance(nested, Mapping):
+                    thumbnail = cast(Mapping[object, object], nested).get("value")
+                else:
+                    thumbnail = nested
+                if thumbnail is not None and thumbnail != "":
+                    assert isinstance(thumbnail, str)
+                    parsed = urlsplit(thumbnail)
+                    assert 1 <= len(thumbnail) <= 4096
+                    assert parsed.scheme == "https"
+                    assert parsed.hostname in ALLOWED_IMAGE_HOSTS
+                    assert parsed.username is None
+                    assert parsed.password is None
+                    assert parsed.port in {None, 443}
+                    assert parsed.path not in {"", "/"}
+                    assert not parsed.fragment
+                    count += 1
+            count += _assert_safe_exported_thumbnail_fields(cast(object, nested))
+        return count
+    if isinstance(value, list):
+        return sum(_assert_safe_exported_thumbnail_fields(item) for item in cast(list[object], value))
+    return 0
 
 
 def _assert_query_summaries(report: Mapping[str, JsonValue], expected: Mapping[str, object]) -> None:

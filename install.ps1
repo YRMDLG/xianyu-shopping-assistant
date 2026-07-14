@@ -246,6 +246,17 @@ function Assert-PluginBundle {
     catch {
         throw "插件 JSON 无法解析：$($_.Exception.Message)"
     }
+    $rootProperties = @($mcp.PSObject.Properties.Name)
+    if ($mcp -isnot [System.Management.Automation.PSCustomObject] -or
+        $rootProperties.Count -ne 1 -or
+        -not ($rootProperties -ccontains "mcpServers") -or
+        $mcp.mcpServers -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "插件 MCP 配置根只能包含唯一 mcpServers 对象。"
+    }
+    $serverNames = @($mcp.mcpServers.PSObject.Properties.Name)
+    if ($serverNames.Count -ne 1 -or -not ($serverNames -ccontains $PluginName)) {
+        throw "插件 MCP 配置只能声明唯一只读服务。"
+    }
     if ([string]$manifest.name -ne $PluginName) {
         throw "插件清单名称与目录不一致。"
     }
@@ -254,6 +265,39 @@ function Assert-PluginBundle {
     }
     if (-not $mcp.mcpServers -or -not $mcp.mcpServers.$PluginName) {
         throw "插件 MCP 配置缺少只读服务声明。"
+    }
+    $mcpServer = $mcp.mcpServers.$PluginName
+    $serverProperties = @($mcpServer.PSObject.Properties.Name)
+    $expectedServerProperties = @("command", "args", "cwd")
+    if ($mcpServer -isnot [System.Management.Automation.PSCustomObject] -or
+        $serverProperties.Count -ne $expectedServerProperties.Count -or
+        @($expectedServerProperties | Where-Object { -not ($serverProperties -ccontains $_) }).Count -ne 0) {
+        throw "插件 MCP 服务只能包含 command、args 和 cwd。"
+    }
+    $mcpArguments = @($mcpServer.args)
+    $expectedMcpArguments = @(
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "./scripts/start-mcp.ps1"
+    )
+    $mcpArgumentsMatch = $mcpArguments.Count -eq $expectedMcpArguments.Count
+    if ($mcpArgumentsMatch) {
+        for ($index = 0; $index -lt $expectedMcpArguments.Count; $index++) {
+            if ([string]$mcpArguments[$index] -cne $expectedMcpArguments[$index]) {
+                $mcpArgumentsMatch = $false
+                break
+            }
+        }
+    }
+    if ([string]$mcpServer.command -cne "powershell.exe" -or
+        [string]$mcpServer.cwd -cne "." -or
+        $mcpServer.args -isnot [System.Array] -or
+        -not $mcpArgumentsMatch) {
+        throw "插件 MCP 启动声明不完整，可能污染 stdio 协议或越过插件根目录。"
     }
     Write-Check "插件结构与清单有效：$PluginRoot"
 }

@@ -488,6 +488,278 @@ def test_takeover_never_replays_platform_called_and_persists_quarantine(
     assert "禁止自动重放" in (recovered_job.coverage_conclusion or "")
 
 
+def test_detail_takeover_fails_only_unknown_item_and_continues_remaining_collection(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 9, 35, tzinfo=UTC)
+    leases = WorkerLeaseRepository(connection)
+    first = leases.acquire_or_takeover("worker-detail-a", now=now)
+    job, budget_event_id = _insert_detail_operation(
+        connection,
+        first.fence,
+        phase="platform_called",
+        now=now,
+    )
+
+    takeover_at = first.expires_at
+    second = leases.acquire_or_takeover("worker-detail-b", now=takeover_at)
+
+    recovered = ResearchRepository(connection).get_job(job.job_id)
+    attempt = connection.execute(
+        "SELECT status, error_code FROM detail_attempt WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    item = connection.execute(
+        "SELECT detail_status FROM research_item WHERE job_id = ? AND item_id = 'detail-crash-item'",
+        (job.job_id,),
+    ).fetchone()
+    event = connection.execute(
+        "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    gate = connection.execute(
+        "SELECT active_operation_id, quarantine_until, quarantine_reason FROM platform_gate"
+    ).fetchone()
+
+    assert second.recovery.platform_called_failed == 1
+    assert recovered is not None
+    assert recovered.state is TaskState.COLLECTING_DETAILS
+    assert recovered.coverage_state == "partial"
+    assert recovered.finished_at is None
+    assert "其余候选继续采集" in (recovered.coverage_conclusion or "")
+    assert attempt is not None and tuple(attempt) == (
+        "permanent_failure",
+        "worker_crash_after_platform_call",
+    )
+    assert item is not None and str(item["detail_status"]) == "failed"
+    assert event is not None and str(event["outcome"]) == "failed"
+    assert gate is not None
+    assert gate["active_operation_id"] is None
+    assert gate["quarantine_until"] == _format_time(takeover_at + WORKER_RECOVERY_QUARANTINE)
+    assert gate["quarantine_reason"] == "worker_crash_after_platform_call"
+
+
+def test_refresh_takeover_requeues_reserved_attempt_without_consuming_call(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 9, 36, tzinfo=UTC)
+    leases = WorkerLeaseRepository(connection)
+    first = leases.acquire_or_takeover("worker-refresh-reserved-a", now=now)
+    job, budget_event_id = _insert_refresh_operation(
+        connection,
+        first.fence,
+        phase="reserved",
+        now=now,
+    )
+
+    second = leases.acquire_or_takeover("worker-refresh-reserved-b", now=first.expires_at)
+
+    attempt = connection.execute(
+        "SELECT status, error_code FROM shortlist_refresh_attempt WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    candidate = connection.execute(
+        "SELECT availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = 'refresh-crash-item'",
+        (job.job_id,),
+    ).fetchone()
+    event = connection.execute(
+        "SELECT outcome, platform_called_at FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    recovered = ResearchRepository(connection).get_job(job.job_id)
+
+    assert second.recovery == RecoveryReport(reserved_cancelled=1)
+    assert attempt is not None and tuple(attempt) == (
+        "cancelled",
+        "worker_crash_before_platform_call",
+    )
+    assert candidate is not None and str(candidate["availability_status"]) == "pending"
+    assert event is not None and tuple(event) == ("cancelled_without_call", None)
+    assert recovered is not None and recovered.state is TaskState.ENRICHING
+    assert recovered.coverage_state == "collecting"
+
+
+def test_refresh_takeover_fails_unknown_result_and_continues_remaining_shortlist(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 9, 37, tzinfo=UTC)
+    leases = WorkerLeaseRepository(connection)
+    first = leases.acquire_or_takeover("worker-refresh-called-a", now=now)
+    job, budget_event_id = _insert_refresh_operation(
+        connection,
+        first.fence,
+        phase="platform_called",
+        now=now,
+    )
+
+    takeover_at = first.expires_at
+    second = leases.acquire_or_takeover("worker-refresh-called-b", now=takeover_at)
+
+    attempt = connection.execute(
+        "SELECT status, error_code FROM shortlist_refresh_attempt WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    candidate = connection.execute(
+        "SELECT availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = 'refresh-crash-item'",
+        (job.job_id,),
+    ).fetchone()
+    event = connection.execute(
+        "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    gate = connection.execute(
+        "SELECT active_operation_id, quarantine_until, quarantine_reason FROM platform_gate"
+    ).fetchone()
+    recovered = ResearchRepository(connection).get_job(job.job_id)
+
+    assert second.recovery.platform_called_failed == 1
+    assert second.recovery.quarantine_until == takeover_at + WORKER_RECOVERY_QUARANTINE
+    assert attempt is not None and tuple(attempt) == (
+        "permanent_failure",
+        "worker_crash_after_platform_call",
+    )
+    assert candidate is not None and str(candidate["availability_status"]) == "failed"
+    assert event is not None and str(event["outcome"]) == "failed"
+    assert gate is not None
+    assert gate["active_operation_id"] is None
+    assert gate["quarantine_until"] == _format_time(takeover_at + WORKER_RECOVERY_QUARANTINE)
+    assert gate["quarantine_reason"] == "worker_crash_after_platform_call"
+    assert recovered is not None
+    assert recovered.state is TaskState.ENRICHING
+    assert recovered.coverage_state == "partial"
+    assert recovered.finished_at is None
+    assert "其余短名单" in (recovered.coverage_conclusion or "")
+
+
+@pytest.mark.parametrize("operation_scope", ["detail", "shortlist_refresh"])
+def test_called_operation_cancelled_from_second_connection_still_converges_on_takeover(
+    database: tuple[sqlite3.Connection, Path],
+    operation_scope: str,
+) -> None:
+    connection, database_path = database
+    now = datetime(2026, 7, 11, 9, 37, 30, tzinfo=UTC)
+    first = WorkerLeaseRepository(connection).acquire_or_takeover(
+        f"worker-{operation_scope}-cancelled-a",
+        now=now,
+    )
+    if operation_scope == "detail":
+        job, budget_event_id = _insert_detail_operation(
+            connection,
+            first.fence,
+            phase="platform_called",
+            now=now,
+        )
+        attempt_table = "detail_attempt"
+    else:
+        job, budget_event_id = _insert_refresh_operation(
+            connection,
+            first.fence,
+            phase="platform_called",
+            now=now,
+        )
+        attempt_table = "shortlist_refresh_attempt"
+
+    canceller = initialize_database(database_path)
+    try:
+        cancelled = ResearchRepository(canceller).cancel_job(
+            job.job_id,
+            now=now + timedelta(seconds=1),
+        )
+        assert cancelled.state is TaskState.CANCELLED
+        assert cancelled.cancel_requested is True
+    finally:
+        canceller.close()
+
+    takeover_at = first.expires_at
+    second = WorkerLeaseRepository(connection).acquire_or_takeover(
+        f"worker-{operation_scope}-cancelled-b",
+        now=takeover_at,
+    )
+
+    recovered = ResearchRepository(connection).get_job(job.job_id)
+    attempt = connection.execute(
+        f"SELECT status, error_code FROM {attempt_table} WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    event = connection.execute(
+        "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    gate = connection.execute(
+        "SELECT active_operation_id, quarantine_until, quarantine_reason FROM platform_gate"
+    ).fetchone()
+
+    assert second.recovery.platform_called_failed == 1
+    assert recovered is not None
+    assert recovered.state is TaskState.CANCELLED
+    assert recovered.cancel_requested is True
+    assert attempt is not None and tuple(attempt) == (
+        "permanent_failure",
+        "worker_crash_after_platform_call",
+    )
+    assert event is not None and str(event["outcome"]) == "failed"
+    assert gate is not None
+    assert gate["active_operation_id"] is None
+    assert gate["quarantine_until"] == _format_time(takeover_at + WORKER_RECOVERY_QUARANTINE)
+    assert gate["quarantine_reason"] == "worker_crash_after_platform_call"
+    if operation_scope == "detail":
+        detail = connection.execute(
+            "SELECT detail_status FROM research_item WHERE job_id = ? AND item_id = 'detail-crash-item'",
+            (job.job_id,),
+        ).fetchone()
+        assert detail is not None and str(detail["detail_status"]) == "failed"
+    else:
+        candidate = connection.execute(
+            """
+            SELECT availability_status FROM candidate_enrichment
+            WHERE job_id = ? AND item_id = 'refresh-crash-item'
+            """,
+            (job.job_id,),
+        ).fetchone()
+        assert candidate is not None and str(candidate["availability_status"]) == "failed"
+
+
+def test_refresh_takeover_recovers_committed_snapshot_without_replaying_call(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 7, 11, 9, 38, tzinfo=UTC)
+    leases = WorkerLeaseRepository(connection)
+    first = leases.acquire_or_takeover("worker-refresh-committed-a", now=now)
+    job, budget_event_id = _insert_refresh_operation(
+        connection,
+        first.fence,
+        phase="platform_called",
+        now=now,
+        committed=True,
+    )
+
+    second = leases.acquire_or_takeover("worker-refresh-committed-b", now=first.expires_at)
+
+    attempt = connection.execute(
+        "SELECT status, error_code FROM shortlist_refresh_attempt WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    candidate = connection.execute(
+        "SELECT availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = 'refresh-crash-item'",
+        (job.job_id,),
+    ).fetchone()
+    event = connection.execute(
+        "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    gate = connection.execute("SELECT active_operation_id, quarantine_until FROM platform_gate").fetchone()
+
+    assert second.recovery == RecoveryReport(committed_checkpoint_recovered=1)
+    assert attempt is not None and tuple(attempt) == ("succeeded", None)
+    assert candidate is not None and str(candidate["availability_status"]) == "succeeded"
+    assert event is not None and str(event["outcome"]) == "completed"
+    assert gate is not None and tuple(gate) == (None, None)
+
+
 def test_takeover_fails_closed_when_gate_and_budget_owner_disagree(
     database: tuple[sqlite3.Connection, Path],
 ) -> None:
@@ -1145,6 +1417,14 @@ def test_expired_static_image_slot_recovers_as_login_pause_without_clearing_risk
     second = leases.acquire_or_takeover("worker-image-b", now=first.expires_at)
     recovery_at = now + WORKER_RECOVERY_QUARANTINE
     assert second.recovery == RecoveryReport(login_wait_until=recovery_at)
+    waiting_gate = connection.execute(
+        """
+        SELECT active_worker_owner_id, active_fencing_token
+        FROM platform_gate WHERE singleton_id = 1
+        """
+    ).fetchone()
+    assert waiting_gate is not None
+    assert tuple(waiting_gate) == (second.fence.owner_id, second.fence.fencing_token)
     third = leases.acquire_or_takeover("worker-image-c", now=recovery_at)
 
     recovered = ResearchRepository(connection).get_job(job.job_id)
@@ -2219,6 +2499,211 @@ def _insert_platform_operation(
             _format_time(now),
         ),
     )
+
+
+def _insert_detail_operation(
+    connection: sqlite3.Connection,
+    fence: WorkerFence,
+    *,
+    phase: str,
+    now: datetime,
+) -> tuple[JobRecord, int]:
+    created = _create_active_job(connection, f"详情崩溃-{phase}", now)
+    connection.execute(
+        "UPDATE research_job SET state = 'collecting_details', revision = revision + 1 WHERE job_id = ?",
+        (created.job_id,),
+    )
+    job = ResearchRepository(connection).get_job(created.job_id)
+    assert job is not None
+    query_id = int(
+        connection.execute(
+            "SELECT query_id FROM query_variant WHERE job_id = ? AND position = 1",
+            (job.job_id,),
+        ).fetchone()[0]
+    )
+    timestamp = _format_time(now)
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES ('detail-crash-item', ?, ?)",
+        (timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, 'detail-crash-item', ?, 'uncertain', 'pending', ?, ?)
+        """,
+        (job.job_id, query_id, timestamp, timestamp),
+    )
+    operation_id = f"detail-{phase}-before-crash"
+    called_at = timestamp if phase == "platform_called" else None
+    budget_event_id = connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at, platform_called_at,
+            outcome, job_revision, worker_owner_id, worker_fencing_token
+        ) VALUES (?, ?, 'detail', ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            operation_id,
+            job.job_id,
+            timestamp,
+            called_at,
+            phase,
+            job.revision,
+            fence.owner_id,
+            fence.fencing_token,
+        ),
+    ).lastrowid
+    assert budget_event_id is not None
+    connection.execute(
+        """
+        INSERT INTO detail_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status, reserved_at
+        ) VALUES (?, 'detail-crash-item', ?, 1, 'reserved', ?)
+        """,
+        (job.job_id, budget_event_id, timestamp),
+    )
+    connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = ?, active_operation_kind = 'detail',
+            active_operation_phase = ?, active_job_id = ?, active_acquired_at = ?,
+            active_called_at = ?, active_worker_owner_id = ?, active_fencing_token = ?,
+            updated_at = ?
+        WHERE singleton_id = 1
+        """,
+        (
+            operation_id,
+            phase,
+            job.job_id,
+            timestamp,
+            called_at,
+            fence.owner_id,
+            fence.fencing_token,
+            timestamp,
+        ),
+    )
+    return job, int(budget_event_id)
+
+
+def _insert_refresh_operation(
+    connection: sqlite3.Connection,
+    fence: WorkerFence,
+    *,
+    phase: str,
+    now: datetime,
+    committed: bool = False,
+) -> tuple[JobRecord, int]:
+    created = _create_active_job(connection, f"刷新崩溃-{phase}-{committed}", now)
+    connection.execute(
+        "UPDATE research_job SET state = 'enriching', revision = revision + 1 WHERE job_id = ?",
+        (created.job_id,),
+    )
+    job = ResearchRepository(connection).get_job(created.job_id)
+    assert job is not None
+    query_id = int(
+        connection.execute(
+            "SELECT query_id FROM query_variant WHERE job_id = ? AND position = 1",
+            (job.job_id,),
+        ).fetchone()[0]
+    )
+    timestamp = _format_time(now)
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES ('refresh-crash-item', ?, ?)",
+        (timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, 'refresh-crash-item', ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job.job_id, query_id, timestamp, timestamp),
+    )
+    availability_status = "succeeded" if committed else "collecting"
+    connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, image_requested,
+            seller_status, image_status, requested_at, updated_at,
+            availability_requested, availability_status
+        ) VALUES (?, 'refresh-crash-item', 1, 1, 0, 'succeeded', 'not_requested', ?, ?, 1, ?)
+        """,
+        (job.job_id, timestamp, timestamp, availability_status),
+    )
+    operation_id = f"refresh-{phase}-{int(committed)}"
+    called_at = timestamp if phase == "platform_called" else None
+    budget_event_id = connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at, platform_called_at,
+            outcome, job_revision, worker_owner_id, worker_fencing_token
+        ) VALUES (?, ?, 'detail', ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            operation_id,
+            job.job_id,
+            timestamp,
+            called_at,
+            phase,
+            job.revision,
+            fence.owner_id,
+            fence.fencing_token,
+        ),
+    ).lastrowid
+    assert budget_event_id is not None
+    attempt_status = "succeeded" if committed else "reserved"
+    attempt_id = connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at
+        ) VALUES (?, 'refresh-crash-item', ?, 1, ?, ?, ?, ?)
+        """,
+        (
+            job.job_id,
+            budget_event_id,
+            attempt_status,
+            timestamp,
+            timestamp if committed else None,
+            timestamp if committed else None,
+        ),
+    ).lastrowid
+    assert attempt_id is not None
+    if committed:
+        connection.execute(
+            """
+            INSERT INTO shortlist_refresh_snapshot(
+                refresh_attempt_id, job_id, item_id, availability_status,
+                checked_at, title, price_cents, source, refresh_snapshot_json
+            ) VALUES (?, ?, 'refresh-crash-item', 'available', ?, '已提交刷新', 230000,
+                      'network_response', '{"availability_status":"available"}')
+            """,
+            (attempt_id, job.job_id, timestamp),
+        )
+    connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = ?, active_operation_kind = 'detail',
+            active_operation_phase = ?, active_job_id = ?, active_acquired_at = ?,
+            active_called_at = ?, active_worker_owner_id = ?, active_fencing_token = ?,
+            updated_at = ?
+        WHERE singleton_id = 1
+        """,
+        (
+            operation_id,
+            phase,
+            job.job_id,
+            timestamp,
+            called_at,
+            fence.owner_id,
+            fence.fencing_token,
+            timestamp,
+        ),
+    )
+    return job, int(budget_event_id)
 
 
 def _set_waiting(

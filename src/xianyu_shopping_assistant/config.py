@@ -6,8 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 APP_DIRECTORY_NAME: Final = "XianyuShoppingAssistant"
+_MAX_IMAGE_URL_LENGTH: Final = 4096
 ALLOWED_NAVIGATION_HOSTS: Final = frozenset(
     {
         "www.goofish.com",
@@ -81,12 +83,12 @@ DEFAULT_SAFETY_POLICY: Final = SafetyPolicy(
         daily_limit=60,
     ),
     detail=NavigationPolicy(
-        min_interval_seconds=15,
-        max_interval_seconds=30,
+        min_interval_seconds=12,
+        max_interval_seconds=24,
         cooldown_after=20,
-        cooldown_seconds=10 * 60,
-        two_hour_limit=40,
-        daily_limit=120,
+        cooldown_seconds=5 * 60,
+        two_hour_limit=60,
+        daily_limit=180,
     ),
     seller=NavigationPolicy(
         min_interval_seconds=20,
@@ -181,6 +183,32 @@ def is_allowed_navigation_host(host: str) -> bool:
 def is_allowed_image_host(host: str) -> bool:
     """判断规范化后的主机是否为允许的图片 CDN 主机。"""
     return _normalize_host(host) in ALLOWED_IMAGE_HOSTS
+
+
+def normalize_allowed_image_url(value: object) -> str | None:
+    """把精确白名单 CDN 的默认端口 HTTP/HTTPS 地址规范为 HTTPS。"""
+    if not isinstance(value, str) or not value or len(value) > _MAX_IMAGE_URL_LENGTH:
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if (
+        scheme not in {"http", "https"}
+        or host not in ALLOWED_IMAGE_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+        or not parsed.path
+        or parsed.fragment
+        or (scheme == "http" and port is not None)
+        or (scheme == "https" and port not in {None, 443})
+    ):
+        return None
+    normalized = urlunsplit(("https", host, parsed.path, parsed.query, ""))
+    return normalized if len(normalized) <= _MAX_IMAGE_URL_LENGTH else None
 
 
 def _fixed_child(root: Path, name: str) -> Path:

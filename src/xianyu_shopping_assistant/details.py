@@ -7,14 +7,15 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, DecimalException
 from enum import StrEnum
 from typing import Final, cast
-from urllib.parse import urlsplit
 
+from xianyu_shopping_assistant.config import normalize_allowed_image_url
 from xianyu_shopping_assistant.search import ParsedSearchItem
 from xianyu_shopping_assistant.text_matching import contains_exclusion_evidence, contains_unnegated_term
 
-POLICY_VERSION: Final = "2026-07-11"
+POLICY_VERSION: Final = "2026-07-14"
 _MAX_PRICE_CENTS: Final = 1_000_000_000_00
-_MAX_IMAGE_URL_LENGTH: Final = 4096
+_MAX_PUBLIC_COMMENTS: Final = 10
+_MAX_PUBLIC_COMMENT_LENGTH: Final = 300
 _TEXT_LIMITS: Final = {
     "title": 1000,
     "description": 20_000,
@@ -22,15 +23,36 @@ _TEXT_LIMITS: Final = {
     "published_at": 200,
     "seller_display_name": 200,
 }
-_ALLOWED_IMAGE_HOSTS: Final = frozenset(
-    {
-        "gw.alicdn.com",
-        "img.alicdn.com",
-        "g-search1.alicdn.com",
-    }
+_PRODUCT_BRAND_ALIASES: Final = {
+    "小米": "xiaomi",
+    "xiaomi": "xiaomi",
+    "红米": "redmi",
+    "redmi": "redmi",
+    "oppo": "oppo",
+    "vivo": "vivo",
+    "华为": "huawei",
+    "huawei": "huawei",
+    "荣耀": "honor",
+    "honor": "honor",
+    "联想": "lenovo",
+    "lenovo": "lenovo",
+    "三星": "samsung",
+    "samsung": "samsung",
+    "苹果": "apple",
+    "apple": "apple",
+}
+_PRODUCT_BRAND_PATTERN: Final = "|".join(
+    re.escape(value) for value in sorted(_PRODUCT_BRAND_ALIASES, key=len, reverse=True)
 )
-_TARGET_MODEL_PATTERN = re.compile(
-    r"小米\s*(?:平板\s*)?(?P<model>\d{1,2}\s*(?:s\s*)?(?:pro|max|ultra)?)",
+_PRODUCT_MODEL_PATTERN: Final = r"\d{1,2}\s*(?:s\s*)?(?:pro|max|ultra)"
+_PRODUCT_MENTION_PATTERN = re.compile(
+    rf"(?<![a-z0-9])(?:(?P<brand>{_PRODUCT_BRAND_PATTERN})\s*)?"
+    rf"(?:(?P<family>pad|平板)\s*)?(?P<model>{_PRODUCT_MODEL_PATTERN})(?![a-z])",
+    re.IGNORECASE,
+)
+_CAPACITY_PATTERN = re.compile(
+    r"(?<!\d)(?P<memory>\d{1,2})\s*(?:g(?:b)?)?\s*[+/]\s*"
+    r"(?P<storage>\d{2,4})\s*(?:g(?:b)?)?(?!\d)",
     re.IGNORECASE,
 )
 _PRICE_VALUE_PATTERN = re.compile(r"^\d+(?:\.\d+)?$")
@@ -68,7 +90,20 @@ _REPAIR_SERVICE_PATTERNS: Final = (
     re.compile(r"专业维修"),
     re.compile(r"(?:换屏|换主板|刷机|扩容)服务"),
 )
-_REPAIR_NEGATION_PATTERN = re.compile(r"(?:无拆无修|无维修|未维修|不需要维修)")
+_REPAIR_HISTORY_PATTERNS: Final = (
+    re.compile(r"维修过"),
+    re.compile(r"(?:有|存在|发现|查到|显示)\s*(?:拆修|维修)(?:记录|痕迹)?"),
+    re.compile(r"(?:拆修|维修)(?:记录|痕迹)\s*[:：]?\s*(?:有|存在)"),
+    re.compile(r"(?:换屏过|换过屏幕?|更换过屏幕?|换主板过|换过主板|更换过主板)"),
+    re.compile(r"(?:维修机|拆修机)"),
+)
+_REPAIR_NEGATION_PATTERN = re.compile(
+    r"(?:不是|并非|非)\s*(?:专业)?维修(?:服务|机)|"
+    r"(?:无拆无修|无拆修|未拆修|没有拆修|没拆修|从未拆修|"
+    r"无维修|未维修|没有维修|从未维修|不需要维修)|"
+    r"维修记录\s*[:：]?\s*(?:无|没有|未发现|0)|"
+    r"(?:没有|未|没|无)(?:换屏|换过屏|更换屏幕|换主板|更换主板)"
+)
 _RENTAL_PATTERNS: Final = (
     re.compile(r"(?:出租|租赁|日租|月租|租机服务)"),
     re.compile(r"按天租"),
@@ -102,6 +137,14 @@ class DetailSource(StrEnum):
     DOM_FALLBACK = "dom_fallback"
 
 
+class AvailabilityStatus(StrEnum):
+    """仅依据商品自身显式公开状态得出的可售结论。"""
+
+    AVAILABLE = "available"
+    UNAVAILABLE = "unavailable"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True, slots=True)
 class ClassificationDecision:
     """列表阶段可解释且可持久化的分类结果。"""
@@ -110,6 +153,21 @@ class ClassificationDecision:
     exclusion_reason: str | None = None
     evidence: tuple[str, ...] = ()
     policy_version: str = POLICY_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductMention:
+    brand: str | None
+    family: str | None
+    model: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ProductTarget:
+    brand: str | None
+    family: str | None
+    model: str
+    capacity: tuple[int, int] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,8 +191,10 @@ class ParsedItemDetail:
     description: str | None
     condition_text: str | None
     published_at: str | None
+    availability_status: AvailabilityStatus
     interaction_metrics: dict[str, int]
     image_urls: tuple[str, ...]
+    public_comments: tuple[str, ...]
     seller: DetailSeller | None
     is_partial: bool
     issues: tuple[str, ...]
@@ -154,14 +214,9 @@ def classify_search_item(
         return ClassificationDecision(Relevance.UNCERTAIN)
 
     title = unicodedata.normalize("NFKC", item.title).casefold()
-    compact_title = _normalize_text(title)
     for term in exclude_terms:
         normalized_term = _normalize_text(term)
-        if (
-            normalized_term
-            and normalized_term in compact_title
-            and _has_unnegated_user_exclusion(title, normalized_term)
-        ):
+        if normalized_term and _has_unnegated_user_exclusion(title, normalized_term):
             return ClassificationDecision(
                 Relevance.EXCLUDED,
                 "user_exclude_term",
@@ -200,15 +255,7 @@ def classify_search_item(
             (accessory_evidence,),
         )
 
-    target_present = _contains_target_model(title, target_model, normalized_target)
-    conflicting_model = _has_explicit_conflicting_model(title, target_model)
-    if target_present and conflicting_model:
-        return ClassificationDecision(Relevance.UNCERTAIN, evidence=(target_model,))
-    if target_present:
-        return ClassificationDecision(Relevance.RELEVANT, evidence=(target_model,))
-    if conflicting_model:
-        return ClassificationDecision(Relevance.EXCLUDED, "wrong_model")
-    return ClassificationDecision(Relevance.UNCERTAIN)
+    return _classify_product_identity(title, target_model, normalized_target)
 
 
 def classify_item_detail_exclusion(
@@ -218,33 +265,52 @@ def classify_item_detail_exclusion(
     exclude_terms: tuple[str, ...] = (),
 ) -> ClassificationDecision | None:
     """用详情公开文本补做硬排除；未形成明确证据时保留原列表分类。"""
-    fields = tuple(
-        value
-        for value in (detail.title, detail.condition_text, detail.description)
-        if value is not None and value.strip()
+    return classify_item_detail_fields(
+        title=detail.title,
+        condition_text=detail.condition_text,
+        description=detail.description,
+        target_model=target_model,
+        exclude_terms=exclude_terms,
     )
+
+
+def classify_item_detail_fields(
+    *,
+    title: str | None,
+    condition_text: str | None,
+    description: str | None,
+    target_model: str,
+    exclude_terms: tuple[str, ...] = (),
+) -> ClassificationDecision | None:
+    """对已持久化的详情文本重跑同一硬排除规则，不依赖解析器来源对象。"""
+    for label, value in (("详情标题", title), ("详情成色", condition_text), ("详情描述", description)):
+        if value is not None and type(value) is not str:
+            raise TypeError(f"{label}必须是文本或空值。")
+    fields = tuple(value for value in (title, condition_text, description) if value is not None and value.strip())
     for term in exclude_terms:
         normalized_term = _normalize_text(term)
-        if normalized_term and any(_has_unnegated_user_exclusion(field, normalized_term) for field in fields):
+        if normalized_term and any(
+            _has_explicit_detail_user_exclusion(field, normalized_term, target_model=target_model) for field in fields
+        ):
             return ClassificationDecision(
                 Relevance.EXCLUDED,
                 "detail_user_exclude_term",
                 (term,),
             )
 
-    if detail.title is None or not detail.title.strip():
+    if title is None or not title.strip():
         return None
     title_decision = classify_search_item(
         ParsedSearchItem(
-            item_id=detail.item_id,
-            title=detail.title,
-            price_cents=detail.price_cents,
-            original_price_cents=detail.original_price_cents,
+            item_id="persisted-detail",
+            title=title,
+            price_cents=None,
+            original_price_cents=None,
             region=None,
             thumbnail_url=None,
             raw_position=1,
             first_position=1,
-            list_snapshot={"item_id": detail.item_id, "title": detail.title},
+            list_snapshot={"item_id": "persisted-detail", "title": title},
         ),
         target_model=target_model,
     )
@@ -339,6 +405,12 @@ def _parse_detail_mapping(
         issues,
     )
     dom_shape = source is DetailSource.DOM_FALLBACK
+    availability_status = _parse_availability_status(
+        item,
+        upstream_shape=upstream_shape,
+        dom_shape=dom_shape,
+        issues=issues,
+    )
     interaction_metrics = _parse_interactions(
         item,
         upstream_shape=upstream_shape,
@@ -348,6 +420,11 @@ def _parse_detail_mapping(
     image_urls = _parse_images(
         item,
         upstream_shape=upstream_shape,
+        dom_shape=dom_shape,
+        issues=issues,
+    )
+    public_comments = _parse_public_comments(
+        item,
         dom_shape=dom_shape,
         issues=issues,
     )
@@ -367,8 +444,10 @@ def _parse_detail_mapping(
         description=description,
         condition_text=condition_text,
         published_at=published_at,
+        availability_status=availability_status,
         interaction_metrics=interaction_metrics,
         image_urls=image_urls,
+        public_comments=public_comments,
         seller=parsed_seller,
         is_partial=bool(deduplicated_issues),
         issues=deduplicated_issues,
@@ -543,6 +622,103 @@ def _parse_interactions(
     return result
 
 
+def _parse_availability_status(
+    item: Mapping[str, object],
+    *,
+    upstream_shape: bool,
+    dom_shape: bool,
+    issues: list[str],
+) -> AvailabilityStatus:
+    if dom_shape:
+        keys = ("availability_status",)
+    elif upstream_shape:
+        keys = ("itemStatusStr", "itemStatusText", "itemStatus", "availabilityStatus")
+    else:
+        keys = ("availabilityStatus", "itemStatusStr", "itemStatusText", "itemStatus")
+
+    parsed_statuses: set[AvailabilityStatus] = set()
+    invalid = False
+    for key in keys:
+        if key not in item:
+            continue
+        value = item[key]
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            invalid = True
+            continue
+        normalized = unicodedata.normalize("NFKC", value).strip().casefold()
+        if normalized in {"available", "在售", "售卖中"}:
+            parsed_statuses.add(AvailabilityStatus.AVAILABLE)
+        elif normalized in {"unavailable", "已售出", "已下架", "交易成功", "已删除"}:
+            parsed_statuses.add(AvailabilityStatus.UNAVAILABLE)
+        elif normalized == "unknown":
+            parsed_statuses.add(AvailabilityStatus.UNKNOWN)
+
+    conclusive_statuses = parsed_statuses - {AvailabilityStatus.UNKNOWN}
+    if len(conclusive_statuses) == 1:
+        return next(iter(conclusive_statuses))
+    if len(conclusive_statuses) > 1:
+        invalid = True
+    if invalid:
+        issues.append("availability_status_invalid")
+    return AvailabilityStatus.UNKNOWN
+
+
+def _parse_public_comments(
+    item: Mapping[str, object],
+    *,
+    dom_shape: bool,
+    issues: list[str],
+) -> tuple[str, ...]:
+    keys = ("public_comments",) if dom_shape else ("comments", "commentList")
+    containers = [item[key] for key in keys if key in item and item[key] is not None]
+    if not containers:
+        return ()
+
+    comments: list[str] = []
+    seen: set[str] = set()
+    for container in containers:
+        if not isinstance(container, Sequence) or isinstance(container, (str, bytes, bytearray)):
+            issues.append("public_comments_invalid")
+            continue
+        for raw_comment in cast(Sequence[object], container):
+            candidate = _dom_comment_text(raw_comment) if dom_shape else _network_comment_text(raw_comment)
+            if candidate is None:
+                issues.append("public_comment_invalid")
+                continue
+            normalized = " ".join(candidate.split())
+            if not normalized:
+                issues.append("public_comment_invalid")
+                continue
+            if len(normalized) > _MAX_PUBLIC_COMMENT_LENGTH:
+                normalized = normalized[:_MAX_PUBLIC_COMMENT_LENGTH]
+                issues.append("public_comment_truncated")
+            if normalized in seen:
+                continue
+            if len(comments) == _MAX_PUBLIC_COMMENTS:
+                issues.append("public_comments_truncated")
+                return tuple(comments)
+            seen.add(normalized)
+            comments.append(normalized)
+    return tuple(comments)
+
+
+def _network_comment_text(raw_comment: object) -> str | None:
+    comment = _as_mapping(raw_comment)
+    if comment is None:
+        return None
+    for key in ("content", "text", "comment"):
+        value = comment.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _dom_comment_text(raw_comment: object) -> str | None:
+    return raw_comment if isinstance(raw_comment, str) else None
+
+
 def _parse_images(
     item: Mapping[str, object],
     *,
@@ -562,12 +738,13 @@ def _parse_images(
         if upstream_shape:
             image_mapping = _as_mapping(raw_image)
             candidate = None if image_mapping is None else image_mapping.get("url")
-        if not isinstance(candidate, str) or not _is_allowed_image_url(candidate):
+        normalized = normalize_allowed_image_url(candidate)
+        if normalized is None:
             issues.append("image_url_invalid")
             continue
-        if candidate not in seen:
-            seen.add(candidate)
-            images.append(candidate)
+        if normalized not in seen:
+            seen.add(normalized)
+            images.append(normalized)
     if not images:
         issues.append("image_urls_empty")
     return tuple(images)
@@ -699,22 +876,6 @@ def _nonnegative_integer(value: object, *, accept_numeric_strings: bool) -> int 
     return None
 
 
-def _is_allowed_image_url(value: str) -> bool:
-    if not value or len(value) > _MAX_IMAGE_URL_LENGTH:
-        return False
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    return (
-        parsed.scheme.lower() in {"http", "https"}
-        and parsed.hostname is not None
-        and parsed.hostname.lower() in _ALLOWED_IMAGE_HOSTS
-        and parsed.username is None
-        and parsed.password is None
-    )
-
-
 def _as_mapping(value: object | None) -> Mapping[str, object] | None:
     if not isinstance(value, Mapping):
         return None
@@ -749,6 +910,87 @@ def _assert_identity(actual_item_id: str, expected_item_id: str) -> None:
 def _normalize_text(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
     return "".join(character for character in normalized if character.isalnum())
+
+
+def _classify_product_identity(
+    title: str,
+    target_model: str,
+    normalized_target: str,
+) -> ClassificationDecision:
+    """比较有限的平板身份字段，缺失证据保留，明确冲突才排除。"""
+    target = _parse_product_target(target_model)
+    if target is None:
+        relevance = Relevance.RELEVANT if normalized_target in _normalize_text(title) else Relevance.UNCERTAIN
+        return ClassificationDecision(relevance, evidence=(target_model,) if relevance is Relevance.RELEVANT else ())
+
+    mentions = _parse_product_mentions(title)
+    models = {mention.model for mention in mentions}
+    if target.model not in models:
+        if models:
+            return ClassificationDecision(Relevance.EXCLUDED, "wrong_model", tuple(sorted(models)))
+        return ClassificationDecision(Relevance.UNCERTAIN)
+    if any(model != target.model for model in models):
+        return ClassificationDecision(Relevance.UNCERTAIN, evidence=(target_model, "mixed_model"))
+
+    target_mentions = tuple(mention for mention in mentions if mention.model == target.model)
+    brands = {mention.brand for mention in target_mentions if mention.brand is not None}
+    if target.brand is not None:
+        if brands and target.brand not in brands:
+            return ClassificationDecision(Relevance.EXCLUDED, "wrong_brand", tuple(sorted(brands)))
+        if target.brand in brands and any(brand != target.brand for brand in brands):
+            return ClassificationDecision(Relevance.UNCERTAIN, evidence=(target_model, "mixed_brand"))
+        if target.brand not in brands:
+            return ClassificationDecision(Relevance.UNCERTAIN, evidence=(target_model, "brand_missing"))
+
+    capacities = _parse_capacities(title)
+    if target.capacity is not None:
+        if capacities and target.capacity not in capacities:
+            evidence = tuple(f"{memory}+{storage}" for memory, storage in sorted(capacities))
+            return ClassificationDecision(Relevance.EXCLUDED, "wrong_capacity", evidence)
+        if target.capacity in capacities and any(capacity != target.capacity for capacity in capacities):
+            return ClassificationDecision(Relevance.UNCERTAIN, evidence=(target_model, "mixed_capacity"))
+        if target.capacity not in capacities:
+            return ClassificationDecision(Relevance.UNCERTAIN, evidence=(target_model, "capacity_missing"))
+
+    return ClassificationDecision(Relevance.RELEVANT, evidence=(target_model,))
+
+
+def _parse_product_target(value: str) -> _ProductTarget | None:
+    mentions = _parse_product_mentions(value)
+    if not mentions:
+        return None
+    mention = mentions[0]
+    capacities = _parse_capacities(value)
+    capacity = next(iter(capacities)) if len(capacities) == 1 else None
+    return _ProductTarget(
+        brand=mention.brand,
+        family=mention.family,
+        model=mention.model,
+        capacity=capacity,
+    )
+
+
+def _parse_product_mentions(value: str) -> tuple[_ProductMention, ...]:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    mentions: list[_ProductMention] = []
+    for match in _PRODUCT_MENTION_PATTERN.finditer(normalized):
+        raw_brand = match.group("brand")
+        raw_family = match.group("family")
+        mentions.append(
+            _ProductMention(
+                brand=None if raw_brand is None else _PRODUCT_BRAND_ALIASES[raw_brand.casefold()],
+                family=None if raw_family is None else "pad",
+                model=_normalize_text(match.group("model")),
+            )
+        )
+    return tuple(mentions)
+
+
+def _parse_capacities(value: str) -> frozenset[tuple[int, int]]:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return frozenset(
+        (int(match.group("memory")), int(match.group("storage"))) for match in _CAPACITY_PATTERN.finditer(normalized)
+    )
 
 
 def _first_pattern_match(text: str, patterns: tuple[re.Pattern[str], ...]) -> str | None:
@@ -804,7 +1046,7 @@ def _category_exclusion_is_negated(title: str, normalized_term: str) -> bool:
 
 def _category_has_positive_evidence(clause: str, normalized_term: str) -> bool:
     if normalized_term == "维修":
-        return _first_unnegated_pattern_match(clause, _REPAIR_SERVICE_PATTERNS, _REPAIR_NEGATION_PATTERN) is not None
+        return _repair_exclusion_evidence(clause) is not None
     if normalized_term == "求购":
         return _first_unnegated_pattern_match(clause, _WANTED_PATTERNS, _WANTED_NEGATION_PATTERN) is not None
     if normalized_term in {"租赁", "出租", "租"}:
@@ -814,6 +1056,8 @@ def _category_has_positive_evidence(clause: str, normalized_term: str) -> bool:
 
 def _has_unnegated_user_exclusion(title: str, normalized_term: str) -> bool:
     """只有至少一个未被明确否定的用户排除词命中时才排除。"""
+    if normalized_term == "维修":
+        return _repair_exclusion_evidence(title) is not None
     if normalized_term not in {"配件", "维修", "求购", "租赁", "出租", "租"}:
         return contains_exclusion_evidence(title, normalized_term)
     main_unit_with_accessories = normalized_term == "配件" and _MAIN_UNIT_PATTERN.search(title) is not None
@@ -830,6 +1074,20 @@ def _has_unnegated_user_exclusion(title: str, normalized_term: str) -> bool:
         elif contains_exclusion_evidence(clause, normalized_term):
             return True
     return False
+
+
+def _has_explicit_detail_user_exclusion(
+    value: str,
+    normalized_term: str,
+    *,
+    target_model: str,
+) -> bool:
+    if normalized_term != "配件":
+        return _has_unnegated_user_exclusion(value, normalized_term)
+    return (
+        _accessory_only_evidence(value, target_model) is not None
+        or _ACCESSORY_SEPARATE_SALE_PATTERN.search(value) is not None
+    )
 
 
 def _accessory_only_evidence(title: str, target_model: str) -> str | None:
@@ -849,40 +1107,25 @@ def _accessory_only_evidence(title: str, target_model: str) -> str | None:
     compact_title = _normalize_text(title)
     for accessory in _ACCESSORY_NOUNS:
         normalized_accessory = _normalize_text(accessory)
-        for prefix in (target_token, f"{target_token}原装"):
-            evidence = f"{prefix}{normalized_accessory}"
-            if evidence in compact_title:
-                return evidence
+        match = re.search(
+            rf"(?<!\d){re.escape(target_token)}(?:\d{{3,6}})?(?:原装|全新|专用)?{re.escape(normalized_accessory)}",
+            compact_title,
+        )
+        if match is not None:
+            return match.group(0)
     return None
 
 
-def _contains_target_model(title: str, target_model: str, normalized_target: str) -> bool:
-    compact_title = _normalize_text(title)
-    if normalized_target in compact_title:
-        return True
-    target_token = _target_model_token(target_model)
-    if target_token is None:
-        return False
-    return re.search(rf"(?<!\d){re.escape(target_token)}", compact_title) is not None
+def _repair_exclusion_evidence(text: str) -> str | None:
+    service = _first_unnegated_pattern_match(text, _REPAIR_SERVICE_PATTERNS, _REPAIR_NEGATION_PATTERN)
+    if service is not None:
+        return service
+    return _first_unnegated_pattern_match(text, _REPAIR_HISTORY_PATTERNS, _REPAIR_NEGATION_PATTERN)
 
 
 def _target_model_token(target_model: str) -> str | None:
-    target_match = _TARGET_MODEL_PATTERN.search(unicodedata.normalize("NFKC", target_model).casefold())
-    if target_match is None:
-        return None
-    token = _normalize_text(target_match.group("model"))
-    return token if token and any(character.isalpha() for character in token) else None
-
-
-def _has_explicit_conflicting_model(title: str, target_model: str) -> bool:
-    target_token = _target_model_token(target_model)
-    if target_token is None:
-        return False
-    for match in _TARGET_MODEL_PATTERN.finditer(title):
-        candidate = _normalize_text(match.group("model"))
-        if candidate != target_token and any(character.isalpha() for character in candidate):
-            return True
-    return False
+    target = _parse_product_target(target_model)
+    return None if target is None else target.model
 
 
 def _has_network_detail_evidence(item: Mapping[str, object], *, upstream_shape: bool) -> bool:
@@ -898,6 +1141,12 @@ def _has_network_detail_evidence(item: Mapping[str, object], *, upstream_shape: 
             "browseCnt",
             "itemLabelExtList",
             "imageInfos",
+            "itemStatusStr",
+            "itemStatusText",
+            "itemStatus",
+            "availabilityStatus",
+            "comments",
+            "commentList",
         )
         if upstream_shape
         else (
@@ -909,6 +1158,12 @@ def _has_network_detail_evidence(item: Mapping[str, object], *, upstream_shape: 
             "publishedAt",
             "interactionMetrics",
             "imageUrls",
+            "availabilityStatus",
+            "itemStatusStr",
+            "itemStatusText",
+            "itemStatus",
+            "comments",
+            "commentList",
         )
     )
     return any(item.get(key) not in (None, "", (), [], {}) for key in keys)

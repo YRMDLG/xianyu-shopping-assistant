@@ -144,6 +144,13 @@ class NavigationKind(StrEnum):
     SELLER = "seller"
 
 
+class NavigationScope(StrEnum):
+    """区分共享预算种类下的受限内部调用场景。"""
+
+    DEFAULT = "default"
+    SHORTLIST_REFRESH = "shortlist_refresh"
+
+
 _REQUIRED_JOB_STATE: Final = {
     NavigationKind.SEARCH: TaskState.COLLECTING_SEARCH,
     NavigationKind.DETAIL: TaskState.COLLECTING_DETAILS,
@@ -551,6 +558,7 @@ class SafetyRepository:
         reservation_id: str,
         *,
         expected_job_revision: int,
+        scope: NavigationScope = NavigationScope.DEFAULT,
         worker_fence: WorkerFenceIdentity | None = None,
         prepare_call: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
@@ -559,6 +567,14 @@ class SafetyRepository:
         current_time = _ensure_utc(now)
         _validate_identifier(job_id, "任务 ID")
         _validate_identifier(reservation_id, "预留 ID")
+        required_state = _navigation_job_state(kind, scope)
+        if required_state is None:
+            raise SafetyInputError("平台导航场景与预算种类不匹配。")
+        if scope is NavigationScope.SHORTLIST_REFRESH:
+            if worker_fence is None:
+                raise SafetyInputError("短名单在售刷新必须持有 worker 租约。")
+            if prepare_call is None:
+                raise SafetyInputError("短名单在售刷新必须原子绑定刷新检查点。")
         self._raise_if_process_blocked()
         with self._transaction():
             if worker_fence is not None:
@@ -590,7 +606,7 @@ class SafetyRepository:
                 )
             if state not in _ACTIVE_PLATFORM_STATES:
                 raise SafetyInputError("当前任务状态不能产生平台调用。")
-            if state is not _REQUIRED_JOB_STATE[kind]:
+            if state is not required_state:
                 raise SafetyInputError("导航种类与当前任务阶段不匹配。")
 
             existing = self._connection.execute(
@@ -609,6 +625,12 @@ class SafetyRepository:
                         worker_fence=worker_fence,
                     )
                     self._assert_event_worker_fence(existing, worker_fence)
+                    if scope is NavigationScope.SHORTLIST_REFRESH and not _is_shortlist_refresh_binding(
+                        self._connection,
+                        budget_event_id=int(existing["budget_event_id"]),
+                        job_id=job_id,
+                    ):
+                        raise SafetyStorageError("短名单在售刷新预留缺少受限候选绑定。")
                     return ReservationDecision(
                         status=ReservationStatus.GRANTED,
                         reservation_id=reservation_id,
@@ -700,6 +722,12 @@ class SafetyRepository:
             if prepare_call is not None:
                 with self._trip_failure_guard():
                     prepare_call(self._connection, budget_event_id)
+            if scope is NavigationScope.SHORTLIST_REFRESH and not _is_shortlist_refresh_binding(
+                self._connection,
+                budget_event_id=budget_event_id,
+                job_id=job_id,
+            ):
+                raise SafetyStorageError("短名单在售刷新未能原子绑定受限候选。")
             return ReservationDecision(
                 status=ReservationStatus.GRANTED,
                 reservation_id=reservation_id,
@@ -711,6 +739,7 @@ class SafetyRepository:
         self,
         reservation_id: str,
         *,
+        scope: NavigationScope = NavigationScope.DEFAULT,
         worker_fence: WorkerFenceIdentity | None = None,
         now: datetime | None = None,
     ) -> None:
@@ -746,16 +775,33 @@ class SafetyRepository:
                 (event["job_id"],),
             ).fetchone()
             kind = NavigationKind(str(event["navigation_kind"]))
+            required_state = _navigation_job_state(kind, scope)
             reserved_at = _parse_time(str(event["reserved_at"]))
             state = None if job is None else TaskState(str(job["state"]))
+            refresh_binding_valid = scope is not NavigationScope.SHORTLIST_REFRESH or _is_shortlist_refresh_binding(
+                self._connection,
+                budget_event_id=int(event["budget_event_id"]),
+                job_id=str(event["job_id"]),
+            )
             is_stale = (
                 job is None
                 or bool(job["cancel_requested"])
                 or int(job["revision"]) != int(event["job_revision"])
-                or state is not _REQUIRED_JOB_STATE[kind]
+                or required_state is None
+                or state is not required_state
+                or not refresh_binding_valid
                 or current_time - reserved_at > _RESERVATION_TTL
             )
             if is_stale:
+                if _is_shortlist_refresh_event(
+                    self._connection,
+                    budget_event_id=int(event["budget_event_id"]),
+                ):
+                    _settle_shortlist_refresh_without_call(
+                        self._connection,
+                        budget_event_id=int(event["budget_event_id"]),
+                        settled_at=current_time,
+                    )
                 self._connection.execute(
                     """
                     UPDATE budget_event SET outcome = 'cancelled_without_call'
@@ -806,19 +852,35 @@ class SafetyRepository:
                 self._assert_unfenced_research_allowed()
             else:
                 self._assert_worker_lease(worker_fence, current_time)
-                if outcome is CompletionOutcome.COMPLETED:
-                    raise SafetyInputError("持租约的成功调用必须与领域检查点原子提交。")
             row = self._connection.execute(
                 "SELECT * FROM budget_event WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
                 raise SafetyInputError("平台调用预留不存在。")
+            if outcome is CompletionOutcome.COMPLETED and _is_shortlist_refresh_event(
+                self._connection,
+                budget_event_id=int(row["budget_event_id"]),
+            ):
+                raise SafetyInputError("短名单在售刷新成功必须与领域检查点原子提交。")
+            if worker_fence is not None and outcome is CompletionOutcome.COMPLETED:
+                raise SafetyInputError("持租约的成功调用必须与领域检查点原子提交。")
+            is_shortlist_refresh = _is_shortlist_refresh_event(
+                self._connection,
+                budget_event_id=int(row["budget_event_id"]),
+            )
             current = str(row["outcome"])
             if current == outcome.value:
+                if outcome is CompletionOutcome.FAILED and is_shortlist_refresh:
+                    _assert_shortlist_refresh_failure_settled(
+                        self._connection,
+                        budget_event_id=int(row["budget_event_id"]),
+                    )
                 return
             if current != ReservationOutcome.PLATFORM_CALLED.value:
                 raise ReservationUsedError("平台调用不处于可结束状态。")
+            if outcome is CompletionOutcome.FAILED and is_shortlist_refresh and failure_checkpoint is None:
+                raise SafetyInputError("短名单在售刷新失败必须与领域检查点原子提交。")
             self._assert_event_worker_fence(row, worker_fence)
             self._assert_active_operation(
                 reservation_id,
@@ -832,6 +894,11 @@ class SafetyRepository:
                     failure_checkpoint(self._connection, int(row["budget_event_id"]))
                 if worker_fence is not None:
                     self._assert_worker_lease(worker_fence, current_time)
+                if is_shortlist_refresh:
+                    _assert_shortlist_refresh_failure_settled(
+                        self._connection,
+                        budget_event_id=int(row["budget_event_id"]),
+                    )
             self._connection.execute(
                 "UPDATE budget_event SET outcome = ? WHERE reservation_id = ?",
                 (outcome.value, reservation_id),
@@ -847,6 +914,7 @@ class SafetyRepository:
         reservation_id: str,
         checkpoint: Callable[[sqlite3.Connection], None],
         *,
+        scope: NavigationScope = NavigationScope.DEFAULT,
         worker_fence: WorkerFenceIdentity,
         cancelled_checkpoint: Callable[[sqlite3.Connection, int], None] | None = None,
         now: datetime | None = None,
@@ -878,6 +946,12 @@ class SafetyRepository:
                 (event["job_id"],),
             ).fetchone()
             kind = NavigationKind(str(event["navigation_kind"]))
+            required_state = _navigation_job_state(kind, scope)
+            refresh_binding_valid = scope is not NavigationScope.SHORTLIST_REFRESH or _is_shortlist_refresh_binding(
+                self._connection,
+                budget_event_id=int(event["budget_event_id"]),
+                job_id=str(event["job_id"]),
+            )
             job_was_cancelled = bool(
                 job is not None
                 and bool(job["cancel_requested"])
@@ -888,6 +962,14 @@ class SafetyRepository:
                     raise WorkerLeaseLostError("任务已取消且缺少取消检查点，禁止丢弃平台结果。")
                 cancelled_checkpoint(self._connection, int(event["budget_event_id"]))
                 self._assert_worker_lease(worker_fence, current_time)
+                if _is_shortlist_refresh_event(
+                    self._connection,
+                    budget_event_id=int(event["budget_event_id"]),
+                ):
+                    _assert_shortlist_refresh_cancelled_settled(
+                        self._connection,
+                        budget_event_id=int(event["budget_event_id"]),
+                    )
                 cursor = self._connection.execute(
                     """
                     UPDATE budget_event SET outcome = 'failed'
@@ -907,10 +989,20 @@ class SafetyRepository:
             if (
                 job is None
                 or int(job["revision"]) != int(event["job_revision"])
-                or TaskState(str(job["state"])) is not _REQUIRED_JOB_STATE[kind]
+                or required_state is None
+                or TaskState(str(job["state"])) is not required_state
+                or not refresh_binding_valid
             ):
                 raise WorkerLeaseLostError("任务检查点已变化，旧 worker 禁止提交平台结果。")
             checkpoint(self._connection)
+            if _is_shortlist_refresh_event(
+                self._connection,
+                budget_event_id=int(event["budget_event_id"]),
+            ):
+                _assert_shortlist_refresh_completion_settled(
+                    self._connection,
+                    budget_event_id=int(event["budget_event_id"]),
+                )
             self._assert_worker_lease(worker_fence, current_time)
             cursor = self._connection.execute(
                 """
@@ -952,6 +1044,15 @@ class SafetyRepository:
                 raise SafetyInputError("平台调用预留不存在。")
             current = str(row["outcome"])
             if current == ReservationOutcome.CANCELLED_WITHOUT_CALL.value:
+                if _is_shortlist_refresh_event(
+                    self._connection,
+                    budget_event_id=int(row["budget_event_id"]),
+                ):
+                    _settle_shortlist_refresh_without_call(
+                        self._connection,
+                        budget_event_id=int(row["budget_event_id"]),
+                        settled_at=current_time,
+                    )
                 return
             if current != ReservationOutcome.RESERVED.value:
                 raise ReservationUsedError("已经发生的平台调用不能释放预算。")
@@ -963,6 +1064,15 @@ class SafetyRepository:
                 job_id=str(row["job_id"]),
                 worker_fence=worker_fence,
             )
+            if _is_shortlist_refresh_event(
+                self._connection,
+                budget_event_id=int(row["budget_event_id"]),
+            ):
+                _settle_shortlist_refresh_without_call(
+                    self._connection,
+                    budget_event_id=int(row["budget_event_id"]),
+                    settled_at=current_time,
+                )
             self._connection.execute(
                 """
                 UPDATE budget_event SET outcome = 'cancelled_without_call'
@@ -996,11 +1106,12 @@ class SafetyRepository:
             self._process_risk_paused = True
         timestamp = _format_time(current_time)
         checkpoint_failed = False
+        worker_lease_live = True
         with self._trip_failure_guard(), self._transaction():
             if worker_fence is None:
                 self._assert_unfenced_research_allowed()
             else:
-                self._assert_worker_lease(worker_fence, current_time)
+                worker_lease_live = self._assert_worker_risk_identity(worker_fence, current_time)
             event = self._connection.execute(
                 """
                 SELECT * FROM budget_event
@@ -1022,6 +1133,10 @@ class SafetyRepository:
                 ReservationOutcome.PLATFORM_CALLED.value,
                 job_id=job_id,
                 worker_fence=worker_fence,
+            )
+            is_shortlist_refresh = _is_shortlist_refresh_event(
+                self._connection,
+                budget_event_id=int(event["budget_event_id"]),
             )
 
             if signal.kind is RiskKind.LOGIN_REQUIRED:
@@ -1065,12 +1180,18 @@ class SafetyRepository:
                     ),
                 )
 
-            if failure_checkpoint is not None:
+            checkpoint_succeeded = False
+            if worker_lease_live and failure_checkpoint is not None:
                 self._connection.execute("SAVEPOINT risk_failure_checkpoint")
                 try:
                     failure_checkpoint(self._connection, int(event["budget_event_id"]))
                     if worker_fence is not None:
                         self._assert_worker_lease(worker_fence, current_time)
+                    if is_shortlist_refresh:
+                        _assert_shortlist_refresh_failure_settled(
+                            self._connection,
+                            budget_event_id=int(event["budget_event_id"]),
+                        )
                 except WorkerLeaseLostError:
                     self._connection.execute("ROLLBACK TO SAVEPOINT risk_failure_checkpoint")
                     self._connection.execute("RELEASE SAVEPOINT risk_failure_checkpoint")
@@ -1081,6 +1202,24 @@ class SafetyRepository:
                     checkpoint_failed = True
                 else:
                     self._connection.execute("RELEASE SAVEPOINT risk_failure_checkpoint")
+                    checkpoint_succeeded = True
+            if worker_fence is not None and not worker_lease_live:
+                _settle_expired_worker_risk_operation(
+                    self._connection,
+                    event=event,
+                    kind=kind,
+                    failed_at=current_time,
+                )
+            elif is_shortlist_refresh and not checkpoint_succeeded:
+                if failure_checkpoint is None:
+                    checkpoint_failed = True
+                _fallback_shortlist_refresh_failure(
+                    self._connection,
+                    budget_event_id=int(event["budget_event_id"]),
+                    failed_at=current_time,
+                )
+                if worker_fence is not None:
+                    self._assert_worker_lease(worker_fence, current_time)
 
             self._connection.execute(
                 """
@@ -1152,7 +1291,6 @@ class SafetyRepository:
         timestamp = _format_time(current_time)
         checkpoint_failed = False
         with self._trip_failure_guard(), self._transaction():
-            self._assert_worker_lease(worker_fence, current_time)
             risk = self._connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()
             job = self._connection.execute(
                 "SELECT state, revision, cancel_requested FROM research_job WHERE job_id = ?",
@@ -1171,22 +1309,27 @@ class SafetyRepository:
                     return
                 if str(gate["active_operation_id"]) != operation_id:
                     raise SafetyInputError("风险已暂停，当前静态资源操作不再拥有平台单飞槽。")
+                self._assert_worker_risk_identity(worker_fence, current_time)
                 self._assert_active_operation(
                     operation_id,
                     _STATIC_RESOURCE_OPERATION_KIND,
                     ReservationOutcome.PLATFORM_CALLED.value,
                     job_id=None,
+                    worker_fence=worker_fence,
                 )
                 self._release_active_operation(
                     operation_id,
                     expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                    worker_fence=worker_fence,
                 )
                 return
+            worker_lease_live = self._assert_worker_risk_identity(worker_fence, current_time)
             self._assert_active_operation(
                 operation_id,
                 _STATIC_RESOURCE_OPERATION_KIND,
                 ReservationOutcome.PLATFORM_CALLED.value,
                 job_id=None,
+                worker_fence=worker_fence,
             )
 
             risk_cursor = self._connection.execute(
@@ -1213,7 +1356,8 @@ class SafetyRepository:
                 )
 
             checkpoint_allowed = bool(
-                not bool(job["cancel_requested"])
+                worker_lease_live
+                and not bool(job["cancel_requested"])
                 and int(job["revision"]) == expected_job_revision
                 and TaskState(str(job["state"])) is TaskState.ENRICHING
             )
@@ -1236,6 +1380,7 @@ class SafetyRepository:
             self._release_active_operation(
                 operation_id,
                 expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
             )
 
             placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
@@ -1303,6 +1448,7 @@ class SafetyRepository:
                 job_id=None,
                 acquired_at=current_time,
                 called_at=current_time,
+                worker_fence=worker_fence,
             )
 
     def finish_static_resource_call(
@@ -1323,10 +1469,12 @@ class SafetyRepository:
                 _STATIC_RESOURCE_OPERATION_KIND,
                 ReservationOutcome.PLATFORM_CALLED.value,
                 job_id=None,
+                worker_fence=worker_fence,
             )
             self._release_active_operation(
                 operation_id,
                 expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
             )
 
     def begin_login_call(
@@ -1567,9 +1715,42 @@ class SafetyRepository:
                         job_id=str(event["job_id"]),
                         worker_fence=worker_fence,
                     )
-                    if failure_checkpoint is not None:
+                    is_shortlist_refresh = _is_shortlist_refresh_event(
+                        self._connection,
+                        budget_event_id=int(event["budget_event_id"]),
+                    )
+                    refresh_checkpoint_succeeded = False
+                    if is_shortlist_refresh and failure_checkpoint is not None:
+                        self._connection.execute("SAVEPOINT fail_closed_refresh_checkpoint")
+                        try:
+                            failure_checkpoint(self._connection, int(event["budget_event_id"]))
+                            if worker_fence is not None:
+                                self._assert_worker_lease(worker_fence, current_time)
+                            _assert_shortlist_refresh_failure_settled(
+                                self._connection,
+                                budget_event_id=int(event["budget_event_id"]),
+                            )
+                        except WorkerLeaseLostError:
+                            self._connection.execute("ROLLBACK TO SAVEPOINT fail_closed_refresh_checkpoint")
+                            self._connection.execute("RELEASE SAVEPOINT fail_closed_refresh_checkpoint")
+                            raise
+                        except Exception:
+                            self._connection.execute("ROLLBACK TO SAVEPOINT fail_closed_refresh_checkpoint")
+                            self._connection.execute("RELEASE SAVEPOINT fail_closed_refresh_checkpoint")
+                        else:
+                            self._connection.execute("RELEASE SAVEPOINT fail_closed_refresh_checkpoint")
+                            refresh_checkpoint_succeeded = True
+                    elif not is_shortlist_refresh and failure_checkpoint is not None:
                         with self._trip_failure_guard():
                             failure_checkpoint(self._connection, int(event["budget_event_id"]))
+                        if worker_fence is not None:
+                            self._assert_worker_lease(worker_fence, current_time)
+                    if is_shortlist_refresh and not refresh_checkpoint_succeeded:
+                        _fallback_shortlist_refresh_failure(
+                            self._connection,
+                            budget_event_id=int(event["budget_event_id"]),
+                            failed_at=current_time,
+                        )
                         if worker_fence is not None:
                             self._assert_worker_lease(worker_fence, current_time)
                     self._connection.execute(
@@ -1853,6 +2034,23 @@ class SafetyRepository:
         ):
             raise WorkerLeaseLostError("worker 租约已过期或被接管，禁止继续平台操作。")
 
+    def _assert_worker_risk_identity(
+        self,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime,
+    ) -> bool:
+        """确认风险报告者尚未被接管，并返回其租约是否仍有效。"""
+        worker_owner_id, fencing_token = _worker_fence_values(worker_fence)
+        row = self._connection.execute(
+            """
+            SELECT owner_id, fencing_token, expires_at
+            FROM worker_lease WHERE lease_name = 'platform'
+            """
+        ).fetchone()
+        if row is None or str(row["owner_id"]) != worker_owner_id or int(row["fencing_token"]) != fencing_token:
+            raise WorkerLeaseLostError("风险响应所属 worker 已被接管，旧执行器禁止修改安全状态。")
+        return _parse_time(str(row["expires_at"])) > now
+
     def _assert_unfenced_research_allowed(self) -> None:
         row = self._connection.execute("SELECT 1 FROM worker_lease WHERE lease_name = 'platform'").fetchone()
         if row is not None:
@@ -2090,6 +2288,7 @@ class GuardedPlatformNavigator:
         job_id: str,
         expected_job_revision: int,
         kind: NavigationKind,
+        scope: NavigationScope = NavigationScope.DEFAULT,
         operation_key: str,
         operation: Callable[[], Awaitable[NavigationResponse[T]]],
         commit_success: Callable[[sqlite3.Connection, T], None] | None = None,
@@ -2101,6 +2300,14 @@ class GuardedPlatformNavigator:
         """持锁直到平台结果已完成记账或原子触发暂停。"""
         if self._worker_fence is not None and commit_success is None:
             raise SafetyInputError("持租约的平台调用必须提供原子检查点提交器。")
+        if scope is NavigationScope.SHORTLIST_REFRESH and (
+            self._worker_fence is None
+            or commit_success is None
+            or prepare_call is None
+            or failure_checkpoint is None
+            or cancelled_checkpoint is None
+        ):
+            raise SafetyInputError("短名单在售刷新必须持有 worker 租约并提供完整原子检查点。")
         async with self._platform_lock:
             reserve_time = self._stage_time(now)
             decision = self._repository.reserve(
@@ -2108,6 +2315,7 @@ class GuardedPlatformNavigator:
                 kind,
                 operation_key,
                 expected_job_revision=expected_job_revision,
+                scope=scope,
                 worker_fence=self._worker_fence,
                 prepare_call=prepare_call,
                 now=reserve_time,
@@ -2120,6 +2328,7 @@ class GuardedPlatformNavigator:
                 raise TaskNavigationLimitError("当前任务已达到卖家页面安全上限。")
             self._repository.authorize_platform_call(
                 operation_key,
+                scope=scope,
                 worker_fence=self._worker_fence,
                 now=self._stage_time(now),
             )
@@ -2203,6 +2412,7 @@ class GuardedPlatformNavigator:
                 self._repository.complete_with_checkpoint(
                     operation_key,
                     lambda connection: commit_success(connection, response.value),
+                    scope=scope,
                     worker_fence=self._worker_fence,
                     cancelled_checkpoint=cancelled_checkpoint,
                     now=self._stage_time(now),
@@ -2334,6 +2544,358 @@ def _safe_signal_json(kind: NavigationKind | str, signal: RiskSignal) -> str:
     if signal.business_code is not None:
         details["business_code"] = signal.business_code.value
     return json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _navigation_job_state(kind: NavigationKind, scope: NavigationScope) -> TaskState | None:
+    if scope is NavigationScope.DEFAULT:
+        return _REQUIRED_JOB_STATE[kind]
+    if scope is NavigationScope.SHORTLIST_REFRESH and kind is NavigationKind.DETAIL:
+        return TaskState.ENRICHING
+    return None
+
+
+def _is_shortlist_refresh_binding(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    job_id: str,
+) -> bool:
+    row = connection.execute(
+        """
+        SELECT 1
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt
+          ON attempt.budget_event_id = event.budget_event_id
+         AND attempt.job_id = event.job_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN candidate_scan scan ON scan.job_id = attempt.job_id
+        JOIN candidate_scan_item scanned
+          ON scanned.job_id = attempt.job_id AND scanned.item_id = attempt.item_id
+        WHERE event.budget_event_id = ? AND event.job_id = ?
+          AND event.navigation_kind = 'detail'
+          AND event.outcome IN ('reserved', 'platform_called')
+          AND attempt.status = 'reserved'
+          AND candidate.availability_requested = 1
+          AND candidate.availability_status = 'collecting'
+          AND scan.complete = 1 AND scan.shortlist_bound_at IS NOT NULL
+        LIMIT 1
+        """,
+        (budget_event_id, job_id),
+    ).fetchone()
+    return row is not None
+
+
+def _is_shortlist_refresh_event(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM shortlist_refresh_attempt WHERE budget_event_id = ? LIMIT 1",
+        (budget_event_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _settle_shortlist_refresh_without_call(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    settled_at: datetime,
+) -> None:
+    """原子取消未外呼的刷新尝试，并按任务状态恢复或跳过候选。"""
+    row = connection.execute(
+        """
+        SELECT attempt.refresh_attempt_id, attempt.status, attempt.reserved_at,
+               attempt.job_id, attempt.item_id,
+               candidate.availability_requested, candidate.availability_status,
+               job.state, job.cancel_requested
+        FROM shortlist_refresh_attempt attempt
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN research_job job ON job.job_id = attempt.job_id
+        WHERE attempt.budget_event_id = ?
+        """,
+        (budget_event_id,),
+    ).fetchone()
+    if row is None:
+        raise SafetyStorageError("短名单在售刷新预留缺少可收敛的候选绑定。")
+
+    attempt_status = str(row["status"])
+    timestamp = _format_time(settled_at)
+    if attempt_status in {"reserved", "started"}:
+        cursor = connection.execute(
+            """
+            UPDATE shortlist_refresh_attempt
+            SET status = 'cancelled', started_at = COALESCE(started_at, reserved_at),
+                finished_at = ?, error_code = 'cancelled_before_platform_call',
+                safe_details_json = '{"error_code":"cancelled_before_platform_call"}'
+            WHERE refresh_attempt_id = ? AND status IN ('reserved', 'started')
+            """,
+            (timestamp, int(row["refresh_attempt_id"])),
+        )
+        if cursor.rowcount != 1:
+            raise SafetyStorageError("短名单在售刷新取消状态已变化，无法安全收敛。")
+    elif attempt_status != "cancelled":
+        raise SafetyStorageError("短名单在售刷新已产生结果，不能按未外呼路径取消。")
+
+    state = TaskState(str(row["state"]))
+    can_retry = not bool(row["cancel_requested"]) and state not in _TERMINAL_STATES
+    target_status = "pending" if can_retry else "skipped"
+    current_status = str(row["availability_status"])
+    if not bool(row["availability_requested"]):
+        raise SafetyStorageError("短名单在售刷新候选已不再请求可用性补证据。")
+    if current_status == "collecting":
+        cursor = connection.execute(
+            """
+            UPDATE candidate_enrichment
+            SET availability_status = ?, updated_at = ?
+            WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+              AND availability_status = 'collecting'
+            """,
+            (target_status, timestamp, str(row["job_id"]), str(row["item_id"])),
+        )
+        if cursor.rowcount != 1:
+            raise SafetyStorageError("短名单在售刷新候选状态已变化，无法安全收敛。")
+    elif current_status != target_status:
+        raise SafetyStorageError("短名单在售刷新候选状态与取消结果不一致。")
+
+
+def _assert_shortlist_refresh_failure_settled(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+) -> None:
+    row = connection.execute(
+        """
+        SELECT attempt.status, candidate.availability_status
+        FROM shortlist_refresh_attempt attempt
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE attempt.budget_event_id = ?
+        """,
+        (budget_event_id,),
+    ).fetchone()
+    if row is None or tuple(row) != ("permanent_failure", "failed"):
+        raise SafetyStorageError("短名单在售刷新失败检查点未终结尝试与候选。")
+
+
+def _assert_shortlist_refresh_completion_settled(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+) -> None:
+    row = connection.execute(
+        """
+        SELECT attempt.status, candidate.availability_status,
+               EXISTS(
+                   SELECT 1 FROM shortlist_refresh_snapshot snapshot
+                   WHERE snapshot.refresh_attempt_id = attempt.refresh_attempt_id
+               ) AS has_snapshot
+        FROM shortlist_refresh_attempt attempt
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE attempt.budget_event_id = ?
+        """,
+        (budget_event_id,),
+    ).fetchone()
+    if row is None:
+        raise SafetyStorageError("短名单在售刷新成功检查点缺少候选绑定。")
+    state = tuple(row)
+    if state not in {
+        ("succeeded", "succeeded", 1),
+        ("permanent_failure", "failed", 0),
+    }:
+        raise SafetyStorageError("短名单在售刷新成功检查点未完整终结领域状态。")
+
+
+def _assert_shortlist_refresh_cancelled_settled(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+) -> None:
+    row = connection.execute(
+        """
+        SELECT attempt.status, attempt.error_code, candidate.availability_status
+        FROM shortlist_refresh_attempt attempt
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE attempt.budget_event_id = ?
+        """,
+        (budget_event_id,),
+    ).fetchone()
+    if (
+        row is None
+        or str(row["status"]) != "cancelled"
+        or str(row["error_code"]) != "cancelled_during_platform_call"
+        or str(row["availability_status"]) not in {"failed", "skipped"}
+    ):
+        raise SafetyStorageError("短名单在售刷新取消检查点未完整终结领域状态。")
+
+
+def _settle_expired_worker_risk_operation(
+    connection: sqlite3.Connection,
+    *,
+    event: sqlite3.Row,
+    kind: NavigationKind,
+    failed_at: datetime,
+) -> None:
+    """只将过期 worker 的活动尝试保守终结，不提交其领域响应。"""
+    budget_event_id = int(event["budget_event_id"])
+    timestamp = _format_time(failed_at)
+    if event["platform_called_at"] is None:
+        raise SafetyStorageError("过期 worker 的风险响应缺少平台调用时间。")
+    called_at = str(event["platform_called_at"])
+    error_code = "worker_lease_expired_after_risk_response"
+    safe_details_json = json.dumps(
+        {"error_code": error_code},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if kind is NavigationKind.DETAIL:
+        detail_attempt = connection.execute(
+            "SELECT status FROM detail_attempt WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        refresh_attempt = connection.execute(
+            "SELECT status FROM shortlist_refresh_attempt WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        if detail_attempt is not None and refresh_attempt is not None:
+            raise SafetyStorageError("详情风险调用同时绑定了两种领域尝试，无法保守收敛。")
+        if refresh_attempt is not None:
+            _fallback_shortlist_refresh_failure(
+                connection,
+                budget_event_id=budget_event_id,
+                failed_at=failed_at,
+            )
+            return
+        if detail_attempt is None:
+            return
+        if str(detail_attempt["status"]) not in {"reserved", "started"}:
+            raise SafetyStorageError("详情风险调用的领域尝试已产生其他结果。")
+        cursor = connection.execute(
+            """
+            UPDATE detail_attempt
+            SET status = 'permanent_failure', started_at = COALESCE(started_at, ?),
+                finished_at = ?, error_code = ?, safe_details_json = ?
+            WHERE budget_event_id = ? AND status IN ('reserved', 'started')
+            """,
+            (called_at, timestamp, error_code, safe_details_json, budget_event_id),
+        )
+        if cursor.rowcount != 1:
+            raise SafetyStorageError("详情风险调用无法保守终结领域尝试。")
+        connection.execute(
+            """
+            UPDATE research_item SET detail_status = 'failed'
+            WHERE (job_id, item_id) IN (
+                SELECT job_id, item_id FROM detail_attempt WHERE budget_event_id = ?
+            ) AND detail_status != 'not_applicable'
+            """,
+            (budget_event_id,),
+        )
+        return
+    if kind is not NavigationKind.SELLER:
+        return
+    seller_attempt = connection.execute(
+        "SELECT status FROM seller_attempt WHERE budget_event_id = ?",
+        (budget_event_id,),
+    ).fetchone()
+    if seller_attempt is None:
+        return
+    if str(seller_attempt["status"]) not in {"reserved", "started"}:
+        raise SafetyStorageError("卖家风险调用的领域尝试已产生其他结果。")
+    cursor = connection.execute(
+        """
+        UPDATE seller_attempt
+        SET status = 'permanent_failure', started_at = COALESCE(started_at, ?),
+            finished_at = ?, error_code = ?, safe_details_json = ?
+        WHERE budget_event_id = ? AND status IN ('reserved', 'started')
+        """,
+        (called_at, timestamp, error_code, safe_details_json, budget_event_id),
+    )
+    if cursor.rowcount != 1:
+        raise SafetyStorageError("卖家风险调用无法保守终结领域尝试。")
+    connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET seller_status = 'failed', updated_at = ?
+        WHERE seller_requested = 1 AND seller_status IN ('pending', 'collecting')
+          AND (job_id, item_id) IN (
+              SELECT detail.job_id, detail.item_id
+              FROM item_detail detail
+              JOIN seller_attempt attempt
+                ON attempt.job_id = detail.job_id AND attempt.seller_id = detail.seller_id
+              WHERE attempt.budget_event_id = ?
+          )
+        """,
+        (timestamp, budget_event_id),
+    )
+
+
+def _fallback_shortlist_refresh_failure(
+    connection: sqlite3.Connection,
+    *,
+    budget_event_id: int,
+    failed_at: datetime,
+) -> None:
+    row = connection.execute(
+        """
+        SELECT event.outcome, event.platform_called_at,
+               attempt.refresh_attempt_id, attempt.status, attempt.job_id, attempt.item_id,
+               candidate.availability_status
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt
+          ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE event.budget_event_id = ?
+        """,
+        (budget_event_id,),
+    ).fetchone()
+    if (
+        row is None
+        or str(row["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value
+        or row["platform_called_at"] is None
+    ):
+        raise SafetyStorageError("短名单在售刷新失败回退缺少已授权平台调用。")
+    if (str(row["status"]), str(row["availability_status"])) == ("permanent_failure", "failed"):
+        return
+    if str(row["status"]) not in {"reserved", "started"} or str(row["availability_status"]) != "collecting":
+        raise SafetyStorageError("短名单在售刷新失败回退遇到不一致的领域状态。")
+
+    timestamp = _format_time(failed_at)
+    attempt_cursor = connection.execute(
+        """
+        UPDATE shortlist_refresh_attempt
+        SET status = 'permanent_failure', started_at = COALESCE(started_at, ?),
+            finished_at = ?, error_code = 'platform_navigation_failed',
+            safe_details_json = '{"error_code":"platform_navigation_failed"}'
+        WHERE refresh_attempt_id = ? AND status IN ('reserved', 'started')
+        """,
+        (str(row["platform_called_at"]), timestamp, int(row["refresh_attempt_id"])),
+    )
+    candidate_cursor = connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET availability_status = 'failed', updated_at = ?
+        WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+          AND availability_status = 'collecting'
+        """,
+        (timestamp, str(row["job_id"]), str(row["item_id"])),
+    )
+    if attempt_cursor.rowcount != 1 or candidate_cursor.rowcount != 1:
+        raise SafetyStorageError("短名单在售刷新失败回退无法原子终结领域状态。")
+    connection.execute(
+        """
+        UPDATE research_job SET updated_at = ?, revision = revision + 1
+        WHERE job_id = ? AND state = 'enriching' AND cancel_requested = 0
+        """,
+        (timestamp, str(row["job_id"])),
+    )
+    _assert_shortlist_refresh_failure_settled(connection, budget_event_id=budget_event_id)
 
 
 def _policy_for_kind(kind: NavigationKind) -> NavigationPolicy:

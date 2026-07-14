@@ -56,7 +56,7 @@ EXPECTED_STOP_REASONS = {
     "parse_error",
 }
 FORBIDDEN_INPUT_FRAGMENT = re.compile(
-    r"(?:url|uri|path|file|cookie|token|authorization|password|secret|proxy|header|user_agent|risk_resume)"
+    r"(?:^|_)(?:url|uri|path|file|cookie|token|authorization|password|secret|proxy|header|user_agent|risk_resume)(?:_|$)"
 )
 FORBIDDEN_SAFETY_OVERRIDE = {
     "delay",
@@ -168,9 +168,31 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     start = _request_schema(by_name["xianyu_start_research"])
     assert start["required"] == ["original_keyword"]
     assert list(start["properties"])[0] == "original_keyword"
-    assert start["properties"]["original_keyword"]["example"] == "小米7sPRO12+256"
+    assert start["properties"]["original_keyword"]["example"] == "小米pad7S Pro 12+256"
     assert {"original_keyword", "alias_keyword"} <= set(start["properties"])
     assert not {"keyword_3", "keywords"} & set(start["properties"])
+    selection_profile = start["properties"]["selection_profile"]
+    assert selection_profile["type"] == ["object", "null"]
+    assert selection_profile["additionalProperties"] is False
+    assert set(selection_profile["properties"]) == {
+        "min_price",
+        "max_price",
+        "condition_terms",
+        "defect_terms",
+        "accepted_credit_levels",
+        "gift_terms",
+    }
+    assert selection_profile["properties"]["condition_terms"]["maxItems"] == 10
+    assert selection_profile["properties"]["defect_terms"]["maxItems"] == 30
+    assert selection_profile["properties"]["accepted_credit_levels"]["items"]["enum"] == [
+        "极好",
+        "优秀",
+        "良好",
+        "中等",
+        "一般",
+        "较差",
+    ]
+    assert selection_profile["properties"]["gift_terms"]["maxItems"] == 20
 
     jobs = _request_schema(by_name["xianyu_list_research_jobs"])
     candidates = _request_schema(by_name["xianyu_list_candidates"])
@@ -210,10 +232,13 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
 
     enrich = _request_schema(by_name["xianyu_enrich_candidates"])
     assert enrich["required"] == ["job_id", "seller_candidate_ids"]
-    assert enrich["properties"]["seller_candidate_ids"]["minItems"] == 1
+    assert enrich["properties"]["seller_candidate_ids"]["minItems"] == 0
     assert enrich["properties"]["seller_candidate_ids"]["maxItems"] == 20
-    assert enrich["properties"]["image_candidate_ids"]["minItems"] == 1
+    assert enrich["properties"]["image_candidate_ids"]["minItems"] == 0
     assert enrich["properties"]["image_candidate_ids"]["maxItems"] == 10
+    assert enrich["properties"]["availability_candidate_ids"]["minItems"] == 0
+    assert enrich["properties"]["availability_candidate_ids"]["maxItems"] == 10
+    assert "seller_candidate_ids" in enrich["properties"]["availability_candidate_ids"]["description"]
     assert "完整候选扫描证明" in by_name["xianyu_enrich_candidates"]["summary"]
 
     details = _request_schema(by_name["xianyu_get_candidate_details"])
@@ -239,6 +264,193 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
         }
 
 
+def test_provisional_analysis_scope_is_bounded_and_self_identifying() -> None:
+    spec = _load_yaml()
+    by_name = {operation["operationId"]: operation for _, _, operation in _operations(spec)}
+    schemas = spec["components"]["schemas"]
+
+    candidates = _request_schema(by_name["xianyu_list_candidates"])
+    details = _request_schema(by_name["xianyu_get_candidate_details"])
+    expected_scope = {
+        "type": "string",
+        "enum": ["final", "provisional"],
+        "default": "final",
+    }
+    for request in (candidates, details):
+        scope = request["properties"]["analysis_scope"]
+        assert {key: scope[key] for key in expected_scope} == expected_scope
+        assert all(term in scope["description"] for term in ("final", "provisional"))
+        assert all(
+            term in scope["description"]
+            for term in ("详情采集", "详情预算等待", "provisional_preview.ready=true", "平台导航")
+        )
+
+    provisional_rule = candidates["allOf"]
+    assert len(provisional_rule) == 1
+    condition = provisional_rule[0]
+    assert condition["if"] == {
+        "properties": {"analysis_scope": {"const": "provisional"}},
+        "required": ["analysis_scope"],
+    }
+    provisional_properties = condition["then"]["properties"]
+    assert provisional_properties == {
+        "cursor": {"type": "null"},
+        "limit": {"maximum": 20},
+        "relevance": {"enum": ["all", "relevant", "uncertain"]},
+        "order_by": {"const": "frontier"},
+        "projection": {"const": "summary"},
+    }
+    assert details["properties"]["candidate_ids"]["maxItems"] == 10
+    assert details["properties"]["snapshot_revision"] == {
+        "type": ["integer", "null"],
+        "minimum": 0,
+        "default": None,
+        "description": details["properties"]["snapshot_revision"]["description"],
+    }
+    assert details["allOf"] == [
+        {
+            "if": {
+                "properties": {"analysis_scope": {"const": "provisional"}},
+                "required": ["analysis_scope"],
+            },
+            "then": {
+                "required": ["snapshot_revision"],
+                "properties": {"snapshot_revision": {"type": "integer", "minimum": 0}},
+            },
+        }
+    ]
+    assert all(term in by_name["xianyu_get_candidate_details"]["summary"] for term in ("缓存", "provisional", "final"))
+
+    candidate_page = schemas["CandidatePage"]
+    detail_result = schemas["CandidateDetailsResult"]
+    for response in (candidate_page, detail_result):
+        assert "analysis_scope" in response["required"]
+        assert response["properties"]["analysis_scope"] == {
+            "type": "string",
+            "enum": ["final", "provisional"],
+            "description": response["properties"]["analysis_scope"]["description"],
+        }
+    assert "snapshot_revision" in detail_result["required"]
+    assert detail_result["properties"]["snapshot_revision"] == {
+        "type": "integer",
+        "minimum": 0,
+        "description": detail_result["properties"]["snapshot_revision"]["description"],
+    }
+    assert detail_result["properties"]["items"]["maxItems"] == 10
+    assert detail_result["properties"]["missing_candidate_ids"]["maxItems"] == 10
+
+    progress = schemas["ResearchProgress"]
+    preview = schemas["ProvisionalPreview"]
+    assert "provisional_preview" in progress["required"]
+    assert progress["properties"]["provisional_preview"]["$ref"] == ("#/components/schemas/ProvisionalPreview")
+    assert preview["type"] == "object"
+    assert preview["additionalProperties"] is False
+    assert preview["required"] == [
+        "ready",
+        "minimum_details",
+        "target_details",
+        "preference_ready_candidates",
+        "attempted_details",
+        "successful_details",
+        "remaining_details",
+    ]
+    assert preview["properties"]["ready"]["type"] == "boolean"
+    for field in ("preference_ready_candidates", "attempted_details", "successful_details", "remaining_details"):
+        assert preview["properties"][field]["type"] == "integer"
+        assert preview["properties"][field]["minimum"] == 0
+    assert preview["properties"]["minimum_details"]["type"] == "integer"
+    assert preview["properties"]["minimum_details"]["minimum"] == 8
+    assert preview["properties"]["minimum_details"]["maximum"] == 8
+    assert preview["properties"]["target_details"] == {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 10,
+        "description": preview["properties"]["target_details"]["description"],
+    }
+    preview_text = " ".join(
+        [preview["description"], *(definition["description"] for definition in preview["properties"].values())]
+    )
+    assert all(
+        term in preview_text
+        for term in (
+            "collecting_details",
+            "waiting_budget",
+            "详情预算",
+            "至少 8",
+            "3 个",
+            "达到 10",
+            "至少 1 个成功",
+        )
+    )
+
+
+def test_first_page_snapshot_schema_matches_progress_output_contract() -> None:
+    spec = _load_yaml()
+    schemas = spec["components"]["schemas"]
+    progress = schemas["ResearchProgress"]
+    snapshot = schemas["FirstPageSnapshot"]
+    candidate = schemas["FirstPageCandidate"]
+
+    assert "first_page_snapshot" in progress["required"]
+    assert progress["properties"]["first_page_snapshot"] == {
+        "$ref": "#/components/schemas/FirstPageSnapshot",
+        "description": progress["properties"]["first_page_snapshot"]["description"],
+    }
+    assert snapshot["type"] == "object"
+    assert snapshot["additionalProperties"] is False
+    assert set(snapshot["required"]) == {
+        "ready",
+        "keyword",
+        "captured_at",
+        "source",
+        "coverage",
+        "raw_items",
+        "parsed_items",
+        "retained_items",
+        "excluded_items",
+        "price_statistics",
+        "top_items",
+        "limitations",
+    }
+    assert snapshot["properties"]["coverage"] == {"type": "string", "const": "first_page_only"}
+    assert snapshot["properties"]["price_statistics"] == {"$ref": "#/components/schemas/PriceStatistics"}
+    assert snapshot["properties"]["top_items"] == {
+        "type": "array",
+        "maxItems": 10,
+        "items": {"$ref": "#/components/schemas/FirstPageCandidate"},
+    }
+    assert snapshot["properties"]["limitations"]["minItems"] == 3
+    assert snapshot["properties"]["limitations"]["maxItems"] == 3
+    snapshot_text = " ".join(
+        [snapshot["description"], *(value.get("description", "") for value in snapshot["properties"].values())]
+    )
+    assert all(term in snapshot_text for term in ("原始关键词", "第一页", "零额外平台访问", "不是购买推荐"))
+
+    assert candidate["type"] == "object"
+    assert candidate["additionalProperties"] is False
+    assert set(candidate["required"]) == {
+        "candidate_id",
+        "title",
+        "price",
+        "original_price",
+        "region",
+        "thumbnail_url",
+        "list_excerpt",
+        "relevance",
+        "selection_reason",
+        "selection_priority",
+        "price_band_match",
+        "near_new_terms",
+        "included_gift_terms",
+        "information_completeness",
+    }
+    assert candidate["properties"]["candidate_id"] == {"$ref": "#/components/schemas/CandidateId"}
+    assert candidate["properties"]["relevance"]["enum"] == ["relevant", "uncertain"]
+    assert candidate["properties"]["near_new_terms"]["maxItems"] == 20
+    assert candidate["properties"]["included_gift_terms"]["maxItems"] == 20
+    assert candidate["properties"]["information_completeness"]["maximum"] == 6
+
+
 def test_task_states_and_error_envelope_are_stable() -> None:
     spec = _load_yaml()
     schemas = spec["components"]["schemas"]
@@ -257,6 +469,7 @@ def test_task_states_and_error_envelope_are_stable() -> None:
     }
     assert {
         "research_request",
+        "selection_profile",
         "request_fingerprint",
         "platform_navigation_counts",
     } <= set(schemas["ResearchProgress"]["required"])
@@ -275,6 +488,8 @@ def test_task_states_and_error_envelope_are_stable() -> None:
         "image_requested",
         "seller_status",
         "image_status",
+        "availability_requested",
+        "availability_status",
     ]
     assert enrichment["properties"]["rank"] == {"type": "integer", "minimum": 1, "maximum": 20}
     assert schemas["EnrichmentStatus"]["enum"] == [
@@ -315,13 +530,29 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     counts = schemas["ResearchCounts"]
     scan = schemas["CandidateScanProof"]
     progress_output = schemas["ResearchProgress"]
+    detail_signals = schemas["DetailSignals"]
 
     assert candidate["properties"]["title"]["type"] == ["string", "null"]
     assert candidate["properties"]["price"]["type"] == ["number", "null"]
     assert candidate["properties"]["score"]["type"] == ["number", "null"]
     assert candidate["properties"]["seller_signal"]["type"] == ["string", "null"]
     assert candidate["properties"]["preference_match_ratio"]["type"] == ["number", "null"]
-    assert {"rank_position", "first_seen_at", "last_seen_at"} <= set(candidate["required"])
+    assert candidate["properties"]["score_components"]["type"] == ["array", "null"]
+    assert candidate["properties"]["evidence"]["type"] == ["object", "null"]
+    assert {
+        "rank_position",
+        "first_seen_at",
+        "last_seen_at",
+        "thumbnail_url",
+        "list_excerpt",
+        "selection",
+        "detail_signals",
+        "detail_image_count",
+        "availability",
+    } <= set(candidate["required"])
+    assert {"defect_flags", "accessory_defect_flags", "uncertain_defect_flags"} <= set(detail_signals["required"])
+    assert detail_signals["properties"]["accessory_defect_flags"]["maxItems"] == 30
+    assert detail_signals["properties"]["uncertain_defect_flags"]["maxItems"] == 30
     assert {"scored_items", "images_attempted", "images_succeeded"} <= set(counts["required"])
     assert {"analysis_version", "image_success_rate"} <= set(report["required"])
     assert "finished_at" in report["required"]
@@ -332,6 +563,7 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     }
     assert {
         "research_request",
+        "selection_profile",
         "request_fingerprint",
         "platform_navigation_counts",
         "candidate_scan",
@@ -341,6 +573,14 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert report["properties"]["seller_success_rate"]["type"] == ["number", "null"]
     assert report["properties"]["image_success_rate"]["type"] == ["number", "null"]
     assert schemas["CandidateDetail"]["properties"]["images"]["maxItems"] == 5
+    assert schemas["CandidateDetail"]["properties"]["public_comments"]["maxItems"] == 10
+    assert schemas["CandidateDetail"]["properties"]["image_urls"]["maxItems"] == 100
+    assert {
+        "public_comments",
+        "image_urls",
+        "image_urls_truncated",
+        "availability",
+    } <= set(schemas["CandidateDetail"]["required"])
     assert "summary" in schemas["CandidateDetail"]["required"]
     assert schemas["CandidateDetail"]["properties"]["summary"]["$ref"] == ("#/components/schemas/CandidateSummary")
     assert "format" not in schemas["CandidateDetail"]["properties"]["published_at"]
@@ -366,6 +606,24 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert all(term in scan_cursor_description for term in ("同一轮", "跨 Codex 新任务", "cursor=null"))
     assert "排除项" in candidate_page["properties"]["total"]["description"]
     assert "详情失败项" in candidate_page["properties"]["total"]["description"]
+
+    availability = schemas["AvailabilityEvidence"]
+    assert {"initial_status", "initial_checked_at"} <= set(availability["required"])
+    assert availability["properties"]["initial_status"]["enum"] == [
+        "available",
+        "unavailable",
+        "unknown",
+        None,
+    ]
+    seller = schemas["SellerSnapshot"]
+    assert "public_metric_evidence" in seller["required"]
+    assert seller["properties"]["public_metric_evidence"]["additionalProperties"]["$ref"] == (
+        "#/components/schemas/PublicMetricEvidence"
+    )
+    metric_source = schemas["PublicMetricSource"]
+    assert "source_key" in metric_source["required"]
+    assert metric_source["properties"]["source_key"]["maxLength"] == 100
+    assert schemas["PublicMetricEvidence"]["properties"]["sources"]["maxItems"] == 12
 
 
 def test_research_observability_responses_are_replayable_and_count_platform_navigation() -> None:
@@ -410,6 +668,7 @@ def test_research_observability_responses_are_replayable_and_count_platform_navi
     for response_name in ("ResearchProgress", "ResearchReport"):
         response = schemas[response_name]
         assert response["properties"]["research_request"]["$ref"] == ("#/components/schemas/ResearchRequest")
+        assert response["properties"]["selection_profile"]["$ref"] == ("#/components/schemas/SelectionProfile")
         assert response["properties"]["request_fingerprint"] == {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
@@ -441,6 +700,7 @@ def test_generated_manifest_matches_openapi_without_validator_warnings() -> None
         assert generated_schema["additionalProperties"] is False
         assert generated_schema["properties"] == source_schema["properties"]
         assert generated_schema["required"] == sorted(set(source_schema.get("required", [])))
+        assert generated_schema.get("allOf") == source_schema.get("allOf")
         assert generated_schema["properties"]
         assert len(tool["description"].strip()) >= 10
         _assert_concrete_schema(generated_schema)

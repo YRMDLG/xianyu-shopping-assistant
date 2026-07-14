@@ -12,6 +12,7 @@ import pytest
 import yaml
 from pydantic import JsonValue, ValidationError
 
+import xianyu_shopping_assistant.mcp_server as mcp_server_module
 from xianyu_shopping_assistant.models import ErrorEnvelope, StopReason, TaskState, ToolError
 from xianyu_shopping_assistant.registry import CONTRACT_TOOL_NAMES, ToolHandler, ToolRegistry
 
@@ -60,6 +61,35 @@ def test_public_enums_and_registry_match_generated_contract() -> None:
         "fetch_error",
         "parse_error",
     }
+
+
+def test_mcp_read_only_annotations_exclude_local_analysis_rebuilds() -> None:
+    manifest = cast(
+        dict[str, object],
+        json.loads((ROOT / "generated" / "tool_manifest.json").read_text(encoding="utf-8")),
+    )
+    manifest_tools = cast(Any, mcp_server_module)._manifest_tools(
+        manifest,
+        ToolRegistry(contract_handlers()),
+    )
+    annotations = {tool.name: tool.annotations for tool in manifest_tools}
+
+    read_only_tools = {
+        name for name, annotation in annotations.items() if annotation is not None and annotation.readOnlyHint is True
+    }
+    assert read_only_tools == {
+        "xianyu_get_status",
+        "xianyu_get_research_progress",
+        "xianyu_list_research_jobs",
+        "xianyu_get_candidate_images",
+    }
+    # 这两个读取工具只可能在本地重算旧分析，不访问平台，但重算会写 SQLite。
+    details_annotations = annotations["xianyu_get_candidate_details"]
+    report_annotations = annotations["xianyu_get_research_report"]
+    assert details_annotations is not None
+    assert report_annotations is not None
+    assert details_annotations.readOnlyHint is False
+    assert report_annotations.readOnlyHint is False
 
 
 def test_error_envelope_is_strict_complete_and_chinese() -> None:

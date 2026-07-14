@@ -21,6 +21,7 @@ from xianyu_shopping_assistant.storage import initialize_database
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALL_PATH = ROOT / "install.ps1"
+UPDATE_PATH = ROOT / "update.ps1"
 DOCTOR_PATH = ROOT / "doctor.ps1"
 DOCTOR_MODULE_PATH = ROOT / "src" / "xianyu_shopping_assistant" / "doctor.py"
 MARKETPLACE_MODULE_PATH = ROOT / "src" / "xianyu_shopping_assistant" / "marketplace.py"
@@ -71,6 +72,36 @@ def _powershell_parse(path: Path) -> subprocess.CompletedProcess[str]:
     )
     return subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def _run_plugin_bundle_validator(script_path: Path, plugin_root: Path) -> subprocess.CompletedProcess[str]:
+    assert POWERSHELL is not None, "仅在 Windows PowerShell 环境运行插件校验测试"
+    escaped_script = str(script_path).replace("'", "''")
+    escaped_plugin = str(plugin_root).replace("'", "''")
+    command = (
+        "$tokens = $null; $errors = $null; "
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{escaped_script}', "
+        "[ref]$tokens, [ref]$errors); "
+        "$definition = $ast.Find({ param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and "
+        "$node.Name -ceq 'Assert-PluginBundle' }, $true); "
+        "if ($null -eq $definition) { exit 90 }; "
+        "function Assert-NoReparseTree { param([string]$Path, [string]$Label) }; "
+        "function Write-Check { param([string]$Message) }; "
+        f"$PluginName = '{PLUGIN_NAME}'; "
+        "Invoke-Expression $definition.Extent.Text; "
+        f"Assert-PluginBundle -PluginRoot '{escaped_plugin}'"
+    )
+    return subprocess.run(
+        [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -446,6 +477,67 @@ def test_install_requires_hash_locked_dependencies_and_no_deps_project_install()
         assert "--hash=sha256:" in block, f"锁文件条目缺少哈希：{lines[start]}"
 
 
+def test_plugin_mcp_launcher_is_silent_and_root_relative() -> None:
+    mcp = _json_mapping(PLUGIN_MCP_PATH)
+    servers = cast(dict[str, Any], mcp["mcpServers"])
+    server = cast(dict[str, Any], servers[PLUGIN_NAME])
+    arguments = cast(list[str], server["args"])
+
+    assert server["command"] == "powershell.exe"
+    assert server["cwd"] == "."
+    assert arguments == [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "./scripts/start-mcp.ps1",
+    ]
+
+    update = _script_text(UPDATE_PATH)
+    copy_index = update.index(
+        "Get-ChildItem -LiteralPath $PluginSource -Force | Copy-Item -Destination $pluginStage -Recurse -Force"
+    )
+    validate_index = update.index("Assert-PluginBundle -PluginRoot $pluginStage", copy_index)
+    switch_index = update.index("Switch-FixedDirectory -LivePath $PluginTarget", validate_index)
+    assert copy_index < validate_index < switch_index
+    final_validate_index = update.rindex("Assert-PluginBundle -PluginRoot $pluginStage", validate_index)
+    journal_index = update.index("New-LifecycleTransactionJournal", final_validate_index)
+    assert validate_index < final_validate_index < journal_index < switch_index
+    for required in ("$expectedMcpArguments", "$mcpArgumentsMatch", "-NoLogo", "./scripts/start-mcp.ps1"):
+        assert required in update
+
+
+@pytest.mark.parametrize("script_path", [INSTALL_PATH, UPDATE_PATH], ids=["install", "update"])
+@pytest.mark.parametrize("mutation", [None, "extra_root", "extra_server", "extra_server_field"])
+def test_plugin_bundle_validator_enforces_exact_mcp_shape(
+    tmp_path: Path,
+    script_path: Path,
+    mutation: str | None,
+) -> None:
+    plugin_root = tmp_path / f"plugin-{script_path.stem}-{mutation or 'valid'}"
+    shutil.copytree(PLUGIN_ROOT, plugin_root)
+    mcp_path = plugin_root / ".mcp.json"
+    mcp = _json_mapping(mcp_path)
+    servers = cast(dict[str, Any], mcp["mcpServers"])
+    server = cast(dict[str, Any], servers[PLUGIN_NAME])
+    if mutation == "extra_root":
+        mcp["unexpected"] = True
+    elif mutation == "extra_server":
+        servers["unexpected-server"] = dict(server)
+    elif mutation == "extra_server_field":
+        server["env"] = {"UNEXPECTED": "1"}
+    mcp_path.write_text(json.dumps(mcp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    result = _run_plugin_bundle_validator(script_path, plugin_root)
+
+    if mutation is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert result.returncode != 0
+
+
 def test_marketplace_merge_contract_preserves_unknown_data_and_rejects_unsafe_paths() -> None:
     install = _script_text(INSTALL_PATH)
     marketplace_helper = _script_text(MARKETPLACE_MODULE_PATH)
@@ -558,6 +650,12 @@ def test_doctor_can_only_clear_fixed_sqlite_gates_and_is_not_exposed_through_mcp
     assert "PRAGMA quick_check" in doctor_module
     assert "PRAGMA foreign_key_check" in doctor_module
     assert "mode=ro&immutable=1" in doctor_module
+    assert re.search(
+        r"(?is)SELECT\s+count\(\*\)\s+FROM\s+shortlist_refresh_attempt\s+"
+        r"WHERE\s+status\s+IN\s*\(\s*'reserved'\s*,\s*'started'\s*\)",
+        doctor_module,
+    )
+    assert "active_shortlist_refresh_attempt_count" in doctor_module
 
     write_targets = {
         match.group(1).casefold()

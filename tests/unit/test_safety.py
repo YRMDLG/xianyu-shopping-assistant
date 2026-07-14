@@ -28,6 +28,7 @@ from xianyu_shopping_assistant.safety import (
     LoginRouteSignal,
     NavigationKind,
     NavigationResponse,
+    NavigationScope,
     PlatformCallBusyError,
     PlatformNavigationError,
     ProcessSafetyLatch,
@@ -49,7 +50,7 @@ from xianyu_shopping_assistant.safety import (
     login_route_from_url,
 )
 from xianyu_shopping_assistant.storage import initialize_database
-from xianyu_shopping_assistant.worker import WorkerLeaseRepository
+from xianyu_shopping_assistant.worker import WORKER_LEASE_TTL, WorkerLeaseRepository
 
 
 @pytest.fixture
@@ -127,6 +128,918 @@ def _create_domain_hook_audit_table(connection: sqlite3.Connection) -> None:
     )
 
 
+def _create_shortlist_refresh_candidate(
+    connection: sqlite3.Connection,
+    keyword: str,
+    *,
+    now: datetime,
+) -> tuple[JobRecord, str]:
+    job = _create_active_job(connection, keyword, now=now, state=TaskState.ENRICHING)
+    query_id = int(
+        connection.execute(
+            "SELECT query_id FROM query_variant WHERE job_id = ? AND position = 1",
+            (job.job_id,),
+        ).fetchone()[0]
+    )
+    timestamp = now.astimezone(UTC).isoformat(timespec="milliseconds")
+    item_id = f"refresh-{job.job_id}"
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (item_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job.job_id, item_id, query_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO candidate_scan(
+            job_id, snapshot_revision, expected_total, processed_unique,
+            page_count, complete, started_at, updated_at, completed_at,
+            shortlist_bound_at
+        ) VALUES (?, ?, 1, 1, 1, 1, ?, ?, ?, ?)
+        """,
+        (job.job_id, job.revision, timestamp, timestamp, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO candidate_scan_item(job_id, item_id, ordinal, returned_at)
+        VALUES (?, ?, 1, ?)
+        """,
+        (job.job_id, item_id, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, image_requested,
+            seller_status, image_status, requested_at, updated_at,
+            availability_requested, availability_status
+        ) VALUES (?, ?, 1, 1, 0, 'succeeded', 'not_requested', ?, ?, 1, 'pending')
+        """,
+        (job.job_id, item_id, timestamp, timestamp),
+    )
+    return job, item_id
+
+
+def _refresh_prepare_call(
+    job_id: str,
+    item_id: str,
+) -> Callable[[sqlite3.Connection, int], None]:
+    def prepare(connection: sqlite3.Connection, budget_event_id: int) -> None:
+        event = connection.execute(
+            "SELECT reserved_at FROM budget_event WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        assert event is not None
+        attempt_number = int(
+            connection.execute(
+                """
+                SELECT COALESCE(max(attempt_number), 0) + 1
+                FROM shortlist_refresh_attempt WHERE job_id = ? AND item_id = ?
+                """,
+                (job_id, item_id),
+            ).fetchone()[0]
+        )
+        connection.execute(
+            """
+            INSERT INTO shortlist_refresh_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status, reserved_at
+            ) VALUES (?, ?, ?, ?, 'reserved', ?)
+            """,
+            (job_id, item_id, budget_event_id, attempt_number, str(event["reserved_at"])),
+        )
+        cursor = connection.execute(
+            """
+            UPDATE candidate_enrichment
+            SET availability_status = 'collecting', updated_at = ?
+            WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+              AND availability_status = 'pending'
+            """,
+            (str(event["reserved_at"]), job_id, item_id),
+        )
+        assert cursor.rowcount == 1
+
+    return prepare
+
+
+def _refresh_failure_checkpoint(
+    job: JobRecord,
+    item_id: str,
+    *,
+    now: datetime,
+) -> Callable[[sqlite3.Connection, int], None]:
+    def checkpoint(connection: sqlite3.Connection, budget_event_id: int) -> None:
+        event = connection.execute(
+            "SELECT platform_called_at, reserved_at FROM budget_event WHERE budget_event_id = ?",
+            (budget_event_id,),
+        ).fetchone()
+        assert event is not None
+        timestamp = now.astimezone(UTC).isoformat(timespec="milliseconds")
+        attempt_cursor = connection.execute(
+            """
+            UPDATE shortlist_refresh_attempt
+            SET status = 'permanent_failure', started_at = COALESCE(started_at, ?),
+                finished_at = ?, error_code = 'platform_navigation_failed',
+                safe_details_json = '{"error_code":"platform_navigation_failed"}'
+            WHERE budget_event_id = ? AND job_id = ? AND item_id = ? AND status = 'reserved'
+            """,
+            (str(event["platform_called_at"] or event["reserved_at"]), timestamp, budget_event_id, job.job_id, item_id),
+        )
+        candidate_cursor = connection.execute(
+            """
+            UPDATE candidate_enrichment
+            SET availability_status = 'failed', updated_at = ?
+            WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+              AND availability_status = 'collecting'
+            """,
+            (timestamp, job.job_id, item_id),
+        )
+        job_cursor = connection.execute(
+            """
+            UPDATE research_job SET updated_at = ?, revision = revision + 1
+            WHERE job_id = ? AND state = 'enriching' AND revision = ? AND cancel_requested = 0
+            """,
+            (timestamp, job.job_id, job.revision),
+        )
+        assert (attempt_cursor.rowcount, candidate_cursor.rowcount, job_cursor.rowcount) == (1, 1, 1)
+
+    return checkpoint
+
+
+def _noop_refresh_checkpoint(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+    pass
+
+
+def test_shortlist_refresh_reserve_requires_worker_fence_without_writes(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 17, 0, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新无租约", now=now)
+    prepared_event_ids: list[int] = []
+
+    def prepare_call(hook_connection: sqlite3.Connection, budget_event_id: int) -> None:
+        prepared_event_ids.append(budget_event_id)
+        _refresh_prepare_call(job.job_id, item_id)(hook_connection, budget_event_id)
+
+    with pytest.raises(SafetyInputError, match="必须持有 worker 租约"):
+        SafetyRepository(connection).reserve(
+            job.job_id,
+            NavigationKind.DETAIL,
+            "refresh-without-fence",
+            expected_job_revision=job.revision,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            prepare_call=prepare_call,
+            now=now,
+        )
+
+    assert prepared_event_ids == []
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM shortlist_refresh_attempt").fetchone()[0] == 0
+    assert (
+        connection.execute(
+            "SELECT availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = ?",
+            (job.job_id, item_id),
+        ).fetchone()[0]
+        == "pending"
+    )
+    assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("stale_reason", ["ttl", "revision", "state"])
+def test_shortlist_refresh_stale_authorization_converges_and_requeues_candidate(
+    safety_database: tuple[sqlite3.Connection, Path],
+    stale_reason: str,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 17, 10, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, f"刷新失效-{stale_reason}", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover(f"worker-{stale_reason}", now=now).fence
+    safety = SafetyRepository(connection)
+    reservation_id = f"refresh-stale-{stale_reason}"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    if stale_reason == "ttl":
+        connection.execute(
+            "UPDATE budget_event SET reserved_at = ? WHERE reservation_id = ?",
+            ((now - timedelta(minutes=5, milliseconds=1)).isoformat(timespec="milliseconds"), reservation_id),
+        )
+    elif stale_reason == "revision":
+        connection.execute(
+            "UPDATE research_job SET revision = revision + 1 WHERE job_id = ?",
+            (job.job_id,),
+        )
+    else:
+        connection.execute(
+            "UPDATE research_job SET state = 'awaiting_shortlist' WHERE job_id = ?",
+            (job.job_id,),
+        )
+
+    with pytest.raises(ReservationUsedError, match="预留已安全取消"):
+        safety.authorize_platform_call(
+            reservation_id,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            worker_fence=fence,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, attempt.error_code,
+               attempt.started_at, attempt.finished_at, candidate.availability_status
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None
+    assert tuple(state) == (
+        "cancelled_without_call",
+        "cancelled",
+        "cancelled_before_platform_call",
+        now.isoformat(timespec="milliseconds"),
+        now.isoformat(timespec="milliseconds"),
+        "pending",
+    )
+    assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
+
+
+def test_shortlist_refresh_cancel_without_call_requeues_for_a_new_attempt(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 17, 20, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新主动取消", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-cancel-refresh", now=now).fence
+    safety = SafetyRepository(connection)
+    prepare_call = _refresh_prepare_call(job.job_id, item_id)
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        "refresh-cancel-first",
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=prepare_call,
+        now=now,
+    )
+
+    safety.cancel_without_call("refresh-cancel-first", worker_fence=fence, now=now)
+    retry = safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        "refresh-cancel-retry",
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=prepare_call,
+        now=now,
+    )
+
+    assert retry.status is ReservationStatus.GRANTED
+    attempts = connection.execute(
+        """
+        SELECT attempt.attempt_number, attempt.status, event.outcome
+        FROM shortlist_refresh_attempt attempt
+        JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
+        WHERE attempt.job_id = ? AND attempt.item_id = ?
+        ORDER BY attempt.attempt_number
+        """,
+        (job.job_id, item_id),
+    ).fetchall()
+    assert [tuple(row) for row in attempts] == [
+        (1, "cancelled", "cancelled_without_call"),
+        (2, "reserved", "reserved"),
+    ]
+    assert (
+        connection.execute(
+            "SELECT availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = ?",
+            (job.job_id, item_id),
+        ).fetchone()[0]
+        == "collecting"
+    )
+    safety.cancel_without_call("refresh-cancel-retry", worker_fence=fence, now=now)
+
+
+def test_shortlist_refresh_cancelled_job_keeps_skipped_candidate_semantics(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 17, 30, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新任务取消", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-cancelled-job", now=now).fence
+    safety = SafetyRepository(connection)
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        "refresh-cancelled-job",
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    ResearchRepository(connection).cancel_job(job.job_id, now=now)
+
+    safety.cancel_without_call("refresh-cancelled-job", worker_fence=fence, now=now)
+
+    state = connection.execute(
+        """
+        SELECT job.state, job.cancel_requested, attempt.status,
+               attempt.error_code, candidate.availability_status
+        FROM research_job job
+        JOIN shortlist_refresh_attempt attempt ON attempt.job_id = job.job_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE job.job_id = ? AND attempt.item_id = ?
+        """,
+        (job.job_id, item_id),
+    ).fetchone()
+    assert state is not None and tuple(state) == (
+        "cancelled",
+        1,
+        "cancelled",
+        "cancelled_before_platform_call",
+        "skipped",
+    )
+
+
+def test_shortlist_refresh_cannot_finish_success_without_atomic_checkpoint(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 17, 40, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新完成防绕过", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-finish-refresh", now=now).fence
+    safety = SafetyRepository(connection)
+    reservation_id = "refresh-finish-bypass"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+
+    with pytest.raises(SafetyInputError, match="刷新成功必须与领域检查点原子提交"):
+        safety.finish_call(
+            reservation_id,
+            CompletionOutcome.COMPLETED,
+            worker_fence=fence,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status,
+               gate.active_operation_phase
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None and tuple(state) == ("platform_called", "reserved", "collecting", "platform_called")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_callback", ["failure", "cancelled"])
+async def test_shortlist_refresh_navigator_rejects_incomplete_callbacks_without_writes(
+    safety_database: tuple[sqlite3.Connection, Path],
+    missing_callback: str,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 17, 50, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, f"刷新缺少回调-{missing_callback}", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover(f"worker-missing-{missing_callback}", now=now).fence
+    operation_calls = 0
+
+    async def operation() -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    failure_checkpoint = None if missing_callback == "failure" else _refresh_failure_checkpoint(job, item_id, now=now)
+    cancelled_checkpoint = None if missing_callback == "cancelled" else _noop_refresh_checkpoint
+    navigator = GuardedPlatformNavigator(
+        SafetyRepository(connection, process_latch=ProcessSafetyLatch()),
+        fence,
+        clock=lambda: now,
+    )
+
+    with pytest.raises(SafetyInputError, match="完整原子检查点"):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.DETAIL,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            operation_key=f"refresh-missing-{missing_callback}",
+            operation=operation,
+            commit_success=lambda _connection, _value: None,
+            prepare_call=_refresh_prepare_call(job.job_id, item_id),
+            failure_checkpoint=failure_checkpoint,
+            cancelled_checkpoint=cancelled_checkpoint,
+            now=now,
+        )
+
+    assert operation_calls == 0
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM shortlist_refresh_attempt").fetchone()[0] == 0
+    assert (
+        connection.execute(
+            "SELECT availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = ?",
+            (job.job_id, item_id),
+        ).fetchone()[0]
+        == "pending"
+    )
+    assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
+
+
+@pytest.mark.parametrize("checkpoint_mode", ["missing", "noop", "raises"])
+def test_shortlist_refresh_risk_pause_falls_back_when_failure_checkpoint_is_invalid(
+    safety_database: tuple[sqlite3.Connection, Path],
+    checkpoint_mode: str,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 0, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, f"刷新风险回退-{checkpoint_mode}", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover(f"worker-risk-{checkpoint_mode}", now=now).fence
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    reservation_id = f"refresh-risk-{checkpoint_mode}"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+
+    def broken_checkpoint(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+        raise RuntimeError("模拟刷新风险检查点失败")
+
+    failure_checkpoint: Callable[[sqlite3.Connection, int], None] | None
+    if checkpoint_mode == "missing":
+        failure_checkpoint = None
+    elif checkpoint_mode == "noop":
+        failure_checkpoint = _noop_refresh_checkpoint
+    else:
+        failure_checkpoint = broken_checkpoint
+    with pytest.raises(SafetyStorageError, match="风险暂停已持久化"):
+        safety.trip_pause(
+            job.job_id,
+            reservation_id,
+            NavigationKind.DETAIL,
+            RiskSignal(kind=RiskKind.HTTP_403, http_status=403),
+            worker_fence=fence,
+            failure_checkpoint=failure_checkpoint,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT job.state, event.outcome, attempt.status,
+               candidate.availability_status, gate.active_operation_id
+        FROM research_job job
+        JOIN budget_event event ON event.job_id = job.job_id
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None and tuple(state) == (
+        "paused_risk",
+        "failed",
+        "permanent_failure",
+        "failed",
+        None,
+    )
+    assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 1
+    assert process_latch.failed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("risk_name", "evidence", "paused_state"),
+    [
+        ("login", ResponseEvidence(login_route=LoginRouteSignal.PASSPORT_HOST), TaskState.PAUSED_LOGIN),
+        ("challenge", ResponseEvidence(visible_challenge=ChallengeMarker.BAXIA_DIALOG), TaskState.PAUSED_RISK),
+        ("http_403", ResponseEvidence(http_status=403), TaskState.PAUSED_RISK),
+        ("http_429", ResponseEvidence(http_status=429), TaskState.PAUSED_RISK),
+    ],
+)
+async def test_shortlist_refresh_risk_matrix_converges_and_restart_makes_zero_calls(
+    safety_database: tuple[sqlite3.Connection, Path],
+    risk_name: str,
+    evidence: ResponseEvidence,
+    paused_state: TaskState,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 10, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, f"刷新风险矩阵-{risk_name}", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover(f"worker-matrix-{risk_name}", now=now).fence
+    operation_calls = 0
+
+    async def operation() -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=evidence)
+
+    navigator = GuardedPlatformNavigator(
+        SafetyRepository(connection, process_latch=ProcessSafetyLatch()),
+        fence,
+        clock=lambda: now,
+    )
+    expected_error = LoginPausedError if paused_state is TaskState.PAUSED_LOGIN else RiskPausedError
+    with pytest.raises(expected_error):
+        await navigator.execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.DETAIL,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            operation_key=f"refresh-matrix-{risk_name}",
+            operation=operation,
+            commit_success=lambda _connection, _value: None,
+            prepare_call=_refresh_prepare_call(job.job_id, item_id),
+            failure_checkpoint=_refresh_failure_checkpoint(job, item_id, now=now),
+            cancelled_checkpoint=lambda _connection, _event_id: None,
+            now=now,
+        )
+
+    paused_job = ResearchRepository(connection).get_job(job.job_id)
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status,
+               gate.active_operation_id
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (f"refresh-matrix-{risk_name}",),
+    ).fetchone()
+    assert paused_job is not None and paused_job.state is paused_state
+    assert state is not None and tuple(state) == ("failed", "permanent_failure", "failed", None)
+    assert operation_calls == 1
+
+    restarted = GuardedPlatformNavigator(
+        SafetyRepository(connection, process_latch=ProcessSafetyLatch()),
+        fence,
+        clock=lambda: now,
+    )
+    with pytest.raises(expected_error):
+        await restarted.execute(
+            job_id=job.job_id,
+            expected_job_revision=paused_job.revision,
+            kind=NavigationKind.DETAIL,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            operation_key=f"refresh-after-restart-{risk_name}",
+            operation=operation,
+            commit_success=lambda _connection, _value: None,
+            prepare_call=_refresh_prepare_call(job.job_id, item_id),
+            failure_checkpoint=_refresh_failure_checkpoint(job, item_id, now=now),
+            cancelled_checkpoint=lambda _connection, _event_id: None,
+            now=now,
+        )
+    assert operation_calls == 1
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("checkpoint_mode", ["missing", "noop"])
+def test_shortlist_refresh_fail_closed_uses_internal_failure_fallback(
+    safety_database: tuple[sqlite3.Connection, Path],
+    checkpoint_mode: str,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 20, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, f"刷新关闭回退-{checkpoint_mode}", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover(f"worker-close-{checkpoint_mode}", now=now).fence
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    reservation_id = f"refresh-close-{checkpoint_mode}"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+    failure_checkpoint = None if checkpoint_mode == "missing" else _noop_refresh_checkpoint
+
+    safety.fail_closed_authorized_call(
+        reservation_id,
+        login=False,
+        worker_fence=fence,
+        failure_checkpoint=failure_checkpoint,
+        now=now,
+    )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status,
+               gate.active_operation_id
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None and tuple(state) == ("failed", "permanent_failure", "failed", None)
+    assert process_latch.failed is True
+
+
+def test_shortlist_refresh_failed_finish_without_checkpoint_stays_for_takeover(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 30, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新失败缺检查点", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-failed-refresh", now=now).fence
+    safety = SafetyRepository(connection)
+    reservation_id = "refresh-failed-without-checkpoint"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+
+    with pytest.raises(SafetyInputError, match="刷新失败必须与领域检查点原子提交"):
+        safety.finish_call(
+            reservation_id,
+            CompletionOutcome.FAILED,
+            worker_fence=fence,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status,
+               gate.active_operation_phase
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None and tuple(state) == ("platform_called", "reserved", "collecting", "platform_called")
+
+
+def test_shortlist_refresh_failed_finish_idempotence_rejects_unsettled_legacy_record(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 35, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新失败旧坏记录", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-failed-legacy", now=now).fence
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    reservation_id = "refresh-failed-legacy"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+    safety.finish_call(
+        reservation_id,
+        CompletionOutcome.FAILED,
+        worker_fence=fence,
+        failure_checkpoint=_refresh_failure_checkpoint(job, item_id, now=now),
+        now=now,
+    )
+    connection.execute(
+        """
+        UPDATE shortlist_refresh_attempt
+        SET status = 'reserved', finished_at = NULL, error_code = NULL
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (job.job_id, item_id),
+    )
+    connection.execute(
+        """
+        UPDATE candidate_enrichment SET availability_status = 'collecting'
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (job.job_id, item_id),
+    )
+    connection.commit()
+    checkpoint_calls = 0
+
+    def repair_checkpoint(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+        nonlocal checkpoint_calls
+        checkpoint_calls += 1
+
+    with pytest.raises(SafetyStorageError, match="失败检查点未终结"):
+        safety.finish_call(
+            reservation_id,
+            CompletionOutcome.FAILED,
+            worker_fence=fence,
+            failure_checkpoint=repair_checkpoint,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert checkpoint_calls == 0
+    assert state is not None and tuple(state) == ("failed", "reserved", "collecting")
+    assert process_latch.failed is True
+
+
+def test_shortlist_refresh_noop_success_checkpoint_rolls_back_and_fails_closed(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 40, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新成功空检查点", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-noop-success", now=now).fence
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    reservation_id = "refresh-noop-success"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+
+    with pytest.raises(SafetyStorageError, match="成功检查点未完整终结"):
+        safety.complete_with_checkpoint(
+            reservation_id,
+            lambda _connection: None,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            worker_fence=fence,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status,
+               gate.active_operation_phase
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None and tuple(state) == ("platform_called", "reserved", "collecting", "platform_called")
+    assert process_latch.failed is True
+
+
+def test_shortlist_refresh_noop_cancelled_checkpoint_rolls_back_and_fails_closed(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 50, tzinfo=UTC)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新取消空检查点", now=now)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-noop-cancelled", now=now).fence
+    process_latch = ProcessSafetyLatch()
+    safety = SafetyRepository(connection, process_latch=process_latch)
+    reservation_id = "refresh-noop-cancelled"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.DETAIL,
+        reservation_id,
+        expected_job_revision=job.revision,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        prepare_call=_refresh_prepare_call(job.job_id, item_id),
+        now=now,
+    )
+    safety.authorize_platform_call(
+        reservation_id,
+        scope=NavigationScope.SHORTLIST_REFRESH,
+        worker_fence=fence,
+        now=now,
+    )
+    ResearchRepository(connection).cancel_job(job.job_id, now=now)
+
+    with pytest.raises(SafetyStorageError, match="取消检查点未完整终结"):
+        safety.complete_with_checkpoint(
+            reservation_id,
+            lambda _connection: None,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            worker_fence=fence,
+            cancelled_checkpoint=lambda _connection, _event_id: None,
+            now=now,
+        )
+
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, candidate.availability_status,
+               gate.active_operation_phase
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN platform_gate gate ON gate.singleton_id = 1
+        WHERE event.reservation_id = ?
+        """,
+        (reservation_id,),
+    ).fetchone()
+    assert state is not None and tuple(state) == ("platform_called", "reserved", "collecting", "platform_called")
+    assert process_latch.failed is True
+
+
 def test_passive_http_risk_rejects_stale_worker_without_database_mutation(
     safety_database: tuple[sqlite3.Connection, Path],
 ) -> None:
@@ -164,6 +1077,69 @@ def test_passive_http_risk_rejects_stale_worker_without_database_mutation(
     assert unchanged.state is TaskState.ENRICHING
     assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 0
     assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("status_code", "risk_kind"),
+    [(403, RiskKind.HTTP_403), (429, RiskKind.HTTP_429)],
+)
+def test_passive_http_risk_after_lease_expiry_persists_without_domain_callback(
+    safety_database: tuple[sqlite3.Connection, Path],
+    status_code: int,
+    risk_kind: RiskKind,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 5, tzinfo=UTC)
+    fence = WorkerLeaseRepository(connection).acquire_or_takeover("worker-passive-expired", now=now).fence
+    job = _create_active_job(connection, f"静态风险租约过期-{status_code}", now=now, state=TaskState.ENRICHING)
+    safety = SafetyRepository(connection)
+    operation_id = f"image-{job.job_id}-expired"
+    safety.begin_static_resource_call(
+        operation_id,
+        job.job_id,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        now=now,
+    )
+    gate = connection.execute(
+        """
+        SELECT active_operation_id, active_worker_owner_id, active_fencing_token
+        FROM platform_gate WHERE singleton_id = 1
+        """
+    ).fetchone()
+    assert gate is not None
+    assert tuple(gate) == (operation_id, fence.owner_id, fence.fencing_token)
+
+    callback_calls = 0
+
+    def forbidden_domain_callback(_connection: sqlite3.Connection) -> None:
+        nonlocal callback_calls
+        callback_calls += 1
+
+    expired_at = now + WORKER_LEASE_TTL
+    safety.trip_passive_http_risk(
+        job.job_id,
+        RiskSignal(kind=risk_kind, http_status=status_code),
+        operation_id=operation_id,
+        expected_job_revision=job.revision,
+        worker_fence=fence,
+        failure_checkpoint=forbidden_domain_callback,
+        now=expired_at,
+    )
+
+    assert callback_calls == 0
+    paused = ResearchRepository(connection).get_job(job.job_id)
+    assert paused is not None and paused.state is TaskState.PAUSED_RISK
+    assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 1
+    event = connection.execute("SELECT event_kind FROM risk_event").fetchone()
+    assert event is not None and str(event["event_kind"]) == risk_kind.value
+    released = connection.execute(
+        """
+        SELECT active_operation_id, active_worker_owner_id, active_fencing_token
+        FROM platform_gate WHERE singleton_id = 1
+        """
+    ).fetchone()
+    assert released is not None and tuple(released) == (None, None, None)
 
 
 def test_passive_http_risk_is_idempotent_after_pause(
@@ -245,6 +1221,192 @@ def test_passive_http_risk_keeps_pause_when_failure_checkpoint_raises(
     assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 1
     assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 1
     assert process_latch.failed is True
+
+
+@pytest.mark.parametrize(
+    ("evidence", "risk_kind"),
+    [
+        (ResponseEvidence(http_status=403), RiskKind.HTTP_403),
+        (ResponseEvidence(http_status=429), RiskKind.HTTP_429),
+        (ResponseEvidence(visible_challenge=ChallengeMarker.BAXIA_DIALOG), RiskKind.CHALLENGE),
+    ],
+    ids=("http-403", "http-429", "challenge"),
+)
+@pytest.mark.asyncio
+async def test_navigation_risk_after_lease_expiry_persists_and_blocks_restart_calls(
+    safety_database: tuple[sqlite3.Connection, Path],
+    evidence: ResponseEvidence,
+    risk_kind: RiskKind,
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 10, tzinfo=UTC)
+    clock_value = [now]
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-risk-expired", now=now)
+    trigger = _create_active_job(connection, f"导航风险租约过期-{risk_kind.value}", now=now)
+    later = _create_active_job(connection, f"风险后零外呼-{risk_kind.value}", now=now)
+    callback_calls = 0
+    transport_calls = 0
+
+    async def risk_response() -> NavigationResponse[None]:
+        nonlocal transport_calls
+        transport_calls += 1
+        clock_value[0] = lease.expires_at
+        return NavigationResponse(value=None, evidence=evidence)
+
+    def forbidden_domain_callback(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+        nonlocal callback_calls
+        callback_calls += 1
+
+    with pytest.raises(RiskPausedError):
+        await GuardedPlatformNavigator(
+            SafetyRepository(connection),
+            lease.fence,
+            clock=lambda: clock_value[0],
+        ).execute(
+            job_id=trigger.job_id,
+            expected_job_revision=trigger.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key=f"expired-risk-{risk_kind.value}",
+            operation=risk_response,
+            commit_success=lambda _connection, _value: None,
+            failure_checkpoint=forbidden_domain_callback,
+        )
+
+    assert transport_calls == 1
+    assert callback_calls == 0
+    assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 1
+    risk_event = connection.execute("SELECT event_kind FROM risk_event").fetchone()
+    assert risk_event is not None and str(risk_event["event_kind"]) == risk_kind.value
+    budget = connection.execute(
+        "SELECT outcome FROM budget_event WHERE reservation_id = ?",
+        (f"expired-risk-{risk_kind.value}",),
+    ).fetchone()
+    assert budget is not None and str(budget["outcome"]) == ReservationOutcome.FAILED.value
+
+    current_lease = WorkerLeaseRepository(connection).acquire_or_takeover(
+        "worker-after-risk",
+        now=lease.expires_at,
+    )
+    paused_later = ResearchRepository(connection).get_job(later.job_id)
+    assert paused_later is not None and paused_later.state is TaskState.PAUSED_RISK
+    blocked_calls = 0
+
+    async def must_not_run() -> NavigationResponse[None]:
+        nonlocal blocked_calls
+        blocked_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    with pytest.raises(RiskPausedError):
+        await GuardedPlatformNavigator(
+            SafetyRepository(connection),
+            current_lease.fence,
+            clock=lambda: lease.expires_at,
+        ).execute(
+            job_id=later.job_id,
+            expected_job_revision=paused_later.revision,
+            kind=NavigationKind.SEARCH,
+            operation_key=f"after-expired-risk-{risk_kind.value}",
+            operation=must_not_run,
+            commit_success=lambda _connection, _value: None,
+        )
+    assert blocked_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_shortlist_refresh_risk_after_lease_expiry_only_commits_conservative_failure(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 15, tzinfo=UTC)
+    clock_value = [now]
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("worker-refresh-risk-expired", now=now)
+    job, item_id = _create_shortlist_refresh_candidate(connection, "刷新风险租约过期", now=now)
+    callback_calls = 0
+
+    async def risk_response() -> NavigationResponse[None]:
+        clock_value[0] = lease.expires_at
+        return NavigationResponse(value=None, evidence=ResponseEvidence(http_status=429))
+
+    def forbidden_failure_callback(_connection: sqlite3.Connection, _budget_event_id: int) -> None:
+        nonlocal callback_calls
+        callback_calls += 1
+
+    operation_id = "refresh-risk-after-lease-expiry"
+    with pytest.raises(RiskPausedError):
+        await GuardedPlatformNavigator(
+            SafetyRepository(connection),
+            lease.fence,
+            clock=lambda: clock_value[0],
+        ).execute(
+            job_id=job.job_id,
+            expected_job_revision=job.revision,
+            kind=NavigationKind.DETAIL,
+            scope=NavigationScope.SHORTLIST_REFRESH,
+            operation_key=operation_id,
+            operation=risk_response,
+            prepare_call=_refresh_prepare_call(job.job_id, item_id),
+            commit_success=lambda _connection, _value: None,
+            failure_checkpoint=forbidden_failure_callback,
+            cancelled_checkpoint=_noop_refresh_checkpoint,
+        )
+
+    assert callback_calls == 0
+    state = connection.execute(
+        """
+        SELECT event.outcome, attempt.status, attempt.error_code,
+               candidate.availability_status, job.state
+        FROM budget_event event
+        JOIN shortlist_refresh_attempt attempt ON attempt.budget_event_id = event.budget_event_id
+        JOIN candidate_enrichment candidate
+          ON candidate.job_id = attempt.job_id AND candidate.item_id = attempt.item_id
+        JOIN research_job job ON job.job_id = attempt.job_id
+        WHERE event.reservation_id = ?
+        """,
+        (operation_id,),
+    ).fetchone()
+    assert state is not None
+    assert tuple(state) == (
+        ReservationOutcome.FAILED.value,
+        "permanent_failure",
+        "platform_navigation_failed",
+        "failed",
+        TaskState.PAUSED_RISK.value,
+    )
+
+
+def test_navigation_risk_from_expired_worker_is_rejected_after_takeover(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 18, 20, tzinfo=UTC)
+    leases = WorkerLeaseRepository(connection)
+    expired = leases.acquire_or_takeover("worker-risk-before-takeover", now=now)
+    job = _create_active_job(connection, "导航风险已接管拒绝", now=now)
+    safety = SafetyRepository(connection)
+    operation_id = "risk-rejected-after-takeover"
+    safety.reserve(
+        job.job_id,
+        NavigationKind.SEARCH,
+        operation_id,
+        expected_job_revision=job.revision,
+        worker_fence=expired.fence,
+        now=now,
+    )
+    safety.authorize_platform_call(operation_id, worker_fence=expired.fence, now=now)
+    leases.acquire_or_takeover("worker-risk-after-takeover", now=expired.expires_at)
+
+    with pytest.raises(WorkerLeaseLostError):
+        safety.trip_pause(
+            job.job_id,
+            operation_id,
+            NavigationKind.SEARCH,
+            RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+            worker_fence=expired.fence,
+            now=expired.expires_at,
+        )
+
+    assert connection.execute("SELECT paused FROM risk_state").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM risk_event").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -696,7 +1858,7 @@ def test_two_hour_boundary_is_half_open_and_cancelled_events_do_not_count(
     ("kind", "state", "two_hour_limit"),
     [
         (NavigationKind.SEARCH, TaskState.COLLECTING_SEARCH, 20),
-        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 40),
+        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 60),
         (NavigationKind.SELLER, TaskState.ENRICHING, 10),
     ],
 )
@@ -731,7 +1893,37 @@ def test_each_navigation_kind_enforces_its_two_hour_limit(
     assert waiting.resume_at == now + timedelta(hours=1)
 
 
-def test_detail_rolling_day_limit_is_120_calls(
+def test_default_detail_navigation_remains_forbidden_during_enrichment(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 0, tzinfo=UTC)
+    job = _create_active_job(
+        connection,
+        "补证据阶段禁止普通详情",
+        now=now,
+        state=TaskState.ENRICHING,
+    )
+
+    with pytest.raises(SafetyInputError, match="导航种类与当前任务阶段不匹配"):
+        SafetyRepository(connection).reserve(
+            job.job_id,
+            NavigationKind.DETAIL,
+            "unbound-enrichment-detail",
+            expected_job_revision=job.revision,
+            now=now,
+        )
+
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM budget_event WHERE job_id = ?",
+            (job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_detail_rolling_day_limit_is_180_calls(
     safety_database: tuple[sqlite3.Connection, Path],
 ) -> None:
     connection, _ = safety_database
@@ -743,7 +1935,7 @@ def test_detail_rolling_day_limit_is_120_calls(
         state=TaskState.COLLECTING_DETAILS,
     )
     called_at = now - timedelta(hours=3)
-    for index in range(120):
+    for index in range(180):
         _insert_historical_call(
             connection,
             job_id=job.job_id,
@@ -889,7 +2081,7 @@ def test_fixed_interval_is_global_across_navigation_kinds(
     ("kind", "state", "batch_size", "cooldown_seconds"),
     [
         (NavigationKind.SEARCH, TaskState.COLLECTING_SEARCH, 10, 300),
-        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 20, 600),
+        (NavigationKind.DETAIL, TaskState.COLLECTING_DETAILS, 20, 300),
         (NavigationKind.SELLER, TaskState.ENRICHING, 5, 300),
     ],
 )

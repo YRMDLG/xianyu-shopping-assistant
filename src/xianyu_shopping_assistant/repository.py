@@ -13,7 +13,25 @@ from typing import Final, cast
 from uuid import uuid4
 
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
+from xianyu_shopping_assistant.details import (
+    POLICY_VERSION,
+    ClassificationDecision,
+    classify_item_detail_fields,
+    classify_search_item,
+)
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
+from xianyu_shopping_assistant.search import ParsedSearchItem
+from xianyu_shopping_assistant.selection import (
+    ProductContext,
+    PublicCreditLevel,
+    SelectionPriority,
+    SelectionProfile,
+    evaluate_hard_eligibility,
+    evaluate_list_candidate,
+    extract_detail_signals,
+    serialize_detail_signals,
+)
+from xianyu_shopping_assistant.snapshot_evidence import JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE
 
 ITEM_NOT_REDISCOVERED_LABEL: Final = "未再次发现"
 _TERMINAL_STATES: Final = frozenset(
@@ -102,6 +120,19 @@ class ResearchRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class SelectionProfileRecord:
+    """与原始请求指纹分离的版本化本地筛选档案。"""
+
+    job_id: str
+    revision: int
+    profile_hash: str
+    profile: SelectionProfile
+    source: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class JobRecord:
     """持久研究任务的公共快照。"""
 
@@ -141,6 +172,21 @@ class QueryCheckpoint:
     unique_item_count: int
     relevant_item_count: int
     stop_reason: StopReason | None
+
+
+@dataclass(frozen=True, slots=True)
+class FirstPageSnapshotRecord:
+    """原始关键词首个已提交列表页的只读快照。"""
+
+    job_id: str
+    query_id: int
+    keyword: str
+    page_id: int
+    fetched_at: datetime
+    source: str
+    raw_item_count: int
+    platform_item_count: int | None
+    items: tuple[ParsedSearchItem, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,9 +266,11 @@ class ResearchRepository:
         self,
         request: ResearchRequest,
         *,
+        selection_profile: SelectionProfile | None = None,
         now: datetime | None = None,
     ) -> CreateJobResult:
-        """始终复用活动任务，并在终态完成后的固定窗口内复用结果。"""
+        """原子创建或复用任务，并可在同一事务内应用显式筛选档案。"""
+        explicit_profile = None if selection_profile is None else _require_selection_profile(selection_profile)
         current_time = _ensure_utc(now)
         created_at = _format_time(current_time)
         cutoff = _format_time(current_time - timedelta(seconds=DEFAULT_SAFETY_POLICY.cache_ttl_seconds))
@@ -251,6 +299,13 @@ class ResearchRepository:
                 (request_hash, request.original_keyword, requirement_json, cutoff),
             ).fetchone()
             if cached is not None:
+                if explicit_profile is not None:
+                    self._update_selection_profile_in_transaction(
+                        cached,
+                        explicit_profile,
+                        timestamp=created_at,
+                        allow_terminal_exact_replay=True,
+                    )
                 self._connection.execute(
                     "UPDATE research_job SET cache_reused = 1 WHERE job_id = ?",
                     (cached["job_id"],),
@@ -276,6 +331,24 @@ class ResearchRepository:
                     "INSERT INTO query_variant(job_id, position, keyword) VALUES (?, ?, ?)",
                     (job_id, position, keyword),
                 )
+            profile = _initial_selection_profile(request) if explicit_profile is None else explicit_profile
+            profile_source = "initial" if explicit_profile is None else "refined"
+            self._connection.execute(
+                """
+                INSERT INTO selection_profile(
+                    job_id, revision, profile_hash, profile_json, source,
+                    created_at, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    profile.canonical_hash,
+                    profile.canonical_json,
+                    profile_source,
+                    created_at,
+                    created_at,
+                ),
+            )
             row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
             return CreateJobResult(job=_job_from_row(row), reused=False)
 
@@ -314,6 +387,225 @@ class ResearchRepository:
             raise RepositoryError("研究任务条件与持久查询关键词不一致。")
         return request
 
+    def ensure_selection_profile(
+        self,
+        job_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> SelectionProfileRecord:
+        """读取筛选档案；旧库任务仅在缺失时由原请求保守补建。"""
+        row = self._connection.execute(
+            "SELECT * FROM selection_profile WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is not None:
+            return _selection_profile_from_row(row)
+        request = self.get_research_request(job_id)
+        profile = _initial_selection_profile(request)
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            job = self._connection.execute(
+                "SELECT created_at FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                raise RepositoryError("研究任务不存在。")
+            self._connection.execute(
+                """
+                INSERT INTO selection_profile(
+                    job_id, revision, profile_hash, profile_json, source,
+                    created_at, updated_at
+                ) VALUES (?, 1, ?, ?, 'migrated', ?, ?)
+                ON CONFLICT(job_id) DO NOTHING
+                """,
+                (
+                    job_id,
+                    profile.canonical_hash,
+                    profile.canonical_json,
+                    str(job["created_at"]),
+                    timestamp,
+                ),
+            )
+            stored = self._connection.execute(
+                "SELECT * FROM selection_profile WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if stored is None:
+                raise RepositoryError("旧任务筛选档案补建失败。")
+            return _selection_profile_from_row(stored)
+
+    def get_selection_profile(self, job_id: str) -> SelectionProfileRecord | None:
+        """只读返回任务当前筛选档案，不在读取路径隐式创建记录。"""
+        row = self._connection.execute(
+            "SELECT * FROM selection_profile WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return None if row is None else _selection_profile_from_row(row)
+
+    def update_selection_profile(
+        self,
+        job_id: str,
+        profile: SelectionProfile,
+        *,
+        now: datetime | None = None,
+    ) -> SelectionProfileRecord:
+        """本地更新筛选档案并重排未采详情，不修改原请求身份。"""
+        profile = _require_selection_profile(profile)
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            job = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                raise RepositoryError("研究任务不存在。")
+            return self._update_selection_profile_in_transaction(job, profile, timestamp=timestamp)
+
+    def _update_selection_profile_in_transaction(
+        self,
+        job: sqlite3.Row,
+        profile: SelectionProfile,
+        *,
+        timestamp: str,
+        allow_terminal_exact_replay: bool = False,
+    ) -> SelectionProfileRecord:
+        """在仓库写事务内应用显式档案，并同步已有本地派生数据。"""
+        if not self._connection.in_transaction:
+            raise RepositoryError("筛选档案原子更新必须位于仓库事务中。")
+        job_id = str(job["job_id"])
+        state = TaskState(str(job["state"]))
+        blocked_from = None if job["blocked_from_state"] is None else TaskState(str(job["blocked_from_state"]))
+        effective_state = blocked_from if state in _SAFETY_MANAGED_STATES and blocked_from is not None else state
+        stored = self._connection.execute(
+            "SELECT * FROM selection_profile WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        same_canonical_profile = (
+            stored is not None
+            and str(stored["profile_hash"]) == profile.canonical_hash
+            and str(stored["profile_json"]) == profile.canonical_json
+        )
+        if allow_terminal_exact_replay and state in _TERMINAL_STATES and stored is not None and same_canonical_profile:
+            return _selection_profile_from_row(stored)
+        if bool(job["cancel_requested"]) or effective_state not in {
+            TaskState.QUEUED,
+            TaskState.COLLECTING_SEARCH,
+            TaskState.COLLECTING_DETAILS,
+        }:
+            raise RepositoryError("筛选档案只能在正式候选扫描前更新。")
+        gate = self._connection.execute(
+            "SELECT active_job_id FROM platform_gate WHERE singleton_id = 1",
+        ).fetchone()
+        if gate is not None and gate["active_job_id"] is not None:
+            raise RepositoryError("平台操作进行中，暂不能更新筛选档案。")
+        request = _request_from_json(
+            str(job["requirement_json"]),
+            expected_original_keyword=str(job["original_keyword"]),
+        )
+        product_context = ProductContext.from_keywords(request.original_keyword, request.alias_keyword)
+
+        if same_canonical_profile and stored is not None and str(stored["source"]) == "refined":
+            changed_count = _recompute_existing_detail_signals(
+                self._connection,
+                job_id,
+                profile,
+                product_context,
+                profile_revision=int(stored["revision"]),
+                profile_source="refined",
+                computed_at=timestamp,
+            )
+            changed_count += _apply_selection_profile_to_items(
+                self._connection,
+                job_id,
+                request,
+                profile,
+                product_context,
+                profile_revision=int(stored["revision"]),
+                profile_source="refined",
+            )
+            if changed_count > 0:
+                self._connection.execute(
+                    "UPDATE research_item SET score = NULL, rank_position = NULL WHERE job_id = ?",
+                    (job_id,),
+                )
+                cursor = self._connection.execute(
+                    """
+                    UPDATE research_job
+                    SET updated_at = ?, analysis_version = 0, analysis_revision = 0,
+                        revision = revision + 1
+                    WHERE job_id = ? AND revision = ? AND cancel_requested = 0
+                    """,
+                    (timestamp, job_id, int(job["revision"])),
+                )
+                if cursor.rowcount != 1:
+                    raise RepositoryError("详情信号补算期间任务状态发生变化。")
+            return _selection_profile_from_row(stored)
+
+        next_revision = 1 if stored is None else int(stored["revision"]) + 1
+        created_at = str(job["created_at"]) if stored is None else str(stored["created_at"])
+        self._connection.execute(
+            """
+            INSERT INTO selection_profile(
+                job_id, revision, profile_hash, profile_json, source,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'refined', ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET
+                revision = excluded.revision,
+                profile_hash = excluded.profile_hash,
+                profile_json = excluded.profile_json,
+                source = 'refined',
+                updated_at = excluded.updated_at
+            """,
+            (
+                job_id,
+                next_revision,
+                profile.canonical_hash,
+                profile.canonical_json,
+                created_at,
+                timestamp,
+            ),
+        )
+        _recompute_existing_detail_signals(
+            self._connection,
+            job_id,
+            profile,
+            product_context,
+            profile_revision=next_revision,
+            profile_source="refined",
+            computed_at=timestamp,
+        )
+        _apply_selection_profile_to_items(
+            self._connection,
+            job_id,
+            request,
+            profile,
+            product_context,
+            profile_revision=next_revision,
+            profile_source="refined",
+        )
+        self._connection.execute(
+            "UPDATE research_item SET score = NULL, rank_position = NULL WHERE job_id = ?",
+            (job_id,),
+        )
+        cursor = self._connection.execute(
+            """
+            UPDATE research_job
+            SET updated_at = ?, analysis_version = 0, analysis_revision = 0,
+                revision = revision + 1
+            WHERE job_id = ? AND revision = ? AND cancel_requested = 0
+            """,
+            (timestamp, job_id, int(job["revision"])),
+        )
+        if cursor.rowcount != 1:
+            raise RepositoryError("筛选档案更新期间任务状态发生变化。")
+        updated = self._connection.execute(
+            "SELECT * FROM selection_profile WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if updated is None:
+            raise RepositoryError("筛选档案更新后无法读取。")
+        return _selection_profile_from_row(updated)
+
     def get_query_checkpoints(self, job_id: str) -> tuple[QueryCheckpoint, ...]:
         """按原始查询顺序读取全部关键词检查点。"""
         rows = self._connection.execute(
@@ -321,6 +613,64 @@ class ResearchRepository:
             (job_id,),
         )
         return tuple(_query_from_row(row) for row in rows)
+
+    def get_first_page_snapshot(self, job_id: str) -> FirstPageSnapshotRecord | None:
+        """读取原始关键词第一页；页面尚未提交时返回 ``None``。"""
+        page = self._connection.execute(
+            """
+            SELECT
+                query.job_id, query.query_id, query.keyword,
+                page.page_id, page.fetched_at, page.source,
+                page.raw_item_count, page.platform_item_count
+            FROM query_variant AS query
+            JOIN search_page AS page ON page.query_id = query.query_id
+            WHERE query.job_id = ?
+              AND query.position = 1
+              AND page.page_number = 1
+            LIMIT 1
+            """,
+            (job_id,),
+        ).fetchone()
+        if page is None:
+            return None
+        item_rows = self._connection.execute(
+            """
+            SELECT
+                item_id, title, price_cents, original_price_cents,
+                region, thumbnail_url, list_position, list_snapshot_json
+            FROM item_snapshot
+            WHERE job_id = ? AND query_id = ? AND page_id = ?
+            ORDER BY list_position, snapshot_id
+            """,
+            (job_id, int(page["query_id"]), int(page["page_id"])),
+        )
+        items = tuple(
+            ParsedSearchItem(
+                item_id=str(row["item_id"]),
+                title=_optional_database_text(row["title"]),
+                price_cents=None if row["price_cents"] is None else int(row["price_cents"]),
+                original_price_cents=(
+                    None if row["original_price_cents"] is None else int(row["original_price_cents"])
+                ),
+                region=_optional_database_text(row["region"]),
+                thumbnail_url=_optional_database_text(row["thumbnail_url"]),
+                raw_position=int(row["list_position"]),
+                first_position=int(row["list_position"]),
+                list_snapshot=_strict_json_object(str(row["list_snapshot_json"]), label="列表快照"),
+            )
+            for row in item_rows
+        )
+        return FirstPageSnapshotRecord(
+            job_id=str(page["job_id"]),
+            query_id=int(page["query_id"]),
+            keyword=str(page["keyword"]),
+            page_id=int(page["page_id"]),
+            fetched_at=_parse_time(str(page["fetched_at"])),
+            source=str(page["source"]),
+            raw_item_count=int(page["raw_item_count"]),
+            platform_item_count=(None if page["platform_item_count"] is None else int(page["platform_item_count"])),
+            items=items,
+        )
 
     def compare_and_set_job_state(
         self,
@@ -441,6 +791,58 @@ class ResearchRepository:
                       AND budget_event_id IN (
                           SELECT budget_event_id FROM budget_event
                           WHERE job_id = ? AND outcome = 'reserved'
+                      )
+                    """,
+                    (timestamp, job_id, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE candidate_enrichment
+                    SET seller_status = 'skipped', updated_at = ?
+                    WHERE job_id = ? AND seller_requested = 1
+                      AND seller_status IN ('pending', 'collecting')
+                      AND item_id IN (
+                          SELECT detail.item_id
+                          FROM item_detail detail
+                          JOIN seller_attempt attempt
+                            ON attempt.job_id = detail.job_id
+                           AND attempt.seller_id = detail.seller_id
+                          JOIN budget_event event
+                            ON event.budget_event_id = attempt.budget_event_id
+                          WHERE attempt.job_id = ? AND attempt.status = 'cancelled'
+                            AND attempt.error_code = 'cancelled_before_platform_call'
+                            AND event.outcome = 'reserved'
+                      )
+                    """,
+                    (timestamp, job_id, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE shortlist_refresh_attempt
+                    SET status = 'cancelled', started_at = COALESCE(started_at, reserved_at),
+                        finished_at = ?, error_code = 'cancelled_before_platform_call'
+                    WHERE job_id = ? AND status IN ('reserved', 'started')
+                      AND budget_event_id IN (
+                          SELECT budget_event_id FROM budget_event
+                          WHERE job_id = ? AND outcome = 'reserved'
+                      )
+                    """,
+                    (timestamp, job_id, job_id),
+                )
+                self._connection.execute(
+                    """
+                    UPDATE candidate_enrichment
+                    SET availability_status = 'skipped', updated_at = ?
+                    WHERE job_id = ? AND availability_requested = 1
+                      AND availability_status IN ('pending', 'collecting')
+                      AND item_id IN (
+                          SELECT attempt.item_id
+                          FROM shortlist_refresh_attempt attempt
+                          JOIN budget_event event
+                            ON event.budget_event_id = attempt.budget_event_id
+                          WHERE attempt.job_id = ? AND attempt.status = 'cancelled'
+                            AND attempt.error_code = 'cancelled_before_platform_call'
+                            AND event.outcome = 'reserved'
                       )
                     """,
                     (timestamp, job_id, job_id),
@@ -708,7 +1110,7 @@ class ResearchRepository:
                 order_by=order_by,
             )
         scope = f"candidates:{job_id}:{relevance}"
-        where = ["ri.job_id = ?"]
+        where = ["ri.job_id = ?1"]
         parameters: list[object] = [job_id]
         if relevance != "all":
             where.append("ri.relevance = ?")
@@ -753,6 +1155,7 @@ class ResearchRepository:
         rows = list(
             self._connection.execute(
                 f"""
+                WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
                 SELECT
                     ri.*,
                     COALESCE(d.title, snapshot.title) AS compact_title,
@@ -760,12 +1163,8 @@ class ResearchRepository:
                 FROM research_item ri
                 LEFT JOIN item_detail d
                   ON d.job_id = ri.job_id AND d.item_id = ri.item_id
-                LEFT JOIN item_snapshot snapshot
-                  ON snapshot.snapshot_id = (
-                      SELECT max(s2.snapshot_id)
-                      FROM item_snapshot s2
-                      WHERE s2.job_id = ri.job_id AND s2.item_id = ri.item_id
-                  )
+                LEFT JOIN latest_item_snapshot_evidence snapshot
+                  ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
                 WHERE {" AND ".join(where)}
                 ORDER BY ri.first_seen_at, ri.item_id
                 LIMIT ?
@@ -802,7 +1201,7 @@ class ResearchRepository:
         order_by: str,
     ) -> Page[CandidateRecord]:
         scope = f"candidates:{job.job_id}:{relevance}:{order_by}"
-        where = ["ri.job_id = ?"]
+        where = ["ri.job_id = ?1"]
         base_parameters: list[object] = [job.job_id]
         if relevance != "all":
             where.append("ri.relevance = ?")
@@ -848,6 +1247,7 @@ class ResearchRepository:
         rows = tuple(
             self._connection.execute(
                 f"""
+                WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
                 SELECT
                     ri.*,
                     COALESCE(d.title, snapshot.title) AS compact_title,
@@ -855,12 +1255,8 @@ class ResearchRepository:
                 FROM research_item ri
                 LEFT JOIN item_detail d
                   ON d.job_id = ri.job_id AND d.item_id = ri.item_id
-                LEFT JOIN item_snapshot snapshot
-                  ON snapshot.snapshot_id = (
-                      SELECT max(s2.snapshot_id)
-                      FROM item_snapshot s2
-                      WHERE s2.job_id = ri.job_id AND s2.item_id = ri.item_id
-                  )
+                LEFT JOIN latest_item_snapshot_evidence snapshot
+                  ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
                 WHERE {" AND ".join(where)}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
@@ -1221,6 +1617,448 @@ def _request_identity(request: ResearchRequest) -> tuple[str, str]:
     }
     canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode("utf-8")).hexdigest(), canonical
+
+
+def _initial_selection_profile(request: ResearchRequest) -> SelectionProfile:
+    return SelectionProfile.from_explicit(
+        min_price_cents=request.min_price_cents,
+        max_price_cents=request.max_price_cents,
+        condition_terms=request.condition_terms,
+    )
+
+
+def _selection_profile_from_row(row: sqlite3.Row) -> SelectionProfileRecord:
+    try:
+        payload: object = json.loads(str(row["profile_json"]))
+    except (json.JSONDecodeError, TypeError):
+        raise RepositoryError("筛选档案不是有效 JSON。") from None
+    if not isinstance(payload, dict):
+        raise RepositoryError("筛选档案必须是 JSON 对象。")
+    mapping = cast(dict[object, object], payload)
+    if not all(isinstance(key, str) for key in mapping):
+        raise RepositoryError("筛选档案包含无效字段名。")
+    values = cast(dict[str, object], mapping)
+    expected_fields = {
+        "version",
+        "min_price_cents",
+        "max_price_cents",
+        "condition_terms",
+        "defect_terms",
+        "accepted_credit_levels",
+        "gift_terms",
+    }
+    if set(values) != expected_fields or values.get("version") != 1:
+        raise RepositoryError("筛选档案版本或字段集合无效。")
+    try:
+        profile = SelectionProfile.from_explicit(
+            min_price_cents=_optional_profile_integer(values, "min_price_cents"),
+            max_price_cents=_optional_profile_integer(values, "max_price_cents"),
+            condition_terms=_profile_text_sequence(values, "condition_terms"),
+            defect_terms=_profile_text_sequence(values, "defect_terms"),
+            accepted_credit_levels=tuple(
+                PublicCreditLevel(value) for value in _profile_text_sequence(values, "accepted_credit_levels")
+            ),
+            gift_terms=_profile_text_sequence(values, "gift_terms"),
+        )
+    except (TypeError, ValueError):
+        raise RepositoryError("筛选档案字段无法通过严格校验。") from None
+    if profile.canonical_json != str(row["profile_json"]) or profile.canonical_hash != str(row["profile_hash"]):
+        raise RepositoryError("筛选档案完整性校验失败。")
+    return SelectionProfileRecord(
+        job_id=str(row["job_id"]),
+        revision=int(row["revision"]),
+        profile_hash=str(row["profile_hash"]),
+        profile=profile,
+        source=str(row["source"]),
+        created_at=_parse_time(str(row["created_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+    )
+
+
+def _optional_profile_integer(payload: dict[str, object], field: str) -> int | None:
+    value = payload[field]
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise RepositoryError("筛选档案价格字段无效。")
+    return value
+
+
+def _profile_text_sequence(payload: dict[str, object], field: str) -> tuple[str, ...]:
+    value = payload[field]
+    if not isinstance(value, list):
+        raise RepositoryError("筛选档案词组字段无效。")
+    raw_values = cast(list[object], value)
+    if not all(isinstance(item, str) and item for item in raw_values):
+        raise RepositoryError("筛选档案词组必须全部为非空文本。")
+    return tuple(cast(str, item) for item in raw_values)
+
+
+def _require_selection_profile(value: object) -> SelectionProfile:
+    if not isinstance(value, SelectionProfile):
+        raise RepositoryError("筛选档案类型无效。")
+    return value
+
+
+def _apply_selection_profile_to_items(
+    connection: sqlite3.Connection,
+    job_id: str,
+    request: ResearchRequest,
+    profile: SelectionProfile,
+    product_context: ProductContext,
+    *,
+    profile_revision: int,
+    profile_source: str,
+) -> int:
+    rows = tuple(
+        connection.execute(
+            f"""
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+            SELECT
+                item.item_id, item.relevance, item.exclusion_reason, item.detail_status,
+                item.detail_selected, item.detail_selection_reason, item.detail_priority,
+                item.selection_evidence_json, item.detail_signals_json,
+                item.score, item.rank_position, item.first_seen_at,
+                snapshot.title, snapshot.price_cents, snapshot.original_price_cents,
+                snapshot.region, snapshot.thumbnail_url, snapshot.list_position,
+                snapshot.list_snapshot_json,
+                detail.detail_id, detail.title AS detail_title,
+                detail.price_cents AS detail_price_cents,
+                detail.description AS detail_description,
+                detail.condition_text AS detail_condition_text,
+                detail.availability_status
+            FROM research_item item
+            LEFT JOIN latest_item_snapshot_evidence snapshot
+              ON snapshot.job_id = item.job_id AND snapshot.item_id = item.item_id
+            LEFT JOIN item_detail detail
+              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
+            WHERE item.job_id = ?1
+            ORDER BY item.first_seen_at, item.item_id
+            """,
+            (job_id,),
+        )
+    )
+    changed_count = 0
+    for row in rows:
+        raw_snapshot = row["list_snapshot_json"]
+        snapshot = _json_object("{}" if raw_snapshot is None else str(raw_snapshot))
+        item = ParsedSearchItem(
+            item_id=str(row["item_id"]),
+            title=None if row["title"] is None else str(row["title"]),
+            price_cents=None if row["price_cents"] is None else int(row["price_cents"]),
+            original_price_cents=(None if row["original_price_cents"] is None else int(row["original_price_cents"])),
+            region=None if row["region"] is None else str(row["region"]),
+            thumbnail_url=None if row["thumbnail_url"] is None else str(row["thumbnail_url"]),
+            raw_position=1 if row["list_position"] is None else int(row["list_position"]),
+            first_position=1,
+            list_snapshot=snapshot,
+        )
+        list_decision = classify_search_item(
+            item,
+            target_model=request.original_keyword,
+            exclude_terms=request.exclude_terms,
+        )
+        detail_decision = None
+        if row["detail_id"] is not None:
+            detail_decision = classify_item_detail_fields(
+                title=_optional_database_text(row["detail_title"]),
+                condition_text=_optional_database_text(row["detail_condition_text"]),
+                description=_optional_database_text(row["detail_description"]),
+                target_model=request.original_keyword,
+                exclude_terms=request.exclude_terms,
+            )
+        classification = detail_decision or list_decision
+        evaluation = evaluate_list_candidate(
+            item,
+            classification.relevance,
+            profile,
+            product_context=product_context,
+        )
+        current_status = str(row["detail_status"])
+        selected = evaluation.selected
+        reason = evaluation.reason
+        priority = int(evaluation.priority)
+        selection_evidence: dict[str, object] = {
+            "profile_hash": profile.canonical_hash,
+            "profile_revision": profile_revision,
+            "profile_source": profile_source,
+            "classification_policy_version": POLICY_VERSION,
+            "selected": selected,
+            "priority": priority,
+            "reason": reason,
+            "evidence": list(evaluation.evidence),
+            "list_classification": _classification_evidence(list_decision),
+            "detail_classification": (None if detail_decision is None else _classification_evidence(detail_decision)),
+        }
+        if selected and current_status == "succeeded":
+            hard_eligibility = evaluate_hard_eligibility(
+                profile=profile,
+                profile_revision=profile_revision,
+                relevance=classification.relevance.value,
+                detail_status=current_status,
+                detail_selected=True,
+                availability_status=(
+                    "unknown" if row["availability_status"] is None else str(row["availability_status"])
+                ),
+                price_cents=(None if row["detail_price_cents"] is None else int(row["detail_price_cents"])),
+                selection_evidence=selection_evidence,
+                detail_signals=_json_object(str(row["detail_signals_json"])),
+            )
+            selection_evidence["hard_eligibility"] = {
+                "eligible": hard_eligibility.eligible,
+                "evidence_valid": hard_eligibility.evidence_valid,
+                "reason": hard_eligibility.reason,
+                "evidence": list(hard_eligibility.evidence),
+            }
+            if not hard_eligibility.eligible:
+                selected = False
+                reason = hard_eligibility.reason
+                priority = int(SelectionPriority.EXCLUDED)
+        if current_status in {"pending", "not_applicable"}:
+            detail_status = "pending" if selected else "not_applicable"
+        else:
+            detail_status = current_status
+        selection_evidence.update(
+            {
+                "selected": selected,
+                "priority": priority,
+                "reason": reason,
+            }
+        )
+        serialized_evidence = json.dumps(
+            selection_evidence,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        exclusion_reason = classification.exclusion_reason if classification.relevance.value == "excluded" else None
+        current_values = (
+            str(row["relevance"]),
+            None if row["exclusion_reason"] is None else str(row["exclusion_reason"]),
+            int(row["detail_selected"]),
+            str(row["detail_selection_reason"]),
+            int(row["detail_priority"]),
+            str(row["selection_evidence_json"]),
+            current_status,
+        )
+        updated_values = (
+            classification.relevance.value,
+            exclusion_reason,
+            int(selected),
+            reason,
+            priority,
+            serialized_evidence,
+            detail_status,
+        )
+        if current_values == updated_values:
+            continue
+        cursor = connection.execute(
+            """
+            UPDATE research_item
+            SET relevance = ?, exclusion_reason = ?, detail_selected = ?,
+                detail_selection_reason = ?, detail_priority = ?,
+                selection_evidence_json = ?, detail_status = ?,
+                score = NULL, rank_position = NULL
+            WHERE job_id = ? AND item_id = ?
+            """,
+            (
+                classification.relevance.value,
+                exclusion_reason,
+                int(selected),
+                reason,
+                priority,
+                serialized_evidence,
+                detail_status,
+                job_id,
+                str(row["item_id"]),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RepositoryError("筛选档案重分类期间候选状态发生变化。")
+        changed_count += cursor.rowcount
+    return changed_count + _refresh_query_relevant_counts(connection, job_id)
+
+
+def _classification_evidence(decision: ClassificationDecision) -> dict[str, object]:
+    return {
+        "relevance": decision.relevance.value,
+        "exclusion_reason": decision.exclusion_reason,
+        "evidence": list(decision.evidence),
+        "policy_version": decision.policy_version,
+    }
+
+
+def _refresh_query_relevant_counts(connection: sqlite3.Connection, job_id: str) -> int:
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT query.query_id, query.revision, query.relevant_item_count,
+                   count(CASE WHEN item.relevance = 'relevant' THEN 1 END) AS final_relevant_count
+            FROM query_variant query
+            LEFT JOIN query_item relation
+              ON relation.query_id = query.query_id AND relation.job_id = query.job_id
+            LEFT JOIN research_item item
+              ON item.job_id = relation.job_id AND item.item_id = relation.item_id
+            WHERE query.job_id = ?
+            GROUP BY query.query_id, query.revision, query.relevant_item_count
+            """,
+            (job_id,),
+        )
+    )
+    changed_count = 0
+    for row in rows:
+        final_count = int(row["final_relevant_count"])
+        if final_count == int(row["relevant_item_count"]):
+            continue
+        cursor = connection.execute(
+            """
+            UPDATE query_variant
+            SET relevant_item_count = ?, revision = revision + 1
+            WHERE query_id = ? AND job_id = ? AND revision = ?
+            """,
+            (final_count, int(row["query_id"]), job_id, int(row["revision"])),
+        )
+        if cursor.rowcount != 1:
+            raise RepositoryError("筛选档案重分类更新关键词计数时检查点已变化。")
+        changed_count += cursor.rowcount
+    return changed_count
+
+
+def _recompute_existing_detail_signals(
+    connection: sqlite3.Connection,
+    job_id: str,
+    profile: SelectionProfile,
+    product_context: ProductContext,
+    *,
+    profile_revision: int,
+    profile_source: str,
+    computed_at: str,
+) -> int:
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT
+                item.item_id, item.detail_signals_json,
+                detail.title, detail.description, detail.condition_text,
+                detail.detail_snapshot_json
+            FROM research_item item
+            JOIN item_detail detail
+              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
+            WHERE item.job_id = ?
+            ORDER BY item.first_seen_at, item.item_id
+            """,
+            (job_id,),
+        )
+    )
+    changed_count = 0
+    for row in rows:
+        existing = _json_object(str(row["detail_signals_json"]))
+        signals = extract_detail_signals(
+            _optional_database_text(row["title"]),
+            _optional_database_text(row["description"]),
+            _optional_database_text(row["condition_text"]),
+            _detail_seller_metrics("{}" if row["detail_snapshot_json"] is None else str(row["detail_snapshot_json"])),
+            profile,
+            product_context=product_context,
+        )
+        preserved_payload: dict[str, object] | None = None
+        existing_source = existing.get("calculation_source")
+        existing_computed_at = existing.get("computed_at")
+        if (
+            existing.get("profile_hash") == profile.canonical_hash
+            and existing.get("profile_revision") == profile_revision
+            and existing.get("profile_source") == profile_source
+            and type(existing_computed_at) is str
+        ):
+            if existing_source == "detail_capture":
+                preserved_payload = serialize_detail_signals(
+                    signals,
+                    profile=profile,
+                    profile_revision=profile_revision,
+                    profile_source=profile_source,
+                    calculation_source="detail_capture",
+                    computed_at=existing_computed_at,
+                )
+            elif existing_source == "local_profile_recompute":
+                preserved_payload = serialize_detail_signals(
+                    signals,
+                    profile=profile,
+                    profile_revision=profile_revision,
+                    profile_source=profile_source,
+                    calculation_source="local_profile_recompute",
+                    computed_at=existing_computed_at,
+                )
+        if preserved_payload == existing:
+            continue
+        payload = serialize_detail_signals(
+            signals,
+            profile=profile,
+            profile_revision=profile_revision,
+            profile_source=profile_source,
+            calculation_source="local_profile_recompute",
+            computed_at=computed_at,
+        )
+        cursor = connection.execute(
+            """
+            UPDATE research_item
+            SET detail_signals_json = ?
+            WHERE job_id = ? AND item_id = ?
+            """,
+            (
+                json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                job_id,
+                str(row["item_id"]),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RepositoryError("详情信号本地重算失败。")
+        changed_count += cursor.rowcount
+    return changed_count
+
+
+def _detail_seller_metrics(snapshot_json: str) -> dict[str, object] | None:
+    snapshot = _json_object(snapshot_json)
+    seller = snapshot.get("seller")
+    if not isinstance(seller, dict):
+        return None
+    seller_mapping = cast(dict[object, object], seller)
+    metrics = seller_mapping.get("public_metrics")
+    if not isinstance(metrics, dict):
+        return None
+    metrics_mapping = cast(dict[object, object], metrics)
+    if not all(isinstance(key, str) for key in metrics_mapping):
+        return None
+    return cast(dict[str, object], metrics_mapping)
+
+
+def _optional_database_text(value: object) -> str | None:
+    return None if value is None else str(value)
+
+
+def _json_object(payload_json: str) -> dict[str, object]:
+    try:
+        payload: object = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    mapping = cast(dict[object, object], payload)
+    if not all(isinstance(key, str) for key in mapping):
+        return {}
+    return cast(dict[str, object], mapping)
+
+
+def _strict_json_object(payload_json: str, *, label: str) -> dict[str, object]:
+    try:
+        payload: object = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError):
+        raise RepositoryError(f"{label}不是有效 JSON。") from None
+    if not isinstance(payload, dict):
+        raise RepositoryError(f"{label}必须是 JSON 对象。")
+    mapping = cast(dict[object, object], payload)
+    if not all(isinstance(key, str) for key in mapping):
+        raise RepositoryError(f"{label}包含无效字段名。")
+    return cast(dict[str, object], mapping)
 
 
 def _request_from_json(payload_json: str, *, expected_original_keyword: str) -> ResearchRequest:

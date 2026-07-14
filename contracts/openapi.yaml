@@ -88,7 +88,7 @@ paths:
                   type: string
                   minLength: 1
                   maxLength: 120
-                  example: 小米7sPRO12+256
+                  example: 小米pad7S Pro 12+256
                   description: 用户原始关键词，必须逐字保留并作为第一个查询
                 alias_keyword:
                   type: [string, "null"]
@@ -142,6 +142,56 @@ paths:
                     minLength: 1
                     maxLength: 40
                   description: 最多 30 个明确排除词
+                selection_profile:
+                  type: [object, "null"]
+                  additionalProperties: false
+                  description: 独立于研究请求指纹的本地选品筛选档案；重复请求可更新档案而不新增平台导航
+                  properties:
+                    min_price:
+                      type: [number, "null"]
+                      minimum: 0
+                      multipleOf: 0.01
+                      description: 列表硬筛使用的最低人民币价格；未设置时为 null
+                    max_price:
+                      type: [number, "null"]
+                      minimum: 0
+                      multipleOf: 0.01
+                      description: 列表硬筛使用的最高人民币价格；必须不小于最低价格，未设置时为 null
+                    condition_terms:
+                      type: array
+                      maxItems: 10
+                      uniqueItems: true
+                      description: 最多 10 个近新程度或成色证据词；未设置时为空数组
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 40
+                    defect_terms:
+                      type: array
+                      maxItems: 30
+                      uniqueItems: true
+                      description: 最多 30 个明确瑕疵词，列表或详情出现未否定证据时用于淘汰或标记风险
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 40
+                    accepted_credit_levels:
+                      type: array
+                      maxItems: 6
+                      uniqueItems: true
+                      description: 仅接受页面公开展示的文字信用等级；未设置时为空数组
+                      items:
+                        type: string
+                        enum: [极好, 优秀, 良好, 中等, 一般, 较差]
+                    gift_terms:
+                      type: array
+                      maxItems: 20
+                      uniqueItems: true
+                      description: 最多 20 个需要区分随商品赠送、加价、另售或不确定的赠品词
+                      items:
+                        type: string
+                        minLength: 1
+                        maxLength: 40
       responses:
         "202":
           description: 新建或复用后的任务进度
@@ -250,7 +300,7 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_list_candidates
-      summary: 在当前分析快照上分页读取候选并持久记录完整紧凑扫描证明
+      summary: 按 final 或 provisional 作用域读取本地候选；暂定读取不访问平台或写入分析状态
       requestBody:
         required: true
         content:
@@ -264,6 +314,11 @@ paths:
                   type: string
                   pattern: "^[0-9a-f]{32}$"
                   description: 本地生成的研究任务 ID
+                analysis_scope:
+                  type: string
+                  enum: [final, provisional]
+                  default: final
+                  description: final 读取完整分析快照并允许形成扫描证明；provisional 仅在详情采集或详情预算等待且 provisional_preview.ready=true 时只读已缓存的有界前沿，不产生平台导航，也不写持久评分、排名、扫描证明或短名单
                 cursor:
                   type: [string, "null"]
                   minLength: 1
@@ -291,6 +346,18 @@ paths:
                   enum: [summary, scan]
                   default: summary
                   description: summary 返回完整候选摘要；scan 省略评分明细和证据对象，并由服务端按 stable/all/50 的连续游标链持久记录完整扫描证明
+              allOf:
+                - if:
+                    properties:
+                      analysis_scope: {const: provisional}
+                    required: [analysis_scope]
+                  then:
+                    properties:
+                      cursor: {type: "null"}
+                      limit: {maximum: 20}
+                      relevance: {enum: [all, relevant, uncertain]}
+                      order_by: {const: frontier}
+                      projection: {const: summary}
       responses:
         "200":
           description: 候选分页
@@ -321,7 +388,7 @@ paths:
                   description: 本地生成的研究任务 ID
                 seller_candidate_ids:
                   type: array
-                  minItems: 1
+                  minItems: 0
                   maxItems: 20
                   uniqueItems: true
                   items:
@@ -329,10 +396,10 @@ paths:
                     minLength: 1
                     maxLength: 128
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
-                  description: 最多 20 个需要补充公开卖家首屏画像的候选
+                  description: 最多 20 个需要补充公开卖家首屏画像的候选；完整扫描后确认没有合格商品时允许为空
                 image_candidate_ids:
                   type: [array, "null"]
-                  minItems: 1
+                  minItems: 0
                   maxItems: 10
                   uniqueItems: true
                   items:
@@ -340,7 +407,18 @@ paths:
                     minLength: 1
                     maxLength: 128
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
-                  description: 最多 10 个需要准备图片证据的候选
+                  description: 最多 10 个需要准备图片证据的候选，必须属于 seller_candidate_ids
+                availability_candidate_ids:
+                  type: [array, "null"]
+                  minItems: 0
+                  maxItems: 10
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 128
+                    pattern: "^[A-Za-z0-9_-]{1,128}$"
+                  description: 最多 10 个在最终推荐前执行一次详情在售刷新的候选，必须属于 seller_candidate_ids
       responses:
         "202":
           description: 进入补充证据阶段后的任务进度
@@ -355,7 +433,7 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_get_candidate_details
-      summary: 仅在 awaiting_shortlist、completed 或 partial 且当前分析快照可用时批量读取缓存候选详情，否则返回 analysis_not_ready
+      summary: final 仅在 awaiting_shortlist、completed 或 partial 读取缓存详情，否则 analysis_not_ready；provisional 只读已缓存详情
       requestBody:
         required: true
         content:
@@ -369,6 +447,16 @@ paths:
                   type: string
                   pattern: "^[0-9a-f]{32}$"
                   description: 本地生成的研究任务 ID
+                analysis_scope:
+                  type: string
+                  enum: [final, provisional]
+                  default: final
+                  description: final 仅在 awaiting_shortlist、completed 或 partial 且分析快照可读时使用；provisional 仅在详情采集或详情预算等待且 provisional_preview.ready=true 时只读已缓存详情，不产生平台导航或补抓
+                snapshot_revision:
+                  type: [integer, "null"]
+                  minimum: 0
+                  default: null
+                  description: 候选列表返回的任务 revision；provisional 必须原样传入以拒绝跨调用拼接不同缓存快照，final 可省略
                 candidate_ids:
                   type: array
                   minItems: 1
@@ -380,6 +468,15 @@ paths:
                     maxLength: 128
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
                   description: 当前任务中的 1 至 10 个候选 ID，限制完整详情响应大小
+              allOf:
+                - if:
+                    properties:
+                      analysis_scope: {const: provisional}
+                    required: [analysis_scope]
+                  then:
+                    required: [snapshot_revision]
+                    properties:
+                      snapshot_revision: {type: integer, minimum: 0}
       responses:
         "200":
           description: 已缓存候选详情
@@ -753,6 +850,8 @@ components:
         - image_requested
         - seller_status
         - image_status
+        - availability_requested
+        - availability_status
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         rank: {type: integer, minimum: 1, maximum: 20}
@@ -760,6 +859,8 @@ components:
         image_requested: {type: boolean}
         seller_status: {$ref: "#/components/schemas/EnrichmentStatus"}
         image_status: {$ref: "#/components/schemas/EnrichmentStatus"}
+        availability_requested: {type: boolean}
+        availability_status: {$ref: "#/components/schemas/EnrichmentStatus"}
 
     ResearchRequest:
       type: object
@@ -780,7 +881,7 @@ components:
           type: string
           minLength: 1
           maxLength: 120
-          example: 小米7sPRO12+256
+          example: 小米pad7S Pro 12+256
           description: 用户原始关键词，逐字保留并作为重放时的第一个查询
         alias_keyword:
           type: [string, "null"]
@@ -834,6 +935,77 @@ components:
             type: string
             minLength: 1
             maxLength: 40
+
+    SelectionProfileDefinition:
+      type: object
+      additionalProperties: false
+      description: 当前任务独立持久化的本地选品筛选条件，不属于研究请求指纹
+      required:
+        - min_price
+        - max_price
+        - condition_terms
+        - defect_terms
+        - accepted_credit_levels
+        - gift_terms
+      properties:
+        min_price:
+          type: [number, "null"]
+          minimum: 0
+          multipleOf: 0.01
+          description: 列表硬筛使用的最低人民币价格；未设置时为 null
+        max_price:
+          type: [number, "null"]
+          minimum: 0
+          multipleOf: 0.01
+          description: 列表硬筛使用的最高人民币价格；未设置时为 null
+        condition_terms:
+          type: array
+          maxItems: 10
+          uniqueItems: true
+          description: 当前成色证据词
+          items: {type: string, minLength: 1, maxLength: 40}
+        defect_terms:
+          type: array
+          maxItems: 30
+          uniqueItems: true
+          description: 当前明确瑕疵词
+          items: {type: string, minLength: 1, maxLength: 40}
+        accepted_credit_levels:
+          type: array
+          maxItems: 6
+          uniqueItems: true
+          description: 当前允许的页面公开文字信用等级
+          items:
+            type: string
+            enum: [极好, 优秀, 良好, 中等, 一般, 较差]
+        gift_terms:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          description: 当前需要核对归属的赠品词
+          items: {type: string, minLength: 1, maxLength: 40}
+
+    SelectionProfile:
+      type: object
+      additionalProperties: false
+      description: 带版本和稳定身份的本地选品筛选档案
+      required: [revision, profile_hash, source, created_at, updated_at, profile]
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+          description: 筛选档案的任务内单调修订号
+        profile_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: 规范化筛选档案的稳定 SHA-256 十六进制摘要
+        source:
+          type: string
+          enum: [initial, migrated, refined]
+          description: 档案来自任务初始条件、旧数据迁移或后续明确细化
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        profile: {$ref: "#/components/schemas/SelectionProfileDefinition"}
 
     PlatformNavigationCounts:
       type: object
@@ -909,6 +1081,146 @@ components:
           format: date-time
           description: 短名单已经原子绑定该扫描证明的时间；尚未提交时为 null
 
+    FirstPageCandidate:
+      type: object
+      additionalProperties: false
+      description: 原始关键词第一页中经过只读列表清洗后保留的紧凑候选；仅供首屏概览，不代表详情核验或购买推荐
+      required:
+        - candidate_id
+        - title
+        - price
+        - original_price
+        - region
+        - thumbnail_url
+        - list_excerpt
+        - relevance
+        - selection_reason
+        - selection_priority
+        - price_band_match
+        - near_new_terms
+        - included_gift_terms
+        - information_completeness
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        title: {type: string, minLength: 1, maxLength: 1000}
+        price: {type: number, minimum: 0}
+        original_price: {type: [number, "null"], minimum: 0}
+        region: {type: [string, "null"], maxLength: 200}
+        thumbnail_url:
+          type: [string, "null"]
+          format: uri
+          maxLength: 4096
+          description: 已通过 HTTPS 和图片域名白名单校验的列表缩略图 URL；读取快照不会请求该 URL
+        list_excerpt: {type: [string, "null"], maxLength: 300}
+        relevance:
+          type: string
+          enum: [relevant, uncertain]
+          description: 仅基于第一页列表证据的高召回相关性，不代表详情事实已经核验
+        selection_reason: {type: string, minLength: 1, maxLength: 80}
+        selection_priority: {type: integer, minimum: 0, maximum: 1000}
+        price_band_match:
+          type: [boolean, "null"]
+          description: 是否命中研究请求的偏好价带；缺少完整价带时为 null
+        near_new_terms:
+          type: array
+          maxItems: 20
+          items: {type: string}
+        included_gift_terms:
+          type: array
+          maxItems: 20
+          items: {type: string}
+        information_completeness: {type: integer, minimum: 0, maximum: 6}
+
+    FirstPageSnapshot:
+      type: object
+      additionalProperties: false
+      description: 原始关键词第一页落盘后立即形成的只读列表快照；仅用于尽早展示市场首屏，读取它零额外平台访问且不是购买推荐
+      required:
+        - ready
+        - keyword
+        - captured_at
+        - source
+        - coverage
+        - raw_items
+        - parsed_items
+        - retained_items
+        - excluded_items
+        - price_statistics
+        - top_items
+        - limitations
+      properties:
+        ready:
+          type: boolean
+          description: 原始关键词第一页是否已成功提交；false 时其余计数为空快照默认值
+        keyword:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: 逐字保留的原始关键词；别名和后续页面不进入该快照
+        captured_at: {type: [string, "null"], format: date-time}
+        source:
+          type: [string, "null"]
+          enum: [network_response, dom_fallback, null]
+        coverage: {type: string, const: first_page_only}
+        raw_items: {type: integer, minimum: 0}
+        parsed_items: {type: integer, minimum: 0}
+        retained_items: {type: integer, minimum: 0}
+        excluded_items: {type: integer, minimum: 0}
+        price_statistics: {$ref: "#/components/schemas/PriceStatistics"}
+        top_items:
+          type: array
+          maxItems: 10
+          items: {$ref: "#/components/schemas/FirstPageCandidate"}
+        limitations:
+          type: array
+          minItems: 3
+          maxItems: 3
+          description: 固定提示仅覆盖第一页、尚未核验详情成色与信用、该快照不是购买推荐
+          items: {type: string}
+
+    ProvisionalPreview:
+      type: object
+      additionalProperties: false
+      description: 仅在 collecting_details，或任务因详情预算进入 waiting_budget，且至少 8 个详情尝试终结、至少 1 个成功，并已有 3 个偏好合格候选或尝试达到 10 个时允许 ready=true；其他阶段或搜索预算等待必须为 false
+      required:
+        - ready
+        - minimum_details
+        - target_details
+        - preference_ready_candidates
+        - attempted_details
+        - successful_details
+        - remaining_details
+      properties:
+        ready:
+          type: boolean
+          description: 是否满足暂定读取门槛；必须处于 collecting_details 或详情预算 waiting_budget、至少 8 个详情尝试终结且至少 1 个成功，并已有 3 个偏好候选或尝试达到 10 个
+        minimum_details:
+          type: integer
+          minimum: 8
+          maximum: 8
+          description: 允许判断暂定就绪前必须终结的最少详情尝试数，当前固定为至少 8 个
+        target_details:
+          type: integer
+          minimum: 10
+          maximum: 10
+          description: 偏好合格候选不足 3 个时的兜底详情尝试目标，当前固定为达到 10 个
+        preference_ready_candidates:
+          type: integer
+          minimum: 0
+          description: 当前成功详情中满足价格、瑕疵和公开信用等结构化购买偏好的候选数；达到 3 个可提前开放暂定预览
+        attempted_details:
+          type: integer
+          minimum: 0
+          description: 已经成功或永久失败终结的唯一商品详情尝试总数，必须达到 minimum_details 才可能就绪
+        successful_details:
+          type: integer
+          minimum: 0
+          description: 门槛集合中已成功缓存的详情数；ready=true 时至少 1 个成功
+        remaining_details:
+          type: integer
+          minimum: 0
+          description: 当前任务中仍未终结的全部长尾详情数，暂定输出后必须继续轮询这些详情
+
     ResearchProgress:
       type: object
       additionalProperties: false
@@ -921,8 +1233,11 @@ components:
         - updated_at
         - finished_at
         - research_request
+        - selection_profile
         - request_fingerprint
         - platform_navigation_counts
+        - first_page_snapshot
+        - provisional_preview
         - candidate_scan
         - queries
         - counts
@@ -955,6 +1270,9 @@ components:
         research_request:
           $ref: "#/components/schemas/ResearchRequest"
           description: 创建当前任务时持久化的完整请求，可直接用于确定性重放
+        selection_profile:
+          $ref: "#/components/schemas/SelectionProfile"
+          description: 当前独立筛选档案；细化它不会改变 research_request 或 request_fingerprint
         request_fingerprint:
           type: string
           pattern: "^[0-9a-f]{64}$"
@@ -962,6 +1280,12 @@ components:
         platform_navigation_counts:
           $ref: "#/components/schemas/PlatformNavigationCounts"
           description: 当前任务各类平台页面导航的累计计数
+        first_page_snapshot:
+          $ref: "#/components/schemas/FirstPageSnapshot"
+          description: 原始关键词第一页的本地只读快照；读取它不产生额外平台导航
+        provisional_preview:
+          $ref: "#/components/schemas/ProvisionalPreview"
+          description: 当前详情阶段的有界暂定预览门槛与长尾剩余量；读取它不产生平台访问
         candidate_scan:
           oneOf:
             - {$ref: "#/components/schemas/CandidateScanProof"}
@@ -1007,6 +1331,128 @@ components:
           type: string
           enum: [list, detail, seller, derived]
 
+    TextSignal:
+      type: object
+      additionalProperties: false
+      description: 从公开商品文本中提取的一条可复核信号
+      required: [term, evidence]
+      properties:
+        term: {type: string, minLength: 1, maxLength: 40}
+        evidence: {type: string, minLength: 1, maxLength: 200}
+
+    GiftClaim:
+      type: object
+      additionalProperties: false
+      description: 赠品词在公开商品文本中的保守归属结论
+      required: [term, disposition, evidence]
+      properties:
+        term: {type: string, minLength: 1, maxLength: 40}
+        disposition:
+          type: string
+          enum: [included, add_on, separate, uncertain]
+        evidence: {type: string, minLength: 1, maxLength: 200}
+
+    CandidateSelection:
+      type: object
+      additionalProperties: false
+      description: 第一阶段仅依据列表证据形成的详情采集选择与优先级
+      required:
+        - detail_selected
+        - reason
+        - priority
+        - profile_hash
+        - profile_revision
+        - profile_source
+        - evidence
+      properties:
+        detail_selected: {type: boolean}
+        reason: {type: string, minLength: 1, maxLength: 80}
+        priority: {type: integer, minimum: 0, maximum: 1000}
+        profile_hash:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{64}$"
+          description: 形成该选择时使用的筛选档案摘要；旧快照无法证明时为 null
+        profile_revision:
+          type: [integer, "null"]
+          minimum: 1
+          description: 形成该选择时使用的筛选档案修订号；旧快照无法证明时为 null
+        profile_source:
+          type: [string, "null"]
+          maxLength: 40
+          description: 形成该选择时使用的筛选档案来源；旧快照无法证明时为 null
+        evidence:
+          type: array
+          maxItems: 10
+          description: 有界的列表筛选理由，不包含未采集详情的推断
+          items: {type: string, maxLength: 200}
+
+    DetailSignals:
+      type: object
+      additionalProperties: false
+      description: 第二阶段从已缓存详情及详情自带卖家公开指标提取的保守信号
+      required:
+        - profile_hash
+        - profile_revision
+        - profile_source
+        - calculation_source
+        - computed_at
+        - near_new_flags
+        - condition_flags
+        - defect_flags
+        - accessory_defect_flags
+        - uncertain_defect_flags
+        - credit_level
+        - credit_accepted
+        - credit_evidence
+        - credit_conflict
+        - gift_claims
+      properties:
+        profile_hash:
+          type: [string, "null"]
+          pattern: "^[0-9a-f]{64}$"
+        profile_revision: {type: [integer, "null"], minimum: 1}
+        profile_source: {type: [string, "null"], maxLength: 40}
+        calculation_source: {type: [string, "null"], maxLength: 80}
+        computed_at: {type: [string, "null"], format: date-time}
+        near_new_flags:
+          type: array
+          maxItems: 20
+          items: {$ref: "#/components/schemas/TextSignal"}
+        condition_flags:
+          type: array
+          maxItems: 10
+          items: {$ref: "#/components/schemas/TextSignal"}
+        defect_flags:
+          type: array
+          maxItems: 30
+          description: 明确归属于商品本体的瑕疵证据，可作为本体硬条件判断
+          items: {$ref: "#/components/schemas/TextSignal"}
+        accessory_defect_flags:
+          type: array
+          maxItems: 30
+          description: 明确归属于附件或赠品的瑕疵证据，只降低对应附件价值
+          items: {$ref: "#/components/schemas/TextSignal"}
+        uncertain_defect_flags:
+          type: array
+          maxItems: 30
+          description: 无法可靠确定本体或附件归属的瑕疵证据，不直接触发硬淘汰
+          items: {$ref: "#/components/schemas/TextSignal"}
+        credit_level:
+          type: [string, "null"]
+          enum: [极好, 优秀, 良好, 中等, 一般, 较差, null]
+          description: 详情公开指标中唯一且无冲突的文字信用等级
+        credit_accepted:
+          type: [boolean, "null"]
+          description: 信用等级是否属于档案允许集合；未配置或无可靠等级时为 null
+        credit_evidence: {type: [string, "null"], maxLength: 200}
+        credit_conflict:
+          type: boolean
+          description: 同一详情中是否出现互相冲突的公开文字信用等级
+        gift_claims:
+          type: array
+          maxItems: 20
+          items: {$ref: "#/components/schemas/GiftClaim"}
+
     CandidateSummary:
       type: object
       additionalProperties: false
@@ -1015,6 +1461,8 @@ components:
         - item_id
         - title
         - price
+        - thumbnail_url
+        - list_excerpt
         - relevance
         - detail_status
         - score
@@ -1022,6 +1470,10 @@ components:
         - first_seen_at
         - last_seen_at
         - risk_labels
+        - selection
+        - detail_signals
+        - detail_image_count
+        - availability
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
@@ -1033,6 +1485,15 @@ components:
           type: [string, "null"]
           format: uri
           description: 从已采集商品记录生成的平台公开链接
+        thumbnail_url:
+          type: [string, "null"]
+          format: uri
+          maxLength: 4096
+          description: 第一阶段已缓存列表中通过 HTTPS 和阿里图片域名白名单校验的缩略图 URL
+        list_excerpt:
+          type: [string, "null"]
+          maxLength: 300
+          description: 第一阶段列表卡片中已缓存、规范化且有界的公开短说明
         region: {type: [string, "null"], maxLength: 200}
         condition: {type: [string, "null"], maxLength: 500}
         relevance:
@@ -1055,7 +1516,8 @@ components:
           description: 已结构化价格、地区、成色和包含词维度的等权命中比例；没有结构化偏好时为 null
         seller_signal: {type: [string, "null"], maxLength: 1000}
         score_components:
-          type: array
+          type: [array, "null"]
+          description: 已评分候选的评分分解；尚未评分时为 null
           items:
             $ref: "#/components/schemas/ScoreComponent"
         risk_labels:
@@ -1063,9 +1525,19 @@ components:
           uniqueItems: true
           items: {type: string}
         evidence:
-          type: object
+          type: [object, "null"]
+          description: 已评分候选的结构化证据；尚未评分时为 null
           additionalProperties:
             $ref: "#/components/schemas/EvidenceValue"
+        selection: {$ref: "#/components/schemas/CandidateSelection"}
+        detail_signals: {$ref: "#/components/schemas/DetailSignals"}
+        detail_image_count:
+          type: integer
+          minimum: 0
+          description: 当前已缓存详情绑定的安全商品图元数据数量
+        availability:
+          $ref: "#/components/schemas/AvailabilityEvidence"
+          description: 初次详情与短名单刷新形成的在售证据；没有刷新时仍保留初次详情状态
 
     ScoreComponent:
       type: object
@@ -1084,13 +1556,17 @@ components:
     CandidatePage:
       type: object
       additionalProperties: false
-      required: [job_id, snapshot_revision, projection, items, next_cursor, has_more, total]
+      required: [job_id, analysis_scope, snapshot_revision, projection, items, next_cursor, has_more, total]
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
+        analysis_scope:
+          type: string
+          enum: [final, provisional]
+          description: 本页实际使用的分析作用域；调用方必须据此区分正式扫描与暂定预览
         snapshot_revision:
           type: integer
           minimum: 0
-          description: 本页绑定的研究任务分析 revision；所有页面必须恒定
+          description: 本页绑定的研究任务 revision；final 扫描的所有页面必须恒定，provisional 只标识本次缓存视图
         projection:
           type: string
           enum: [summary, scan]
@@ -1114,10 +1590,53 @@ components:
           $ref: "#/components/schemas/CandidateScanProof"
           description: scan 投影成功持久化本页后的证明；summary 和 frontier 响应省略
 
+    PublicMetricSource:
+      type: object
+      additionalProperties: false
+      description: 某一公开卖家指标的来源值、原始字段名与采集时间
+      required: [value, source, source_key, collected_at]
+      properties:
+        value:
+          oneOf:
+            - {type: string}
+            - {type: number}
+            - {type: boolean}
+        source:
+          type: string
+          enum: [detail, seller]
+        source_key:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: 详情响应或卖家主页快照中的规范化原始字段名
+        collected_at: {type: string, format: date-time}
+
+    PublicMetricEvidence:
+      type: object
+      additionalProperties: false
+      description: 合并详情与卖家主页公开指标时保留的来源及冲突结论
+      required: [effective_value, sources, conflict]
+      properties:
+        effective_value:
+          oneOf:
+            - {type: string}
+            - {type: number}
+            - {type: boolean}
+            - {type: "null"}
+          description: 无冲突时采用的公开值；来源冲突时为 null
+        sources:
+          type: array
+          minItems: 1
+          maxItems: 12
+          items: {$ref: "#/components/schemas/PublicMetricSource"}
+        conflict:
+          type: boolean
+          description: 详情与卖家主页同名指标，或受支持公开信用别名之间是否存在值冲突
+
     SellerSnapshot:
       type: object
       additionalProperties: false
-      required: [seller_id, collected_at, public_metrics]
+      required: [seller_id, collected_at, public_metrics, public_metric_evidence]
       properties:
         seller_id: {type: string}
         display_name: {type: [string, "null"], maxLength: 200}
@@ -1129,11 +1648,29 @@ components:
               - {type: string}
               - {type: number}
               - {type: boolean}
+        public_metric_evidence:
+          type: object
+          description: 每个公开指标的详情页与卖家主页来源证据；受支持信用别名归一为 public_credit_level，冲突值不会写入 public_metrics
+          additionalProperties:
+            $ref: "#/components/schemas/PublicMetricEvidence"
 
     CandidateDetail:
       type: object
       additionalProperties: false
-      required: [candidate_id, item_id, title, price, description, collected_at, image_count, images, summary]
+      required:
+        - candidate_id
+        - item_id
+        - title
+        - price
+        - description
+        - collected_at
+        - public_comments
+        - image_count
+        - images
+        - image_urls
+        - image_urls_truncated
+        - availability
+        - summary
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
@@ -1152,6 +1689,13 @@ components:
           additionalProperties:
             type: integer
             minimum: 0
+        public_comments:
+          type: array
+          maxItems: 10
+          description: 同次详情导航自然返回、已去标识化和规范化的首屏公开评论；没有可靠评论时为空数组
+          items:
+            type: string
+            maxLength: 300
         seller:
           oneOf:
             - {$ref: "#/components/schemas/SellerSnapshot"}
@@ -1165,24 +1709,80 @@ components:
           type: integer
           minimum: 0
           description: 详情中已缓存的安全图片元数据总数；images 只返回前 5 项
+        image_urls:
+          type: array
+          maxItems: 100
+          description: 已缓存详情中按位置排序、通过 HTTPS 与阿里图片域名白名单校验的商品图 URL；不触发新平台导航
+          items:
+            type: string
+            format: uri
+            maxLength: 4096
+        image_urls_truncated:
+          type: boolean
+          description: 安全商品图 URL 总数是否超过本响应的 100 项上限
+        availability:
+          $ref: "#/components/schemas/AvailabilityEvidence"
         summary:
           $ref: "#/components/schemas/CandidateSummary"
           description: 与当前详情同一快照的完整候选摘要，供跨任务恢复排名、风险标签和证据
 
+    AvailabilityEvidence:
+      type: object
+      additionalProperties: false
+      required:
+        - initial_status
+        - initial_checked_at
+        - refresh_status
+        - status
+        - checked_at
+        - refreshed_price
+        - refreshed_title
+      properties:
+        initial_status:
+          type: [string, "null"]
+          enum: [available, unavailable, unknown, null]
+          description: 初次详情采集时自然获得的在售状态；旧快照没有可靠状态时为 null
+        initial_checked_at:
+          type: [string, "null"]
+          format: date-time
+          description: 初次详情采集时间；没有详情快照时为 null
+        refresh_status:
+          $ref: "#/components/schemas/EnrichmentStatus"
+        status:
+          type: [string, "null"]
+          enum: [available, unavailable, unknown, null]
+        checked_at:
+          type: [string, "null"]
+          format: date-time
+        refreshed_price:
+          type: [number, "null"]
+          minimum: 0
+        refreshed_title:
+          type: [string, "null"]
+          maxLength: 1000
+
     CandidateDetailsResult:
       type: object
       additionalProperties: false
-      required: [job_id, items, missing_candidate_ids]
+      required: [job_id, analysis_scope, snapshot_revision, items, missing_candidate_ids]
       properties:
         job_id: {$ref: "#/components/schemas/JobId"}
+        analysis_scope:
+          type: string
+          enum: [final, provisional]
+          description: 本批详情实际使用的分析作用域；provisional 结果不得被当作最终推荐证据闭包
+        snapshot_revision:
+          type: integer
+          minimum: 0
+          description: 本批详情绑定的研究任务 revision；provisional 必须与候选列表回显值一致
         items:
           type: array
-          maxItems: 50
+          maxItems: 10
           items:
             $ref: "#/components/schemas/CandidateDetail"
         missing_candidate_ids:
           type: array
-          maxItems: 50
+          maxItems: 10
           items: {$ref: "#/components/schemas/CandidateId"}
 
     ImageEvidence:
@@ -1258,6 +1858,7 @@ components:
         - cache_reused
         - coverage_conclusion
         - research_request
+        - selection_profile
         - request_fingerprint
         - platform_navigation_counts
         - candidate_scan
@@ -1284,6 +1885,9 @@ components:
         research_request:
           $ref: "#/components/schemas/ResearchRequest"
           description: 创建当前任务时持久化的完整请求，可直接用于确定性重放
+        selection_profile:
+          $ref: "#/components/schemas/SelectionProfile"
+          description: 生成当前报告时生效的独立筛选档案及其修订身份
         request_fingerprint:
           type: string
           pattern: "^[0-9a-f]{64}$"

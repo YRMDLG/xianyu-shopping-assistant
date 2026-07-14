@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum, auto
-from typing import Final
+from typing import Final, cast
 
 _CLAUSE_SEPARATORS: Final = frozenset(",，。；;！!？?\r\n")
+_MAX_RICH_TITLE_PARTS: Final = 20
 _PREFIX_NEGATION_PATTERN: Final = re.compile(
     r"(?:(?P<uncertain>(?:(?:尚不能|尚无法|不能|无法|不敢|难以)"
     r"(?:百分百|完全|明确|确实|绝对)?(?:保证|确认|确定)|不保证|未必|不一定|不确定有|"
@@ -92,6 +93,36 @@ def matching_unnegated_terms(
 ) -> tuple[str, ...]:
     """按输入顺序返回在任一公开字段中明确出现的未否定词项。"""
     return tuple(term for term in terms if any(contains_unnegated_term(field, term) for field in fields))
+
+
+def normalize_rich_title_text(value: object, *, maximum_length: int) -> str | None:
+    """只拼接 richTitle 的有界 Text 分段，并兼容旧字符串形态。"""
+    if type(maximum_length) is not int or maximum_length < 1:
+        raise ValueError("richTitle 文本上限必须是正整数。")
+    if type(value) is str:
+        raw_text = value
+    elif isinstance(value, list):
+        fragments: list[str] = []
+        for raw_part in cast(list[object], value)[:_MAX_RICH_TITLE_PARTS]:
+            if not isinstance(raw_part, Mapping):
+                continue
+            part = cast(Mapping[object, object], raw_part)
+            part_type = part.get("type")
+            if type(part_type) is not str or part_type.casefold() != "text":
+                continue
+            raw_data = part.get("data")
+            if not isinstance(raw_data, Mapping):
+                continue
+            text = cast(Mapping[object, object], raw_data).get("text")
+            if type(text) is str and text.strip():
+                fragments.append(text)
+        if not fragments:
+            return None
+        raw_text = " ".join(fragments)
+    else:
+        return None
+    normalized = " ".join(unicodedata.normalize("NFKC", raw_text).strip().split())
+    return normalized[:maximum_length] or None
 
 
 def _normalize_match_context(value: str) -> str:

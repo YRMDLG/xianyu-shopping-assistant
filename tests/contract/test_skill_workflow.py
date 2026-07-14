@@ -9,17 +9,21 @@ import yaml
 
 from xianyu_shopping_assistant.models import TaskState
 from xianyu_shopping_assistant.service import (
+    AvailabilityEvidenceOutput,
     CandidateDetailOutput,
     CandidateDetailsOutput,
     CandidateEnrichmentOutput,
     CandidateImagesOutput,
     CandidatePageOutput,
     CandidateSummaryOutput,
+    FirstPageSnapshotOutput,
     PlatformNavigationCountsOutput,
+    ProvisionalPreviewOutput,
     ResearchJobPageOutput,
     ResearchProgressOutput,
     ResearchReportOutput,
     ResearchRequestOutput,
+    SelectionProfileOutput,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -201,7 +205,7 @@ def test_skill_structures_every_executable_qualification_or_ranking_requirement(
     start_properties = _input_properties(tools["xianyu_start_research"])
     request_section = body.split("## 1. 形成研究请求", 1)[1].split("## 2.", 1)[0]
 
-    structured_fields = {
+    research_fields = {
         "min_price",
         "max_price",
         "region",
@@ -209,15 +213,48 @@ def test_skill_structures_every_executable_qualification_or_ranking_requirement(
         "include_terms",
         "exclude_terms",
     }
-    assert structured_fields <= set(start_properties)
-    assert all(f"`{field}`" in request_section for field in structured_fields)
-    assert all(term in request_section for term in ("候选资格", "排序", "必须结构化"))
-    assert all(example in request_section for example in ("900", "1200", "杭州", "95 新", "原盒", "维修机"))
+    profile_fields = {
+        "min_price",
+        "max_price",
+        "condition_terms",
+        "defect_terms",
+        "accepted_credit_levels",
+        "gift_terms",
+    }
+    assert research_fields | {"selection_profile"} <= set(start_properties)
+    profile_schema = start_properties["selection_profile"]
+    assert profile_schema["type"] == ["object", "null"]
+    assert profile_schema["additionalProperties"] is False
+    assert profile_fields <= set(profile_schema["properties"])
+    assert all(f"`{field}`" in request_section for field in research_fields)
+    assert all(f"selection_profile.{field}" in request_section for field in profile_fields)
+    assert all(term in request_section for term in ("候选资格", "排序", "结构化"))
+    assert all(example in request_section for example in ("2000", "2500", "95 新", "磕碰", "良好", "键盘"))
+    assert all(term in request_section for term in ("普通 `include_terms` 不是赠品词", "赠品只加分"))
+    assert all(term in request_section for term in ("近似预算", "硬价格门槛", "异常低价风险"))
+    assert "selection_profile.min_price=null" in request_section
+    assert "selection_profile.max_price=2500" in request_section
+    assert "低于 2000 不考虑" in request_section
+    assert {"revision", "profile_hash", "source", "profile"} <= SelectionProfileOutput.model_fields.keys()
 
     requirement_context = _contexts(request_section, "`requirement`", radius=3)
     assert all(term in requirement_context for term in ("无法可靠映射", "人工", "不参与自动候选资格判断"))
     assert any(term in requirement_context for term in ("不保证", "不得声称"))
     assert any(term in requirement_context for term in ("完整数据集", "全部候选"))
+
+
+def test_skill_keeps_selection_profile_independent_from_request_identity_and_navigation() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    start_properties = _input_properties(tools["xianyu_start_research"])
+
+    profile_schema = start_properties["selection_profile"]
+    assert "独立" in profile_schema["description"]
+    assert any(term in profile_schema["description"] for term in ("不新增平台导航", "不产生平台导航"))
+    update_context = _contexts(body, "给现有任务补充选品标准", radius=3)
+    assert all(term in update_context for term in ("research_request", "逐字段原样", "selection_profile"))
+    assert all(term in update_context for term in ("job_id", "request_fingerprint", "平台导航计数不变"))
+    assert all(term in update_context for term in ("profile_hash", "revision"))
 
 
 def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branches() -> None:
@@ -261,6 +298,96 @@ def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branc
     for state in ("failed", "cancelled"):
         assert "停止" in state_lines[state]
         assert any(term in state_lines[state] for term in ("不推荐", "不得推荐", "不读取报告", "不得读取报告"))
+
+
+def test_skill_emits_only_a_bounded_provisional_preview_then_keeps_polling_long_tail() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    candidate_properties = _input_properties(tools["xianyu_list_candidates"])
+    detail_properties = _input_properties(tools["xianyu_get_candidate_details"])
+
+    assert candidate_properties["analysis_scope"]["enum"] == ["final", "provisional"]
+    assert candidate_properties["analysis_scope"]["default"] == "final"
+    assert detail_properties["analysis_scope"]["enum"] == ["final", "provisional"]
+    assert detail_properties["analysis_scope"]["default"] == "final"
+    assert "analysis_scope" in CandidatePageOutput.model_fields
+    assert "analysis_scope" in CandidateDetailsOutput.model_fields
+    assert "provisional_preview" in ResearchProgressOutput.model_fields
+    assert set(ProvisionalPreviewOutput.model_fields) == {
+        "ready",
+        "minimum_details",
+        "target_details",
+        "preference_ready_candidates",
+        "attempted_details",
+        "successful_details",
+        "remaining_details",
+    }
+
+    context = _contexts(body, "暂定预览读取门槛", radius=14)
+    assert all(state in context for state in ("collecting_details", "waiting_budget"))
+    assert all(
+        field in context
+        for field in (
+            "ready",
+            "minimum_details",
+            "target_details",
+            "preference_ready_candidates",
+            "attempted_details",
+            "successful_details",
+            "remaining_details",
+        )
+    )
+    assert all(term in context for term in ("详情预算", "minimum_details=8", "target_details=10", "至少 1 个"))
+    assert all(term in context for term in ("preference_ready_candidates >= 3", "10 次兜底", "终结"))
+    compact = re.sub(r"[\s`]+", "", context)
+    assert (
+        'xianyu_list_candidates(job_id,analysis_scope="provisional",cursor=null,limit=20,'
+        'relevance="all",order_by="frontier",projection="summary")'
+    ) in compact
+    assert all(term in context for term in ("cursor=null", "limit<=20", "excluded"))
+    assert all(term in context for term in ("CandidatePage.analysis_scope=provisional", "零平台导航"))
+
+    detail_context = _contexts(body, "CandidateDetailsResult.analysis_scope=provisional", radius=7)
+    assert "xianyu_get_candidate_details" in detail_context
+    _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
+    assert all(term in detail_context for term in ("snapshot_revision", "本地缓存", "不补抓", "零平台导航"))
+    assert all(
+        term in detail_context for term in ("不补卖家", "不读图片", "不刷新在售", "不提交 `xianyu_enrich_candidates`")
+    )
+
+    output_context = _contexts(body, "条件建议", radius=8)
+    assert "暂定" in output_context
+    assert all(term in output_context for term in ("attempted_details", "successful_details", "remaining_details"))
+    assert all(term in output_context for term in ("样本", "不是正式推荐", "不能声称全量"))
+    assert all(term in output_context for term in ("继续", "xianyu_get_research_progress", "长尾"))
+    assert all(term in output_context for term in ("零持久评分", "零持久排名", "零扫描证明", "零短名单"))
+
+
+def test_skill_exposes_first_page_snapshot_once_without_calling_candidate_tools() -> None:
+    _, body = _load_skill()
+
+    assert "first_page_snapshot" in ResearchProgressOutput.model_fields
+    assert set(FirstPageSnapshotOutput.model_fields) == {
+        "ready",
+        "keyword",
+        "captured_at",
+        "source",
+        "coverage",
+        "raw_items",
+        "parsed_items",
+        "retained_items",
+        "excluded_items",
+        "price_statistics",
+        "top_items",
+        "limitations",
+    }
+    context = _contexts(body, "首屏市场快照", radius=8)
+    assert all(term in context for term in ("collecting_search", "waiting_budget", "first_page_snapshot.ready=true"))
+    assert all(
+        term in context for term in ("每个任务最多展示一次", "原始关键词第一页", "不调用 `xianyu_list_candidates`")
+    )
+    assert all(term in context for term in ("未核验", "不是购买建议", "继续轮询"))
+    assert all(term in context for term in ("raw_items", "retained_items", "excluded_items", "price_statistics"))
 
 
 def test_skill_uses_bounded_revision_long_poll_without_stopping_on_unchanged_state() -> None:
@@ -308,8 +435,8 @@ def test_skill_scans_every_stable_candidate_page_before_enrichment() -> None:
     context = _contexts(body, "第一页固定调用", radius=10)
     compact = re.sub(r"[\s`]+", "", context)
     assert (
-        'xianyu_list_candidates(job_id,cursor=null,limit=50,relevance="all",order_by="stable",projection="scan")'
-        in compact
+        'xianyu_list_candidates(job_id,analysis_scope="final",cursor=null,limit=50,relevance="all",'
+        'order_by="stable",projection="scan")' in compact
     )
     assert all(field in context for field in ("job_id", "snapshot_revision", "total", "candidate_id"))
     assert all(field in context for field in ("has_more=true", "has_more=false", "next_cursor"))
@@ -364,7 +491,58 @@ def test_skill_keeps_a_bounded_rolling_shortlist_and_reads_details_only_after_sc
     selection_context = shortlist_section[detail_position:enrich_position]
     _assert_parameter_limit(selection_context, "seller_candidate_ids", SKILL_ROLLING_SHORTLIST_LIMIT)
     _assert_parameter_limit(selection_context, "image_candidate_ids", 10)
+    _assert_parameter_limit(selection_context, "availability_candidate_ids", 10)
     assert "子集" in selection_context
+
+
+def test_skill_uses_two_stage_selection_signals_and_bounded_passive_evidence() -> None:
+    _, body = _load_skill()
+
+    summary_fields = {
+        "thumbnail_url",
+        "list_excerpt",
+        "selection",
+        "detail_signals",
+        "detail_image_count",
+        "availability",
+    }
+    detail_fields = {
+        "public_comments",
+        "image_urls",
+        "image_urls_truncated",
+        "availability",
+    }
+    assert summary_fields <= CandidateSummaryOutput.model_fields.keys()
+    assert detail_fields <= CandidateDetailOutput.model_fields.keys()
+    assert set(AvailabilityEvidenceOutput.model_fields) == {
+        "initial_status",
+        "initial_checked_at",
+        "refresh_status",
+        "status",
+        "checked_at",
+        "refreshed_price",
+        "refreshed_title",
+    }
+
+    scan_context = _contexts(body, "selection.detail_selected=false", radius=3)
+    assert all(field in scan_context for field in summary_fields)
+    assert all(term in scan_context for term in ("完整扫描", "导出", "不进入详情"))
+    assert all(term in scan_context for term in ("defect_flags", "credit_accepted=false", "信用未知"))
+    assert all(term in scan_context for term in ("赠品只有限加分", "不能把最低价或总分"))
+
+    passive_context = _contexts(body, "public_comments", radius=3)
+    assert all(field in passive_context for field in detail_fields)
+    assert all(term in passive_context for term in ("最多 10 条", "被动返回", "不可信"))
+    assert all(term in passive_context for term in ("不能另行请求", "滚动短名单为空时跳过详情"))
+
+    defect_context = _contexts(body, "accessory_defect_flags", radius=4)
+    assert all(term in defect_context for term in ("defect_flags", "uncertain_defect_flags", "商品本体"))
+    assert all(term in defect_context for term in ("只降低", "条件备选", "不得升级"))
+    assert all(term in defect_context for term in ("损坏配件", "完整赠品加分"))
+
+    credit_context = _contexts(body, "public_metric_evidence.public_credit_level", radius=4)
+    assert all(term in credit_context for term in ("effective_value", "conflict=false", "sources[].source_key"))
+    assert all(term in credit_context for term in ("buyer_credit_level", "买家信用", "绝不参与"))
 
 
 def test_skill_restarts_the_whole_scan_at_most_once_when_snapshot_changes() -> None:
@@ -399,11 +577,20 @@ def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None
 
     seller_limit = enrich_properties["seller_candidate_ids"]["maxItems"]
     enrichment_image_limit = enrich_properties["image_candidate_ids"]["maxItems"]
+    availability_limit = enrich_properties["availability_candidate_ids"]["maxItems"]
     detail_limit = detail_properties["candidate_ids"]["maxItems"]
     image_candidate_limit = image_properties["candidate_ids"]["maxItems"]
     image_per_candidate_limit = image_properties["max_images_per_candidate"]["maximum"]
-    assert (seller_limit, enrichment_image_limit, detail_limit, image_candidate_limit, image_per_candidate_limit) == (
+    assert (
+        seller_limit,
+        enrichment_image_limit,
+        availability_limit,
+        detail_limit,
+        image_candidate_limit,
+        image_per_candidate_limit,
+    ) == (
         20,
+        10,
         10,
         10,
         10,
@@ -415,12 +602,22 @@ def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None
     assert "candidate_scan" in enrich_context
     _assert_parameter_limit(enrich_context, "seller_candidate_ids", seller_limit)
     _assert_parameter_limit(enrich_context, "image_candidate_ids", enrichment_image_limit)
+    _assert_parameter_limit(enrich_context, "availability_candidate_ids", availability_limit)
     assert "detail_status=succeeded" in body
     assert "只调用一次" in enrich_context
-    assert "省略" in enrich_context and "null" in enrich_context
-    assert "不得传空数组" in enrich_context
+    assert "null" in enrich_context
     assert "子集" in enrich_context
     assert "仍为 `awaiting_shortlist`" in enrich_context
+    assert enrich_properties["seller_candidate_ids"]["minItems"] == 0
+    assert all(
+        literal in enrich_context
+        for literal in (
+            "seller_candidate_ids=[]",
+            "image_candidate_ids=[]",
+            "availability_candidate_ids=[]",
+            "推荐 0 个",
+        )
+    )
 
     detail_context = _contexts(body, "xianyu_get_candidate_details", radius=4)
     assert "分批" in detail_context
@@ -436,6 +633,8 @@ def test_skill_binds_shortlist_and_evidence_batches_to_manifest_limits() -> None
     assert "每次只传 1 个" in image_context
     assert "image_response_too_large" in image_context
     assert "减少 `max_images_per_candidate`" in image_context
+    assert all(term in image_context for term in ("retryable=false", "唯一", "新请求", "只对当前候选再发起一次"))
+    assert all(term in image_context for term in ("不得原样重试", "不得再次缩小后循环重试"))
 
 
 def test_skill_polls_after_enrichment_and_reads_report_only_in_reportable_terminal_states() -> None:
@@ -469,6 +668,40 @@ def test_skill_recommends_at_most_three_and_never_pads_an_insufficient_evidence_
     assert re.search(r"(?:不足|少于|只有)\s*3\s*个.{0,60}(?:不凑数|不补足|按实际数量)", compact)
     assert "missing_candidate_ids" in body
     assert any(term in body for term in ("未知", "人工核实"))
+
+
+def test_skill_applies_credit_defect_gift_and_availability_gates_before_recommending() -> None:
+    _, body = _load_skill()
+    output_context = body.split("## 7. 给出 0–3 个购买建议", 1)[1]
+
+    assert all(
+        term in output_context
+        for term in (
+            "空短名单必须推荐 0 个",
+            "超预算",
+            "不可接受瑕疵",
+            "芝麻等级",
+            "信用来源冲突",
+            "unavailable",
+            "赠品不能覆盖",
+        )
+    )
+    assert all(term in output_context for term in ("unknown", "条件备选", "不能写成在售推荐"))
+    assert all(term in output_context for term in ("详情/卖家来源", "在售刷新状态与时间"))
+    assert all(term in output_context for term in ("评论", "不能当作卖家信用证明"))
+
+    availability_context = _contexts(body, "availability.initial_status", radius=4)
+    assert all(
+        term in availability_context
+        for term in (
+            "availability_status",
+            "status=unavailable",
+            "status=unknown",
+            "status=available",
+            "checked_at <= finished_at",
+        )
+    )
+    assert all(term in availability_context for term in ("必须从推荐集合移除", "不得声称仍在售"))
 
 
 def test_skill_reports_partial_paused_and_failed_results_without_claiming_full_coverage() -> None:
@@ -547,15 +780,24 @@ def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guess
     recovery_context = _contexts(body, "跨 Codex 新任务", radius=3)
     assert "xianyu_get_research_progress" in recovery_context
     assert "shortlist" in recovery_context
-    assert all(field in recovery_context for field in ("rank", "seller_requested", "image_requested"))
+    assert all(
+        field in recovery_context for field in ("rank", "seller_requested", "image_requested", "availability_requested")
+    )
     assert "xianyu_list_candidates" in recovery_context
     assert any(term in recovery_context for term in ("不调用", "不得调用"))
     assert "不重复提交短名单" in recovery_context
     assert "同一集合" in recovery_context
     assert "不会脱离" in body and "后台运行" in body
-    assert {"candidate_id", "rank", "seller_requested", "image_requested", "seller_status", "image_status"} <= (
-        CandidateEnrichmentOutput.model_fields.keys()
-    )
+    assert {
+        "candidate_id",
+        "rank",
+        "seller_requested",
+        "image_requested",
+        "availability_requested",
+        "seller_status",
+        "image_status",
+        "availability_status",
+    } <= CandidateEnrichmentOutput.model_fields.keys()
 
     error_context = body.split("## 6. 处理工具错误", 1)[1].split("## 7.", 1)[0]
     assert all(field in error_context for field in ("`code`", "`message`", "`retryable`", "`details`"))
@@ -565,6 +807,9 @@ def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guess
     assert "`shortlist_rejected`" in error_context
     assert "不换一批候选绕过" in error_context
     assert "`confirm=true`" in error_context
+    assert "除 `image_response_too_large`" in error_context
+    assert "缩小参数后的调用视为一次新请求" in error_context
+    assert "只有 `retryable=true`" in error_context
 
 
 def test_skill_replays_the_exact_request_and_proves_cache_navigation_stability() -> None:
@@ -573,7 +818,13 @@ def test_skill_replays_the_exact_request_and_proves_cache_navigation_stability()
     replay_context = _contexts(body, "缓存复跑验收", radius=4)
     assert all(
         field in replay_context
-        for field in ("job_id", "cache_reused=true", "request_fingerprint", "platform_navigation_counts")
+        for field in (
+            "job_id",
+            "cache_reused=true",
+            "request_fingerprint",
+            "selection_profile",
+            "platform_navigation_counts",
+        )
     )
     assert all(field in replay_context for field in ("search", "detail", "seller", "total"))
     assert "xianyu_start_research" in replay_context
@@ -587,7 +838,12 @@ def test_skill_replays_the_exact_request_and_proves_cache_navigation_stability()
     assert any(term in replay_context for term in ("已经超过窗口", "已经过窗", "超过 10 分钟"))
     assert any(term in replay_context for term in ("不得调用 `xianyu_start_research`", "不重放"))
 
-    observable_fields = {"research_request", "request_fingerprint", "platform_navigation_counts"}
+    observable_fields = {
+        "research_request",
+        "selection_profile",
+        "request_fingerprint",
+        "platform_navigation_counts",
+    }
     assert observable_fields <= ResearchProgressOutput.model_fields.keys()
     assert observable_fields <= ResearchReportOutput.model_fields.keys()
     assert "finished_at" in ResearchProgressOutput.model_fields
@@ -605,6 +861,8 @@ def test_skill_terminal_recovery_requires_the_persisted_candidate_summary() -> N
         "score_components",
         "risk_labels",
         "evidence",
+        "detail_signals",
+        "availability",
     }
     assert "xianyu_get_candidate_details" in recovery_context
     assert required_summary_fields <= set(re.findall(r"`([a-z_]+)`", recovery_context))
@@ -619,8 +877,9 @@ def test_skill_reads_candidate_details_only_when_current_analysis_is_readable() 
 
     gate_context = _contexts(body, "详情读取状态门槛", radius=3)
     assert "xianyu_get_candidate_details" in gate_context
+    assert 'analysis_scope="final"' in gate_context
     assert all(state in gate_context for state in ("awaiting_shortlist", "completed", "partial"))
-    assert all(term in gate_context for term in ("当前分析快照可读", "其他状态不得调用", "analysis_not_ready"))
+    assert all(term in gate_context for term in ("当前分析快照可读", "其他状态不得按 final 调用", "analysis_not_ready"))
     assert any(term in gate_context for term in ("不用旧摘要", "不使用旧摘要", "不得用旧摘要"))
 
     enriching_context = _contexts(body, "恢复到 `enriching`", radius=2)

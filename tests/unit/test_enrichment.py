@@ -17,7 +17,9 @@ import pytest
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+import xianyu_shopping_assistant.enrichment as enrichment_module
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
+from xianyu_shopping_assistant.collector import ItemDetailCapture
 from xianyu_shopping_assistant.enrichment import (
     CandidateScanIncompleteError,
     EnrichmentStateError,
@@ -90,6 +92,30 @@ class FakeSellerPlatform:
         return NavigationResponse(
             value=capture,
             evidence=self.evidence.get(seller_id, ResponseEvidence(http_status=200)),
+        )
+
+
+class FakeDetailPlatform:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def fetch_item_detail(self, *, item_id: str) -> NavigationResponse[ItemDetailCapture]:
+        self.calls.append(item_id)
+        return NavigationResponse(
+            value=ItemDetailCapture(
+                network_payload={
+                    "data": {
+                        "item": {
+                            "itemId": item_id,
+                            "title": "小米 Pad 7S Pro 仍在售",
+                            "price": "2300",
+                            "availabilityStatus": "available",
+                        }
+                    }
+                },
+                dom_payload=None,
+            ),
+            evidence=ResponseEvidence(http_status=200),
         )
 
 
@@ -174,6 +200,7 @@ class EnrichmentContext:
     clock: MutableClock
     fence: WorkerFence
     seller_platform: FakeSellerPlatform
+    detail_platform: FakeDetailPlatform
     image_fetcher: FakeImageFetcher
     image_root: Path
     enricher: ResearchEnricher
@@ -253,6 +280,7 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
     )
     assert scan.complete is True
     seller_platform = FakeSellerPlatform()
+    detail_platform = FakeDetailPlatform()
     image_fetcher = FakeImageFetcher()
     image_root = tmp_path / "images"
     enricher = ResearchEnricher(
@@ -260,6 +288,7 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
         seller_platform,
         image_fetcher,
         ImageStore(image_root),
+        detail_platform=detail_platform,
         clock=clock,
         login_available=lambda: True,
     )
@@ -271,6 +300,7 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
             clock=clock,
             fence=fence,
             seller_platform=seller_platform,
+            detail_platform=detail_platform,
             image_fetcher=image_fetcher,
             image_root=image_root,
             enricher=enricher,
@@ -320,6 +350,200 @@ def test_submit_shortlist_accepts_hard_limits_and_persists_order_atomically(
     assert scan is not None
     assert bool(scan["complete"]) is True
     assert scan["shortlist_bound_at"] is not None
+
+
+def test_submit_shortlist_accepts_ten_availability_candidates_and_persists_refresh_queue(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    sellers = context.item_ids[:10]
+
+    context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=sellers,
+        availability_candidate_ids=sellers,
+        now=context.clock.value,
+    )
+
+    rows = context.connection.execute(
+        """
+        SELECT item_id, availability_requested, availability_status
+        FROM candidate_enrichment
+        WHERE job_id = ?
+        ORDER BY shortlist_rank
+        """,
+        (context.job.job_id,),
+    ).fetchall()
+    assert [str(row["item_id"]) for row in rows] == list(sellers)
+    assert all(int(row["availability_requested"]) == 1 for row in rows)
+    assert all(str(row["availability_status"]) == "pending" for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_shortlist_refresh_uses_bound_detail_scope_and_commits_snapshot(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    item_id = context.item_ids[0]
+    submitted = context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(item_id,),
+        availability_candidate_ids=(item_id,),
+        now=context.clock.value,
+    )
+    context.connection.execute(
+        """
+        UPDATE candidate_enrichment SET seller_status = 'succeeded'
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (submitted.job_id, item_id),
+    )
+
+    await context.enricher.run_step(
+        submitted,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+
+    assert context.detail_platform.calls == [item_id]
+    attempt = context.connection.execute(
+        """
+        SELECT attempt.status, event.navigation_kind, event.outcome
+        FROM shortlist_refresh_attempt attempt
+        JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
+        WHERE attempt.job_id = ? AND attempt.item_id = ?
+        """,
+        (submitted.job_id, item_id),
+    ).fetchone()
+    snapshot = context.connection.execute(
+        """
+        SELECT availability_status, title, price_cents
+        FROM shortlist_refresh_snapshot WHERE job_id = ? AND item_id = ?
+        """,
+        (submitted.job_id, item_id),
+    ).fetchone()
+    candidate = context.connection.execute(
+        """
+        SELECT availability_status FROM candidate_enrichment
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (submitted.job_id, item_id),
+    ).fetchone()
+    assert attempt is not None and tuple(attempt) == ("succeeded", "detail", "completed")
+    assert snapshot is not None and tuple(snapshot) == (
+        "available",
+        "小米 Pad 7S Pro 仍在售",
+        230_000,
+    )
+    assert candidate is not None and str(candidate["availability_status"]) == "succeeded"
+
+
+@pytest.mark.parametrize(
+    ("seller_indexes", "availability_indexes"),
+    [
+        (tuple(range(11)), tuple(range(11))),
+        ((0,), (1,)),
+    ],
+    ids=("availability-over-limit", "availability-not-seller-subset"),
+)
+def test_submit_shortlist_rejects_invalid_availability_limit_or_relationship_without_mutation(
+    enrichment_context: EnrichmentContext,
+    seller_indexes: tuple[int, ...],
+    availability_indexes: tuple[int, ...],
+) -> None:
+    context = enrichment_context
+
+    with pytest.raises(ValueError):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=tuple(context.item_ids[index] for index in seller_indexes),
+            availability_candidate_ids=tuple(context.item_ids[index] for index in availability_indexes),
+            now=context.clock.value,
+        )
+
+    current = context.repository.get_job(context.job.job_id)
+    assert current is not None and current.state is TaskState.AWAITING_SHORTLIST
+    assert current.revision == context.job.revision
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_submit_empty_shortlist_after_complete_scan_binds_and_converges_without_platform_calls(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+
+    submitted = context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(),
+        image_candidate_ids=(),
+        availability_candidate_ids=(),
+        now=context.clock.value,
+    )
+
+    assert submitted.state is TaskState.ENRICHING
+    scan = context.connection.execute(
+        "SELECT complete, shortlist_bound_at FROM candidate_scan WHERE job_id = ?",
+        (context.job.job_id,),
+    ).fetchone()
+    assert scan is not None and bool(scan["complete"]) is True
+    assert scan["shortlist_bound_at"] is not None
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert context.enricher.evidence_complete(context.job.job_id) is True
+    assert context.seller_platform.calls == []
+    assert context.image_fetcher.calls == []
+
+    before_repeat = context.repository.get_job(context.job.job_id)
+    scan_before_repeat = tuple(scan)
+    budget_before_repeat = int(
+        context.connection.execute(
+            "SELECT count(*) FROM budget_event WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+    )
+    repeated = context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(),
+        image_candidate_ids=(),
+        availability_candidate_ids=(),
+        now=context.clock.value + timedelta(seconds=1),
+    )
+
+    assert before_repeat is not None
+    assert repeated == before_repeat
+    assert (
+        tuple(
+            context.connection.execute(
+                "SELECT complete, shortlist_bound_at FROM candidate_scan WHERE job_id = ?",
+                (context.job.job_id,),
+            ).fetchone()
+        )
+        == scan_before_repeat
+    )
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM budget_event WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == budget_before_repeat
+    )
+    with pytest.raises(ValueError, match="已经提交过不同的短名单"):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            now=context.clock.value + timedelta(seconds=2),
+        )
 
 
 def test_submit_shortlist_requires_complete_candidate_scan_and_rolls_back(
@@ -455,6 +679,132 @@ def test_submit_shortlist_rejects_tampered_rank_even_with_current_marker(
             seller_candidate_ids=context.item_ids[:1],
             now=context.clock.value,
         )
+
+
+@pytest.mark.parametrize(
+    ("column", "tampered_json"),
+    [
+        ("selection_evidence_json", "{}"),
+        ("selection_evidence_json", json.dumps({"profile_hash": "0" * 64})),
+        ("detail_signals_json", "{}"),
+        ("detail_signals_json", json.dumps({"profile_hash": "0" * 64})),
+    ],
+)
+def test_submit_shortlist_rejects_tampered_json_without_queue_writes(
+    enrichment_context: EnrichmentContext,
+    column: str,
+    tampered_json: str,
+) -> None:
+    context = enrichment_context
+    context.connection.execute(
+        f"UPDATE research_item SET {column} = ? WHERE job_id = ? AND item_id = ?",
+        (tampered_json, context.job.job_id, context.item_ids[-1]),
+    )
+    context.connection.commit()
+    statements: list[str] = []
+    context.connection.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(EnrichmentStateError, match="评分尚未完成"):
+            context.enricher.submit_shortlist(
+                context.job.job_id,
+                seller_candidate_ids=(context.item_ids[0], context.item_ids[-1]),
+                now=context.clock.value,
+            )
+    finally:
+        context.connection.set_trace_callback(None)
+
+    assert not any("INSERT INTO candidate_enrichment" in statement for statement in statements)
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+    current = context.repository.get_job(context.job.job_id)
+    assert current is not None and current.revision == context.job.revision
+
+
+def test_submit_shortlist_revalidates_every_candidate_before_first_insert(
+    enrichment_context: EnrichmentContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = enrichment_context
+    invalid_item = context.item_ids[-1]
+    context.connection.execute(
+        "UPDATE research_item SET detail_signals_json = '{}' WHERE job_id = ? AND item_id = ?",
+        (context.job.job_id, invalid_item),
+    )
+    context.connection.commit()
+
+    def analysis_is_current(_connection: sqlite3.Connection, _job_id: str) -> bool:
+        return True
+
+    monkeypatch.setattr(enrichment_module, "is_analysis_snapshot_current", analysis_is_current)
+    statements: list[str] = []
+    context.connection.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(EnrichmentStateError, match="硬资格证据不完整或已过期"):
+            context.enricher.submit_shortlist(
+                context.job.job_id,
+                seller_candidate_ids=(context.item_ids[0], invalid_item),
+                now=context.clock.value,
+            )
+    finally:
+        context.connection.set_trace_callback(None)
+
+    assert not any("INSERT INTO candidate_enrichment" in statement for statement in statements)
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ?",
+            (context.job.job_id,),
+        ).fetchone()[0]
+        == 0
+    )
+    scan = context.connection.execute(
+        "SELECT shortlist_bound_at FROM candidate_scan WHERE job_id = ?",
+        (context.job.job_id,),
+    ).fetchone()
+    assert scan is not None and scan["shortlist_bound_at"] is None
+
+
+@pytest.mark.parametrize("credit_conflict", [False, True], ids=("missing", "conflicting"))
+def test_submit_shortlist_retains_missing_or_conflicting_credit_for_enrichment(
+    enrichment_context: EnrichmentContext,
+    credit_conflict: bool,
+) -> None:
+    context = enrichment_context
+    item_id = context.item_ids[0]
+    row = context.connection.execute(
+        "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = ?",
+        (context.job.job_id, item_id),
+    ).fetchone()
+    assert row is not None
+    signals = json.loads(str(row["detail_signals_json"]))
+    signals["credit_level"] = None
+    signals["credit_accepted"] = None
+    signals["credit_evidence"] = None
+    signals["credit_conflict"] = credit_conflict
+    context.connection.execute(
+        "UPDATE research_item SET detail_signals_json = ? WHERE job_id = ? AND item_id = ?",
+        (json.dumps(signals, ensure_ascii=False, separators=(",", ":")), context.job.job_id, item_id),
+    )
+    context.connection.commit()
+
+    submitted = context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(item_id,),
+        now=context.clock.value,
+    )
+
+    assert submitted.state is TaskState.ENRICHING
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM candidate_enrichment WHERE job_id = ? AND item_id = ?",
+            (context.job.job_id, item_id),
+        ).fetchone()[0]
+        == 1
+    )
 
 
 @pytest.mark.parametrize(
@@ -847,6 +1197,27 @@ def test_parse_seller_profile_rejects_wrong_id_in_a_second_profile_node() -> Non
             "data": {
                 "userDO": {"userId": "seller-01", "nick": "目标卖家"},
                 "sidebar": {"userId": "seller-other", "nick": "冲突卖家"},
+            }
+        },
+        dom_payload=None,
+    )
+
+    with pytest.raises(ValueError):
+        parse_seller_profile(capture, expected_seller_id="seller-01")
+
+
+def test_parse_seller_profile_rejects_conflict_after_valid_module_profile() -> None:
+    capture = SellerProfileCapture(
+        final_url="https://www.goofish.com/personal?userId=seller-01",
+        network_payload={
+            "data": {
+                "module": {
+                    "base": {
+                        "userId": "seller-01",
+                        "displayName": "目标卖家",
+                    }
+                },
+                "userDO": {"userId": "seller-other", "nick": "冲突卖家"},
             }
         },
         dom_payload=None,
@@ -1286,6 +1657,41 @@ async def test_image_enrichment_processes_only_first_five_and_reuses_cached_file
     await restarted.run_step(current, worker_fence=context.fence, now=context.clock.value)
     assert context.image_fetcher.calls == calls_before
     assert restarted.evidence_complete(context.job.job_id) is True
+
+
+@pytest.mark.asyncio
+async def test_image_enrichment_upgrades_legacy_http_metadata_before_fetch(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    item_id = context.item_ids[0]
+    context.connection.execute(
+        """
+        UPDATE item_image
+        SET source_url = ?
+        WHERE job_id = ? AND item_id = ? AND position = 1
+        """,
+        (f"http://gw.alicdn.com/{item_id}-1.jpg", context.job.job_id, item_id),
+    )
+    context.connection.commit()
+    context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(item_id,),
+        image_candidate_ids=(item_id,),
+        now=context.clock.value,
+    )
+
+    await _run_until_evidence_complete(context)
+
+    assert context.image_fetcher.calls[0] == f"https://gw.alicdn.com/{item_id}-1.jpg"
+    row = context.connection.execute(
+        """
+        SELECT status FROM item_image
+        WHERE job_id = ? AND item_id = ? AND position = 1
+        """,
+        (context.job.job_id, item_id),
+    ).fetchone()
+    assert row is not None and str(row["status"]) == "cached"
 
 
 @pytest.mark.asyncio
@@ -1748,6 +2154,54 @@ def _seed_candidate(
         ),
     ).lastrowid
     assert detail_id is not None
+    profile_row = connection.execute(
+        "SELECT profile_json, profile_hash, revision FROM selection_profile WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    assert profile_row is not None
+    profile_hash = str(profile_row[1])
+    profile_revision = int(profile_row[2])
+    selection_evidence = json.dumps(
+        {
+            "profile_hash": profile_hash,
+            "profile_revision": profile_revision,
+            "profile_source": "test",
+            "classification_policy_version": "2026-07-14",
+            "selected": True,
+            "priority": 100,
+            "reason": "relevant",
+            "evidence": ["test"],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    detail_signals = json.dumps(
+        {
+            "profile_hash": profile_hash,
+            "profile_revision": profile_revision,
+            "profile_source": "test",
+            "calculation_source": "detail_capture",
+            "computed_at": collected_at,
+            "near_new_flags": [],
+            "condition_flags": [],
+            "defect_flags": [],
+            "accessory_defect_flags": [],
+            "uncertain_defect_flags": [],
+            "credit_level": "excellent",
+            "credit_accepted": True,
+            "credit_evidence": "test",
+            "credit_conflict": False,
+            "gift_claims": [],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    connection.execute(
+        "UPDATE research_item SET detail_selected = 1, detail_selection_reason = 'relevant', "
+        "detail_priority = 100, selection_evidence_json = ?, detail_signals_json = ? "
+        "WHERE job_id = ? AND item_id = ?",
+        (selection_evidence, detail_signals, job_id, item_id),
+    )
     for position in range(1, image_count + 1):
         connection.execute(
             """

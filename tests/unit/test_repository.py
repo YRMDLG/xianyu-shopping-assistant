@@ -7,9 +7,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
+from typing import Any, cast
 
 import pytest
 
+import xianyu_shopping_assistant.repository as repository_module
 from xianyu_shopping_assistant.config import load_config
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
 from xianyu_shopping_assistant.repository import (
@@ -19,6 +21,7 @@ from xianyu_shopping_assistant.repository import (
     ResearchRepository,
     ResearchRequest,
 )
+from xianyu_shopping_assistant.selection import ProductContext, SelectionProfile
 from xianyu_shopping_assistant.storage import initialize_database
 
 
@@ -31,6 +34,382 @@ def repository(tmp_path: Path) -> Iterator[tuple[ResearchRepository, sqlite3.Con
         yield ResearchRepository(connection), connection, config.paths.encrypted_session_path
     finally:
         connection.close()
+
+
+def _insert_repository_search_page(
+    connection: sqlite3.Connection,
+    *,
+    query_id: int,
+    page_number: int,
+    fetched_at: datetime,
+    raw_item_count: int,
+    platform_item_count: int | None,
+    source: str = "network_response",
+) -> int:
+    page_id = connection.execute(
+        """
+        INSERT INTO search_page(
+            query_id, page_number, content_fingerprint, raw_item_count,
+            new_item_count, platform_item_count, source, parsed_snapshot_json,
+            fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?)
+        """,
+        (
+            query_id,
+            page_number,
+            f"{query_id * 1_000 + page_number:064x}",
+            raw_item_count,
+            raw_item_count,
+            platform_item_count,
+            source,
+            fetched_at.isoformat(timespec="milliseconds"),
+        ),
+    ).lastrowid
+    assert page_id is not None
+    return int(page_id)
+
+
+def _insert_repository_item_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    query_id: int,
+    page_id: int,
+    item_id: str,
+    captured_at: datetime,
+    list_position: int,
+    title: str | None,
+    price_cents: int | None,
+    original_price_cents: int | None = None,
+    region: str | None = None,
+    thumbnail_url: str | None = None,
+    list_snapshot: object | None = None,
+) -> None:
+    timestamp = captured_at.isoformat(timespec="milliseconds")
+    connection.execute(
+        """
+        INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at)
+        VALUES (?, ?, ?)
+        """,
+        (item_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO item_snapshot(
+            job_id, query_id, page_id, item_id, captured_at, list_position,
+            title, price_cents, original_price_cents, region, thumbnail_url,
+            content_hash, list_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job_id,
+            query_id,
+            page_id,
+            item_id,
+            timestamp,
+            list_position,
+            title,
+            price_cents,
+            original_price_cents,
+            region,
+            thumbnail_url,
+            "f" * 64,
+            json.dumps({} if list_snapshot is None else list_snapshot, ensure_ascii=False),
+        ),
+    )
+
+
+def _assert_job_scoped_snapshot_query_plan(connection: sqlite3.Connection, statement: str) -> None:
+    details = tuple(str(row["detail"]) for row in connection.execute("EXPLAIN QUERY PLAN " + statement))
+
+    assert (
+        sum("SEARCH snapshot USING INDEX item_snapshot_job_item_latest (job_id=?)" in detail for detail in details) >= 2
+    )
+    assert not any("SCAN snapshot USING INDEX item_snapshot_job_item_latest" in detail for detail in details)
+    assert not any("json_tree" in detail or "SCAN node VIRTUAL TABLE" in detail for detail in details)
+
+
+def test_first_page_snapshot_returns_none_before_first_page(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米 Pad 7S Pro 12+256"),
+        now=datetime(2026, 7, 15, 1, 0, tzinfo=UTC),
+    ).job
+
+    assert repo.get_first_page_snapshot(job.job_id) is None
+
+
+def test_first_page_snapshot_returns_empty_record_for_committed_empty_page(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    fetched_at = datetime(2026, 7, 15, 1, 5, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米 Pad 7S Pro 12+256"),
+        now=fetched_at,
+    ).job
+    query = repo.get_query_checkpoints(job.job_id)[0]
+    page_id = _insert_repository_search_page(
+        connection,
+        query_id=query.query_id,
+        page_number=1,
+        fetched_at=fetched_at,
+        raw_item_count=0,
+        platform_item_count=0,
+        source="dom_fallback",
+    )
+
+    snapshot = repo.get_first_page_snapshot(job.job_id)
+
+    assert snapshot is not None
+    assert snapshot.job_id == job.job_id
+    assert snapshot.query_id == query.query_id
+    assert snapshot.keyword == "小米 Pad 7S Pro 12+256"
+    assert snapshot.page_id == page_id
+    assert snapshot.fetched_at == fetched_at
+    assert snapshot.source == "dom_fallback"
+    assert snapshot.raw_item_count == 0
+    assert snapshot.platform_item_count == 0
+    assert snapshot.items == ()
+
+
+def test_first_page_snapshot_strictly_restores_original_query_items(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    fetched_at = datetime(2026, 7, 15, 1, 10, 12, 345000, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米 Pad 7S Pro 12+256"),
+        now=fetched_at,
+    ).job
+    query = repo.get_query_checkpoints(job.job_id)[0]
+    page_id = _insert_repository_search_page(
+        connection,
+        query_id=query.query_id,
+        page_number=1,
+        fetched_at=fetched_at,
+        raw_item_count=2,
+        platform_item_count=137,
+    )
+    _insert_repository_item_snapshot(
+        connection,
+        job_id=job.job_id,
+        query_id=query.query_id,
+        page_id=page_id,
+        item_id="item-position-9",
+        captured_at=fetched_at,
+        list_position=9,
+        title=None,
+        price_cents=None,
+        list_snapshot={"来源": "首屏", "nested": {"verified": True}},
+    )
+    _insert_repository_item_snapshot(
+        connection,
+        job_id=job.job_id,
+        query_id=query.query_id,
+        page_id=page_id,
+        item_id="item-position-2",
+        captured_at=fetched_at,
+        list_position=2,
+        title="小米 Pad 7S Pro 12+256 银色",
+        price_cents=239_900,
+        original_price_cents=329_900,
+        region="杭州",
+        thumbnail_url="https://gw.alicdn.com/example.jpg",
+        list_snapshot={"来源": "首屏", "gift": "键盘"},
+    )
+
+    snapshot = repo.get_first_page_snapshot(job.job_id)
+
+    assert snapshot is not None
+    assert snapshot.fetched_at == fetched_at
+    assert snapshot.source == "network_response"
+    assert snapshot.raw_item_count == 2
+    assert snapshot.platform_item_count == 137
+    assert [item.item_id for item in snapshot.items] == ["item-position-2", "item-position-9"]
+    complete, nullable = snapshot.items
+    assert (
+        complete.title,
+        complete.price_cents,
+        complete.original_price_cents,
+        complete.region,
+        complete.thumbnail_url,
+        complete.raw_position,
+        complete.first_position,
+    ) == (
+        "小米 Pad 7S Pro 12+256 银色",
+        239_900,
+        329_900,
+        "杭州",
+        "https://gw.alicdn.com/example.jpg",
+        2,
+        2,
+    )
+    assert complete.list_snapshot == {"来源": "首屏", "gift": "键盘"}
+    assert nullable.title is None
+    assert nullable.price_cents is None
+    assert nullable.original_price_cents is None
+    assert nullable.region is None
+    assert nullable.thumbnail_url is None
+    assert nullable.raw_position == nullable.first_position == 9
+    assert nullable.list_snapshot == {"来源": "首屏", "nested": {"verified": True}}
+
+
+def test_first_page_snapshot_ignores_alias_and_later_pages(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    fetched_at = datetime(2026, 7, 15, 1, 20, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(
+            original_keyword="小米pad7S Pro 12+256",
+            alias_keyword="小米平板 7S Pro 12GB 256GB",
+        ),
+        now=fetched_at,
+    ).job
+    original_query, alias_query = repo.get_query_checkpoints(job.job_id)
+    original_first_page_id = _insert_repository_search_page(
+        connection,
+        query_id=original_query.query_id,
+        page_number=1,
+        fetched_at=fetched_at,
+        raw_item_count=1,
+        platform_item_count=80,
+    )
+    original_second_page_id = _insert_repository_search_page(
+        connection,
+        query_id=original_query.query_id,
+        page_number=2,
+        fetched_at=fetched_at + timedelta(minutes=1),
+        raw_item_count=1,
+        platform_item_count=80,
+    )
+    alias_first_page_id = _insert_repository_search_page(
+        connection,
+        query_id=alias_query.query_id,
+        page_number=1,
+        fetched_at=fetched_at + timedelta(minutes=2),
+        raw_item_count=1,
+        platform_item_count=120,
+    )
+    for query_id, page_id, item_id in (
+        (original_query.query_id, original_first_page_id, "original-first"),
+        (original_query.query_id, original_second_page_id, "original-second"),
+        (alias_query.query_id, alias_first_page_id, "alias-first"),
+    ):
+        _insert_repository_item_snapshot(
+            connection,
+            job_id=job.job_id,
+            query_id=query_id,
+            page_id=page_id,
+            item_id=item_id,
+            captured_at=fetched_at,
+            list_position=1,
+            title=item_id,
+            price_cents=230_000,
+            list_snapshot={"item": item_id},
+        )
+
+    snapshot = repo.get_first_page_snapshot(job.job_id)
+
+    assert snapshot is not None
+    assert snapshot.query_id == original_query.query_id
+    assert snapshot.keyword == "小米pad7S Pro 12+256"
+    assert snapshot.page_id == original_first_page_id
+    assert [item.item_id for item in snapshot.items] == ["original-first"]
+
+
+def test_first_page_snapshot_rejects_non_object_item_evidence(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    fetched_at = datetime(2026, 7, 15, 1, 30, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="首屏异常证据"),
+        now=fetched_at,
+    ).job
+    query = repo.get_query_checkpoints(job.job_id)[0]
+    page_id = _insert_repository_search_page(
+        connection,
+        query_id=query.query_id,
+        page_number=1,
+        fetched_at=fetched_at,
+        raw_item_count=1,
+        platform_item_count=None,
+    )
+    _insert_repository_item_snapshot(
+        connection,
+        job_id=job.job_id,
+        query_id=query.query_id,
+        page_id=page_id,
+        item_id="invalid-list-snapshot",
+        captured_at=fetched_at,
+        list_position=1,
+        title="异常证据商品",
+        price_cents=200_000,
+        list_snapshot=["不是对象"],
+    )
+
+    with pytest.raises(RepositoryError, match="列表快照必须是 JSON 对象"):
+        repo.get_first_page_snapshot(job.job_id)
+
+
+def test_repository_stable_and_selection_scan_queries_are_job_scoped(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 6, 30, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米 Pad 7S Pro 12+256"),
+        now=now,
+    ).job
+    job = repo.compare_and_set_job_state(
+        job.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=job.revision,
+        target_state=TaskState.COLLECTING_SEARCH,
+        now=now,
+    )
+    job = repo.compare_and_set_job_state(
+        job.job_id,
+        expected_state=TaskState.COLLECTING_SEARCH,
+        expected_revision=job.revision,
+        target_state=TaskState.COLLECTING_DETAILS,
+        now=now,
+    )
+    statements: list[str] = []
+    connection.set_trace_callback(statements.append)
+    try:
+        repo.update_selection_profile(
+            job.job_id,
+            SelectionProfile.from_explicit(max_price_cents=250_000),
+            now=now + timedelta(minutes=1),
+        )
+        job = repo.get_job(job.job_id)
+        assert job is not None
+        job = repo.compare_and_set_job_state(
+            job.job_id,
+            expected_state=TaskState.COLLECTING_DETAILS,
+            expected_revision=job.revision,
+            target_state=TaskState.AWAITING_SHORTLIST,
+            now=now + timedelta(minutes=2),
+        )
+        assert repo.list_candidates(job.job_id, order_by="stable").total == 0
+    finally:
+        connection.set_trace_callback(None)
+
+    snapshot_queries = tuple(
+        statement for statement in statements if "WITH latest_item_snapshot_evidence AS" in statement
+    )
+    assert len(snapshot_queries) == 2
+    stable_query = next(statement for statement in snapshot_queries if "COALESCE(d.title, snapshot.title)" in statement)
+    selection_scan_query = next(
+        statement for statement in snapshot_queries if "snapshot.original_price_cents" in statement
+    )
+    _assert_job_scoped_snapshot_query_plan(connection, stable_query)
+    _assert_job_scoped_snapshot_query_plan(connection, selection_scan_query)
 
 
 def test_create_preserves_original_keyword_and_reuses_normalized_request(
@@ -105,6 +484,1083 @@ def test_create_preserves_original_keyword_and_reuses_normalized_request(
     assert failed_reused.job.state is TaskState.FAILED
 
 
+def test_initial_selection_profile_keeps_request_include_terms_separate_from_gifts(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 7, 13, 7, 0, tzinfo=UTC)
+    created = repo.create_or_reuse_job(
+        ResearchRequest(
+            original_keyword="小米 Pad 7S Pro 12+256",
+            include_terms=("平板本体", "国行"),
+        ),
+        now=now,
+    ).job
+
+    initial = repo.ensure_selection_profile(created.job_id, now=now)
+
+    assert set(repo.get_research_request(created.job_id).include_terms) == {"平板本体", "国行"}
+    assert initial.source == "initial"
+    assert initial.profile.gift_terms == ()
+
+    explicit = SelectionProfile.from_explicit(gift_terms=("原装键盘", "触控笔"))
+    refined = repo.update_selection_profile(created.job_id, explicit, now=now + timedelta(minutes=1))
+
+    assert refined.source == "refined"
+    assert refined.profile.gift_terms == ("原装键盘", "触控笔")
+
+
+def test_create_with_explicit_selection_profile_is_atomic_and_auditable(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 7, 30, tzinfo=UTC)
+    request = ResearchRequest(
+        original_keyword="小米 Pad 7S Pro 12+256",
+        include_terms=("平板本体",),
+    )
+    profile = SelectionProfile.from_explicit(
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        gift_terms=("原装键盘", "触控笔"),
+    )
+
+    created = repo.create_or_reuse_job(request, selection_profile=profile, now=now)
+    stored = repo.get_selection_profile(created.job.job_id)
+
+    assert created.reused is False
+    assert created.job.revision == 0
+    assert stored is not None
+    assert (stored.revision, stored.source, stored.profile_hash) == (1, "refined", profile.canonical_hash)
+    assert stored.profile == profile
+    assert repo.get_research_request(created.job.job_id).include_terms == ("平板本体",)
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+
+
+def test_explicit_replay_promotes_ambiguous_legacy_profile_without_changing_request_or_navigation(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 7, 45, tzinfo=UTC)
+    request = ResearchRequest(
+        original_keyword="小米 Pad 7S Pro 12+256",
+        include_terms=("原装键盘",),
+    )
+    created = repo.create_or_reuse_job(request, now=now).job
+    legacy_profile = SelectionProfile.from_explicit(gift_terms=request.include_terms)
+    connection.execute(
+        """
+        UPDATE selection_profile
+        SET profile_hash = ?, profile_json = ?, source = 'initial'
+        WHERE job_id = ?
+        """,
+        (legacy_profile.canonical_hash, legacy_profile.canonical_json, created.job_id),
+    )
+    identity_before = tuple(
+        connection.execute(
+            """
+            SELECT normalized_request_hash, requirement_json
+            FROM research_job WHERE job_id = ?
+            """,
+            (created.job_id,),
+        ).fetchone()
+    )
+
+    replayed = repo.create_or_reuse_job(
+        request,
+        selection_profile=legacy_profile,
+        now=now + timedelta(minutes=1),
+    )
+    stored = repo.get_selection_profile(created.job_id)
+
+    assert replayed.reused is True
+    assert stored is not None
+    assert (stored.revision, stored.source, stored.profile_hash) == (2, "refined", legacy_profile.canonical_hash)
+    assert (
+        tuple(
+            connection.execute(
+                "SELECT normalized_request_hash, requirement_json FROM research_job WHERE job_id = ?",
+                (created.job_id,),
+            ).fetchone()
+        )
+        == identity_before
+    )
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+
+
+def test_cached_explicit_profile_update_rolls_back_when_target_holds_platform_gate(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 7, 50, tzinfo=UTC)
+    timestamp = now.isoformat(timespec="milliseconds")
+    request = ResearchRequest(original_keyword="平台门控原子档案")
+    created = repo.create_or_reuse_job(request, now=now).job
+    before = repo.get_selection_profile(created.job_id)
+    assert before is not None
+    connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = 'selection-profile-gate',
+            active_operation_kind = 'search', active_operation_phase = 'reserved',
+            active_job_id = ?, active_acquired_at = ?, active_called_at = NULL,
+            updated_at = ?
+        WHERE singleton_id = 1
+        """,
+        (created.job_id, timestamp, timestamp),
+    )
+
+    with pytest.raises(RepositoryError, match="平台操作进行中"):
+        repo.create_or_reuse_job(
+            request,
+            selection_profile=SelectionProfile.from_explicit(gift_terms=("触控笔",)),
+            now=now + timedelta(seconds=1),
+        )
+
+    after_job = repo.get_job(created.job_id)
+    after_profile = repo.get_selection_profile(created.job_id)
+    assert after_job is not None
+    assert after_job.cache_reused is False
+    assert after_job.revision == created.revision
+    assert after_profile == before
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+
+
+def test_refined_selection_profile_preserves_request_identity_and_reorders_only_local_detail_queue(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 8, 0, tzinfo=UTC)
+    created = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米pad7S Pro 12+256"),
+        now=now,
+    ).job
+    query_id = repo.get_query_checkpoints(created.job_id)[0].query_id
+    before = connection.execute(
+        """
+        SELECT normalized_request_hash, requirement_json, revision
+        FROM research_job WHERE job_id = ?
+        """,
+        (created.job_id,),
+    ).fetchone()
+    assert before is not None
+
+    items = (
+        ("relevant-budget", "relevant", "小米 Pad 7S Pro 12+256 近乎全新", 230_000),
+        (
+            "relevant-accessory-defect",
+            "relevant",
+            "小米 Pad 7S Pro 12+256 本体无磕碰，保护壳有明显划痕",
+            225_000,
+        ),
+        ("uncertain-budget", "uncertain", "小米平板 12+256 成色很好", 240_000),
+        ("relevant-expensive", "relevant", "小米 Pad 7S Pro 12+256", 260_000),
+        ("relevant-defect", "relevant", "小米 Pad 7S Pro 12+256 边框磕碰", 220_000),
+        ("relevant-unknown", "relevant", "小米 Pad 7S Pro 12+256", None),
+    )
+    for position, (item_id, relevance, title, price_cents) in enumerate(items, start=1):
+        connection.execute(
+            "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            (item_id, now.isoformat(timespec="milliseconds"), now.isoformat(timespec="milliseconds")),
+        )
+        connection.execute(
+            """
+            INSERT INTO research_item(
+                job_id, item_id, first_query_id, relevance, detail_status,
+                first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                created.job_id,
+                item_id,
+                query_id,
+                relevance,
+                now.isoformat(timespec="milliseconds"),
+                now.isoformat(timespec="milliseconds"),
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO item_snapshot(
+                job_id, query_id, page_id, item_id, captured_at, list_position,
+                title, price_cents, content_hash, list_snapshot_json
+            )
+            SELECT ?, ?, page.page_id, ?, ?, ?, ?, ?, ?, ?
+            FROM (
+                SELECT page_id FROM search_page WHERE query_id = ? LIMIT 1
+            ) page
+            """,
+            (
+                created.job_id,
+                query_id,
+                item_id,
+                now.isoformat(timespec="milliseconds"),
+                position,
+                title,
+                0 if price_cents is None else price_cents,
+                f"{position:064x}",
+                json.dumps(
+                    {"item_id": item_id, "title": title, "price_cents": price_cents},
+                    ensure_ascii=False,
+                ),
+                query_id,
+            ),
+        )
+
+    # 本测试不需要真实搜索页外键，直接补一个最小冻结页面后重建列表快照。
+    if connection.execute("SELECT count(*) FROM item_snapshot WHERE job_id = ?", (created.job_id,)).fetchone()[0] == 0:
+        page_id = connection.execute(
+            """
+            INSERT INTO search_page(
+                query_id, page_number, content_fingerprint, raw_item_count,
+                new_item_count, source, parsed_snapshot_json, fetched_at
+            ) VALUES (?, 1, ?, 6, 6, 'network_response', '{}', ?)
+            """,
+            (query_id, "f" * 64, now.isoformat(timespec="milliseconds")),
+        ).lastrowid
+        assert page_id is not None
+        for position, (item_id, _relevance, title, price_cents) in enumerate(items, start=1):
+            connection.execute(
+                """
+                INSERT INTO item_snapshot(
+                    job_id, query_id, page_id, item_id, captured_at, list_position,
+                    title, price_cents, content_hash, list_snapshot_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    created.job_id,
+                    query_id,
+                    int(page_id),
+                    item_id,
+                    now.isoformat(timespec="milliseconds"),
+                    position,
+                    title,
+                    price_cents,
+                    f"{position:064x}",
+                    json.dumps({"item_id": item_id, "title": title}, ensure_ascii=False),
+                ),
+            )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'collecting_details', coverage_state = 'collecting', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (created.job_id,),
+    )
+
+    profile = SelectionProfile.from_explicit(
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        condition_terms=("95 新", "近乎全新"),
+        defect_terms=("磕碰", "掉漆", "明显划痕"),
+        accepted_credit_levels=("良好", "优秀", "极好"),
+        gift_terms=("原装键盘", "触控笔", "保护壳"),
+    )
+    updated = repo.update_selection_profile(created.job_id, profile, now=now + timedelta(minutes=1))
+    after = connection.execute(
+        """
+        SELECT normalized_request_hash, requirement_json, revision
+        FROM research_job WHERE job_id = ?
+        """,
+        (created.job_id,),
+    ).fetchone()
+    assert after is not None
+
+    assert updated.profile_hash == profile.canonical_hash
+    assert updated.source == "refined"
+    assert tuple(after)[:2] == tuple(before)[:2]
+    assert int(after["revision"]) == int(before["revision"]) + 2
+    assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+    rows = [
+        tuple(row)
+        for row in connection.execute(
+            """
+            SELECT item_id, detail_selected, detail_selection_reason, detail_priority,
+                   detail_status
+            FROM research_item WHERE job_id = ?
+            ORDER BY detail_priority, item_id
+            """,
+            (created.job_id,),
+        )
+    ]
+    assert rows == [
+        ("relevant-accessory-defect", 1, "relevant_in_budget", 0, "pending"),
+        ("relevant-budget", 1, "relevant_in_budget", 0, "pending"),
+        ("uncertain-budget", 1, "uncertain_in_budget", 1, "pending"),
+        ("relevant-unknown", 1, "relevant_insufficient_evidence", 2, "pending"),
+        ("relevant-defect", 0, "explicit_defect", 100, "not_applicable"),
+        ("relevant-expensive", 0, "price_above_maximum", 100, "not_applicable"),
+    ]
+    accessory_evidence = json.loads(
+        str(
+            connection.execute(
+                """
+                SELECT selection_evidence_json FROM research_item
+                WHERE job_id = ? AND item_id = 'relevant-accessory-defect'
+                """,
+                (created.job_id,),
+            ).fetchone()[0]
+        )
+    )
+    assert accessory_evidence["selected"] is True
+    assert any(value.startswith("accessory_defect=") for value in accessory_evidence["evidence"])
+
+    revision_before_repeat = int(after["revision"])
+    repeated = repo.update_selection_profile(created.job_id, profile, now=now + timedelta(minutes=2))
+    assert repeated == updated
+    assert repo.get_job(created.job_id).revision == revision_before_repeat  # type: ignore[union-attr]
+
+
+def test_refined_selection_profile_recomputes_existing_detail_signals_without_navigation(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 9, 0, tzinfo=UTC)
+    timestamp = now.isoformat(timespec="milliseconds")
+    created = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米pad7S Pro 12+256"),
+        now=now,
+    ).job
+    query_id = repo.get_query_checkpoints(created.job_id)[0].query_id
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES ('collected-item', ?, ?)",
+        (timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            detail_signals_json, first_seen_at, last_seen_at
+        ) VALUES (?, 'collected-item', ?, 'relevant', 'succeeded', '{}', ?, ?)
+        """,
+        (created.job_id, query_id, timestamp, timestamp),
+    )
+    budget_event_id = connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES ('existing-detail-budget', ?, 'detail', ?, ?, 'completed', 0)
+        """,
+        (created.job_id, timestamp, timestamp),
+    ).lastrowid
+    assert budget_event_id is not None
+    attempt_id = connection.execute(
+        """
+        INSERT INTO detail_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at
+        ) VALUES (?, 'collected-item', ?, 1, 'succeeded', ?, ?, ?)
+        """,
+        (created.job_id, int(budget_event_id), timestamp, timestamp, timestamp),
+    ).lastrowid
+    assert attempt_id is not None
+    detail_snapshot = {
+        "seller": {
+            "public_metrics": {
+                "zhima_level": "芝麻信用一般",
+            }
+        }
+    }
+    connection.execute(
+        """
+        INSERT INTO item_detail(
+            job_id, item_id, attempt_id, collected_at, title, price_cents,
+            description, condition_text, detail_snapshot_json
+        ) VALUES (?, 'collected-item', ?, ?, ?, 230000, ?, ?, ?)
+        """,
+        (
+            created.job_id,
+            int(attempt_id),
+            timestamp,
+            "小米 Pad 7S Pro 12+256 近乎全新",
+            "边框有磕碰，原装键盘随机器赠送；键盘有掉漆。",
+            "95 新",
+            json.dumps(detail_snapshot, ensure_ascii=False, sort_keys=True),
+        ),
+    )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'collecting_details', coverage_state = 'collecting', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (created.job_id,),
+    )
+    identity_before = tuple(
+        connection.execute(
+            """
+            SELECT normalized_request_hash, requirement_json
+            FROM research_job WHERE job_id = ?
+            """,
+            (created.job_id,),
+        ).fetchone()
+    )
+    budget_before = tuple(
+        tuple(row)
+        for row in connection.execute(
+            """
+            SELECT budget_event_id, reservation_id, navigation_kind, reserved_at,
+                   platform_called_at, outcome, job_revision
+            FROM budget_event ORDER BY budget_event_id
+            """
+        )
+    )
+    profile = SelectionProfile.from_explicit(
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        condition_terms=("95 新", "近乎全新"),
+        defect_terms=("磕碰", "掉漆"),
+        accepted_credit_levels=("良好", "优秀", "极好"),
+        gift_terms=("原装键盘", "触控笔"),
+    )
+    updated_at = now + timedelta(minutes=1)
+
+    updated = repo.update_selection_profile(created.job_id, profile, now=updated_at)
+
+    signals = json.loads(
+        str(
+            connection.execute(
+                "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = 'collected-item'",
+                (created.job_id,),
+            ).fetchone()[0]
+        )
+    )
+    assert updated.revision == 2
+    assert signals["profile_hash"] == profile.canonical_hash
+    assert signals["profile_revision"] == updated.revision
+    assert signals["profile_source"] == "refined"
+    assert signals["calculation_source"] == "local_profile_recompute"
+    assert signals["computed_at"] == updated_at.isoformat(timespec="milliseconds")
+    assert {flag["term"] for flag in signals["condition_flags"]} == {"95 新", "近乎全新"}
+    assert {flag["term"] for flag in signals["defect_flags"]} == {"磕碰"}
+    assert {flag["term"] for flag in signals["accessory_defect_flags"]} == {"掉漆"}
+    assert signals["uncertain_defect_flags"] == []
+    assert signals["credit_level"] == "一般"
+    assert signals["credit_accepted"] is False
+    assert {(claim["term"], claim["disposition"]) for claim in signals["gift_claims"]} == {("原装键盘", "included")}
+    assert (
+        tuple(
+            connection.execute(
+                """
+            SELECT normalized_request_hash, requirement_json
+            FROM research_job WHERE job_id = ?
+            """,
+                (created.job_id,),
+            ).fetchone()
+        )
+        == identity_before
+    )
+    assert (
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                """
+            SELECT budget_event_id, reservation_id, navigation_kind, reserved_at,
+                   platform_called_at, outcome, job_revision
+            FROM budget_event ORDER BY budget_event_id
+            """
+            )
+        )
+        == budget_before
+    )
+
+    revision_before_repeat = repo.get_job(created.job_id).revision  # type: ignore[union-attr]
+    repeated = repo.update_selection_profile(created.job_id, profile, now=now + timedelta(minutes=2))
+    repeated_signals = connection.execute(
+        "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = 'collected-item'",
+        (created.job_id,),
+    ).fetchone()[0]
+    assert repeated == updated
+    assert repeated_signals == json.dumps(signals, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert repo.get_job(created.job_id).revision == revision_before_repeat  # type: ignore[union-attr]
+
+    connection.execute(
+        """
+        UPDATE research_item
+        SET detail_signals_json = '{"near_new_flags":[]}'
+        WHERE job_id = ? AND item_id = 'collected-item'
+        """,
+        (created.job_id,),
+    )
+    job_before_repair = repo.get_job(created.job_id)
+    assert job_before_repair is not None
+
+    repaired = repo.update_selection_profile(created.job_id, profile, now=now + timedelta(minutes=3))
+
+    job_after_repair = repo.get_job(created.job_id)
+    assert repaired == updated
+    assert job_after_repair is not None
+    assert job_after_repair.revision == job_before_repair.revision + 1
+    assert job_after_repair.updated_at == now + timedelta(minutes=3)
+    repaired_signals = connection.execute(
+        "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = 'collected-item'",
+        (created.job_id,),
+    ).fetchone()[0]
+    assert json.loads(str(repaired_signals))["computed_at"] == (now + timedelta(minutes=3)).isoformat(
+        timespec="milliseconds"
+    )
+    assert (
+        tuple(
+            connection.execute(
+                "SELECT normalized_request_hash, requirement_json FROM research_job WHERE job_id = ?",
+                (created.job_id,),
+            ).fetchone()
+        )
+        == identity_before
+    )
+    assert (
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                """
+            SELECT budget_event_id, reservation_id, navigation_kind, reserved_at,
+                   platform_called_at, outcome, job_revision
+            FROM budget_event ORDER BY budget_event_id
+            """
+            )
+        )
+        == budget_before
+    )
+
+    repaired_again = repo.update_selection_profile(created.job_id, profile, now=now + timedelta(minutes=4))
+    assert repaired_again == updated
+    assert repo.get_job(created.job_id) == job_after_repair
+    assert (
+        connection.execute(
+            "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = 'collected-item'",
+            (created.job_id,),
+        ).fetchone()[0]
+        == repaired_signals
+    )
+
+
+def test_profile_update_reclassifies_existing_items_and_revokes_only_confirmed_hard_failures(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 14, 10, 0, tzinfo=UTC)
+    timestamp = now.isoformat(timespec="milliseconds")
+    request = ResearchRequest(
+        original_keyword="小米pad7S Pro 12+256",
+        exclude_terms=("配件", "求购", "维修", "租赁"),
+    )
+    job = repo.create_or_reuse_job(request, now=now).job
+    query = repo.get_query_checkpoints(job.job_id)[0]
+    page_id = connection.execute(
+        """
+        INSERT INTO search_page(
+            query_id, page_number, content_fingerprint, raw_item_count,
+            new_item_count, source, parsed_snapshot_json, fetched_at
+        ) VALUES (?, 1, ?, 6, 6, 'network_response', '{}', ?)
+        """,
+        (query.query_id, "a" * 64, timestamp),
+    ).lastrowid
+    assert page_id is not None
+    items = (
+        ("old-6s", "小米 Pad 6S Pro 12+256", 230_000, "uncertain", "pending"),
+        ("repair-neutral", "小米 Pad 7S Pro 12+256，维修记录可查", 230_000, "excluded", "not_applicable"),
+        ("detail-over", "小米 Pad 7S Pro 12+256", 230_000, "relevant", "succeeded"),
+        ("detail-defect", "小米 Pad 7S Pro 12+256", 230_000, "relevant", "succeeded"),
+        ("detail-low-credit", "小米 Pad 7S Pro 12+256", 230_000, "relevant", "succeeded"),
+        ("detail-failed", "小米 Pad 7S Pro 12+256", 230_000, "relevant", "failed"),
+    )
+    for position, (item_id, title, price_cents, relevance, detail_status) in enumerate(items, start=1):
+        connection.execute(
+            "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            (item_id, timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO query_item(
+                query_id, job_id, item_id, first_page_id, first_position,
+                discovered_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (query.query_id, job.job_id, item_id, int(page_id), position, timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO item_snapshot(
+                job_id, query_id, page_id, item_id, captured_at, list_position,
+                title, price_cents, content_hash, list_snapshot_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job.job_id,
+                query.query_id,
+                int(page_id),
+                item_id,
+                timestamp,
+                position,
+                title,
+                price_cents,
+                f"{position:064x}",
+                json.dumps({"item_id": item_id, "title": title}, ensure_ascii=False),
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO research_item(
+                job_id, item_id, first_query_id, relevance, exclusion_reason,
+                detail_status, detail_selected, detail_selection_reason,
+                score, rank_position, first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 88.0, 1, ?, ?)
+            """,
+            (
+                job.job_id,
+                item_id,
+                query.query_id,
+                relevance,
+                "user_exclude_term" if relevance == "excluded" else None,
+                detail_status,
+                0 if relevance == "excluded" else 1,
+                "legacy_excluded" if relevance == "excluded" else "legacy_unfiltered",
+                timestamp,
+                timestamp,
+            ),
+        )
+
+    detail_specs: dict[str, tuple[int, str, dict[str, str]]] = {
+        "detail-over": (260_000, "个人自用，无磕碰。", {}),
+        "detail-defect": (230_000, "个人自用，机身边框有磕碰。", {}),
+        "detail-low-credit": (230_000, "个人自用，无磕碰。", {"zhima_level": "芝麻信用一般"}),
+    }
+    for sequence, (item_id, (detail_price, description, metrics)) in enumerate(detail_specs.items(), start=1):
+        budget_event_id = connection.execute(
+            """
+            INSERT INTO budget_event(
+                reservation_id, job_id, navigation_kind, reserved_at,
+                platform_called_at, outcome, job_revision
+            ) VALUES (?, ?, 'detail', ?, ?, 'completed', 0)
+            """,
+            (f"detail-{sequence}", job.job_id, timestamp, timestamp),
+        ).lastrowid
+        assert budget_event_id is not None
+        attempt_id = connection.execute(
+            """
+            INSERT INTO detail_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at, finished_at
+            ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+            """,
+            (job.job_id, item_id, int(budget_event_id), timestamp, timestamp, timestamp),
+        ).lastrowid
+        assert attempt_id is not None
+        snapshot = {"seller": {"public_metrics": metrics}}
+        connection.execute(
+            """
+            INSERT INTO item_detail(
+                job_id, item_id, attempt_id, collected_at, title, price_cents,
+                description, condition_text, detail_snapshot_json
+            ) VALUES (?, ?, ?, ?, '小米 Pad 7S Pro 12+256', ?, ?, '95 新', ?)
+            """,
+            (
+                job.job_id,
+                item_id,
+                int(attempt_id),
+                timestamp,
+                detail_price,
+                description,
+                json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+
+    failed_budget_id = connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES ('detail-failed', ?, 'detail', ?, ?, 'failed', 0)
+        """,
+        (job.job_id, timestamp, timestamp),
+    ).lastrowid
+    assert failed_budget_id is not None
+    connection.execute(
+        """
+        INSERT INTO detail_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at, error_code
+        ) VALUES (?, 'detail-failed', ?, 1, 'permanent_failure', ?, ?, ?, 'parse_failed')
+        """,
+        (job.job_id, int(failed_budget_id), timestamp, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        UPDATE query_variant SET state = 'collecting', coverage_state = 'collecting',
+            page_count = 1, raw_item_count = 6, unique_item_count = 6,
+            relevant_item_count = 6, revision = revision + 1
+        WHERE query_id = ?
+        """,
+        (query.query_id,),
+    )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'collecting_details', coverage_state = 'collecting', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (job.job_id,),
+    )
+    immutable_before = {
+        "request": tuple(
+            connection.execute(
+                "SELECT normalized_request_hash, requirement_json FROM research_job WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        ),
+        "budget": tuple(
+            tuple(row) for row in connection.execute("SELECT * FROM budget_event ORDER BY budget_event_id")
+        ),
+        "attempt": tuple(tuple(row) for row in connection.execute("SELECT * FROM detail_attempt ORDER BY attempt_id")),
+        "detail": tuple(tuple(row) for row in connection.execute("SELECT * FROM item_detail ORDER BY detail_id")),
+    }
+    profile = SelectionProfile.from_explicit(
+        max_price_cents=250_000,
+        defect_terms=("磕碰", "掉漆", "划痕"),
+        accepted_credit_levels=("良好", "优秀", "极好"),
+    )
+
+    repo.update_selection_profile(job.job_id, profile, now=now + timedelta(minutes=1))
+
+    decisions = {
+        str(row["item_id"]): tuple(row)[1:]
+        for row in connection.execute(
+            """
+            SELECT item_id, relevance, exclusion_reason, detail_status,
+                   detail_selected, detail_selection_reason, score, rank_position
+            FROM research_item WHERE job_id = ? ORDER BY item_id
+            """,
+            (job.job_id,),
+        )
+    }
+    assert decisions == {
+        "detail-defect": ("relevant", None, "succeeded", 0, "item_defect", None, None),
+        "detail-failed": ("relevant", None, "failed", 1, "relevant_in_budget", None, None),
+        "detail-low-credit": ("relevant", None, "succeeded", 0, "credit_not_accepted", None, None),
+        "detail-over": ("relevant", None, "succeeded", 0, "price_above_maximum", None, None),
+        "old-6s": ("excluded", "wrong_model", "not_applicable", 0, "relevance_excluded", None, None),
+        "repair-neutral": ("relevant", None, "pending", 1, "relevant_in_budget", None, None),
+    }
+    query_after = connection.execute(
+        "SELECT relevant_item_count FROM query_variant WHERE query_id = ?",
+        (query.query_id,),
+    ).fetchone()
+    assert query_after is not None and int(query_after["relevant_item_count"]) == 5
+    low_credit_evidence = json.loads(
+        str(
+            connection.execute(
+                "SELECT selection_evidence_json FROM research_item WHERE job_id = ? AND item_id = 'detail-low-credit'",
+                (job.job_id,),
+            ).fetchone()[0]
+        )
+    )
+    assert low_credit_evidence["classification_policy_version"] == "2026-07-14"
+    assert low_credit_evidence["hard_eligibility"]["reason"] == "credit_not_accepted"
+    assert immutable_before == {
+        "request": tuple(
+            connection.execute(
+                "SELECT normalized_request_hash, requirement_json FROM research_job WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()
+        ),
+        "budget": tuple(
+            tuple(row) for row in connection.execute("SELECT * FROM budget_event ORDER BY budget_event_id")
+        ),
+        "attempt": tuple(tuple(row) for row in connection.execute("SELECT * FROM detail_attempt ORDER BY attempt_id")),
+        "detail": tuple(tuple(row) for row in connection.execute("SELECT * FROM item_detail ORDER BY detail_id")),
+    }
+    revision_before_repeat = repo.get_job(job.job_id).revision  # type: ignore[union-attr]
+    repo.update_selection_profile(job.job_id, profile, now=now + timedelta(minutes=2))
+    assert repo.get_job(job.job_id).revision == revision_before_repeat  # type: ignore[union-attr]
+
+
+def test_profile_update_reclassifies_pages_already_saved_during_search_without_navigation(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 14, 11, 0, tzinfo=UTC)
+    timestamp = now.isoformat(timespec="milliseconds")
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米pad7S Pro 12+256"),
+        now=now,
+    ).job
+    query = repo.get_query_checkpoints(job.job_id)[0]
+    page_id = connection.execute(
+        """
+        INSERT INTO search_page(
+            query_id, page_number, content_fingerprint, raw_item_count,
+            new_item_count, source, parsed_snapshot_json, fetched_at
+        ) VALUES (?, 1, ?, 1, 1, 'network_response', '{}', ?)
+        """,
+        (query.query_id, "b" * 64, timestamp),
+    ).lastrowid
+    assert page_id is not None
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES ('search-old-6s', ?, ?)",
+        (timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO query_item(
+            query_id, job_id, item_id, first_page_id, first_position,
+            discovered_at, last_seen_at
+        ) VALUES (?, ?, 'search-old-6s', ?, 1, ?, ?)
+        """,
+        (query.query_id, job.job_id, int(page_id), timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO item_snapshot(
+            job_id, query_id, page_id, item_id, captured_at, list_position,
+            title, price_cents, content_hash, list_snapshot_json
+        ) VALUES (?, ?, ?, 'search-old-6s', ?, 1, '小米 Pad 6S Pro 12+256',
+                  230000, ?, '{}')
+        """,
+        (job.job_id, query.query_id, int(page_id), timestamp, "c" * 64),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, 'search-old-6s', ?, 'uncertain', 'pending', ?, ?)
+        """,
+        (job.job_id, query.query_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        UPDATE query_variant
+        SET state = 'collecting', coverage_state = 'collecting', page_count = 1,
+            raw_item_count = 1, unique_item_count = 1, relevant_item_count = 0,
+            revision = revision + 1
+        WHERE query_id = ?
+        """,
+        (query.query_id,),
+    )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'collecting_search', coverage_state = 'collecting', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (job.job_id,),
+    )
+
+    repo.update_selection_profile(
+        job.job_id,
+        SelectionProfile.from_explicit(max_price_cents=250_000),
+        now=now + timedelta(minutes=1),
+    )
+
+    row = connection.execute(
+        """
+        SELECT relevance, exclusion_reason, detail_selected, detail_status
+        FROM research_item WHERE job_id = ? AND item_id = 'search-old-6s'
+        """,
+        (job.job_id,),
+    ).fetchone()
+    assert row is not None and tuple(row) == ("excluded", "wrong_model", 0, "not_applicable")
+    assert connection.execute("SELECT count(*) FROM budget_event WHERE job_id = ?", (job.job_id,)).fetchone()[0] == 0
+
+
+def test_candidates_and_profile_refinement_keep_complete_evidence_after_partial_rediscovery(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 14, 9, 0, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(
+            original_keyword="小米pad7S Pro 12+256",
+            alias_keyword="小米 Pad 7S Pro 12+256",
+        ),
+        now=now,
+    ).job
+    queries = repo.get_query_checkpoints(job.job_id)
+    assert len(queries) == 2
+    page_ids: list[int] = []
+    for index, query in enumerate(queries, start=1):
+        page_id = connection.execute(
+            """
+            INSERT INTO search_page(
+                query_id, page_number, content_fingerprint, raw_item_count,
+                new_item_count, source, parsed_snapshot_json, fetched_at
+            ) VALUES (?, 1, ?, 1, 1, 'network_response', '{}', ?)
+            """,
+            (
+                query.query_id,
+                f"{index:064x}",
+                (now + timedelta(minutes=index)).isoformat(timespec="milliseconds"),
+            ),
+        ).lastrowid
+        assert page_id is not None
+        page_ids.append(int(page_id))
+    item_id = "partial-rediscovery"
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (
+            item_id,
+            now.isoformat(timespec="milliseconds"),
+            (now + timedelta(minutes=2)).isoformat(timespec="milliseconds"),
+        ),
+    )
+    for index, query in enumerate(queries):
+        observed_at = (now + timedelta(minutes=index + 1)).isoformat(timespec="milliseconds")
+        connection.execute(
+            """
+            INSERT INTO query_item(
+                query_id, job_id, item_id, first_page_id, first_position,
+                discovered_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (query.query_id, job.job_id, item_id, page_ids[index], observed_at, observed_at),
+        )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', 'pending', ?, ?)
+        """,
+        (
+            job.job_id,
+            item_id,
+            queries[0].query_id,
+            now.isoformat(timespec="milliseconds"),
+            (now + timedelta(minutes=2)).isoformat(timespec="milliseconds"),
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO item_snapshot(
+            job_id, query_id, page_id, item_id, captured_at, list_position,
+            title, price_cents, original_price_cents, region, thumbnail_url,
+            content_hash, list_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, 1, '小米 Pad 7S Pro 12+256', 230000, 269900,
+                  '杭州', 'https://gw.alicdn.com/complete.webp', ?, ?)
+        """,
+        (
+            job.job_id,
+            queries[0].query_id,
+            page_ids[0],
+            item_id,
+            (now + timedelta(minutes=1)).isoformat(timespec="milliseconds"),
+            "a" * 64,
+            json.dumps(
+                {
+                    "item_id": item_id,
+                    "title": "小米 Pad 7S Pro 12+256",
+                    "description": "机身边框有磕碰",
+                },
+                ensure_ascii=False,
+            ),
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO item_snapshot(
+            job_id, query_id, page_id, item_id, captured_at, list_position,
+            title, price_cents, content_hash, list_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, 1, NULL, NULL, ?, '{}')
+        """,
+        (
+            job.job_id,
+            queries[1].query_id,
+            page_ids[1],
+            item_id,
+            (now + timedelta(minutes=2)).isoformat(timespec="milliseconds"),
+            "b" * 64,
+        ),
+    )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'collecting_details', coverage_state = 'collecting', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (job.job_id,),
+    )
+
+    candidate = repo.list_candidates(job.job_id).items[0]
+    assert (candidate.title, candidate.price_cents) == ("小米 Pad 7S Pro 12+256", 230_000)
+
+    repo.update_selection_profile(
+        job.job_id,
+        SelectionProfile.from_explicit(
+            min_price_cents=200_000,
+            max_price_cents=250_000,
+            defect_terms=("磕碰",),
+        ),
+        now=now + timedelta(minutes=3),
+    )
+    selection = connection.execute(
+        """
+        SELECT detail_selected, detail_selection_reason, selection_evidence_json
+        FROM research_item WHERE job_id = ? AND item_id = ?
+        """,
+        (job.job_id, item_id),
+    ).fetchone()
+    assert selection is not None
+    assert (int(selection["detail_selected"]), str(selection["detail_selection_reason"])) == (0, "explicit_defect")
+    assert "磕碰" in str(selection["selection_evidence_json"])
+
+
+def test_detail_signal_recompute_preserves_null_detail_text() -> None:
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute(
+            """
+            CREATE TABLE research_item(
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                detail_signals_json TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE item_detail(
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                title TEXT,
+                description TEXT,
+                condition_text TEXT,
+                detail_snapshot_json TEXT
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO research_item VALUES ('job-null', 'item-null', '{}', '2026-07-13T09:00:00.000+00:00')"
+        )
+        connection.execute("INSERT INTO item_detail VALUES ('job-null', 'item-null', NULL, NULL, NULL, NULL)")
+        profile = SelectionProfile.from_explicit(defect_terms=("none",), gift_terms=("none",))
+
+        changed = cast(Any, repository_module)._recompute_existing_detail_signals(
+            connection,
+            "job-null",
+            profile,
+            ProductContext.from_keywords("空文本测试"),
+            profile_revision=1,
+            profile_source="migrated",
+            computed_at="2026-07-13T09:01:00.000+00:00",
+        )
+
+        payload = json.loads(str(connection.execute("SELECT detail_signals_json FROM research_item").fetchone()[0]))
+        assert changed == 1
+        assert payload["near_new_flags"] == []
+        assert payload["condition_flags"] == []
+        assert payload["defect_flags"] == []
+        assert payload["accessory_defect_flags"] == []
+        assert payload["uncertain_defect_flags"] == []
+        assert payload["gift_claims"] == []
+    finally:
+        connection.close()
+
+
 def test_active_job_is_reused_after_cache_ttl(
     repository: tuple[ResearchRepository, sqlite3.Connection, Path],
 ) -> None:
@@ -144,6 +1600,257 @@ def test_long_running_job_is_reused_for_ten_minutes_after_finishing(
     assert repeated.job.job_id == created.job_id
     assert repeated.job.state is TaskState.COMPLETED
     assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "terminal_state",
+    (TaskState.COMPLETED, TaskState.PARTIAL, TaskState.FAILED, TaskState.CANCELLED),
+)
+def test_terminal_cached_exact_selection_profile_replay_is_side_effect_free(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+    terminal_state: TaskState,
+) -> None:
+    repo, connection, _ = repository
+    created_at = datetime(2026, 7, 14, 6, 0, tzinfo=UTC)
+    finished_at = created_at + timedelta(minutes=1)
+    request = ResearchRequest(original_keyword=f"终态精确档案-{terminal_state.value}")
+    profile = SelectionProfile.from_explicit(
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        defect_terms=("磕碰", "掉漆"),
+        gift_terms=("原装键盘",),
+    )
+    created = repo.create_or_reuse_job(
+        request,
+        selection_profile=profile,
+        now=created_at,
+    ).job
+    connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES (?, ?, 'search', ?, ?, 'completed', ?)
+        """,
+        (
+            f"terminal-replay-{terminal_state.value}",
+            created.job_id,
+            created_at.isoformat(timespec="milliseconds"),
+            created_at.isoformat(timespec="milliseconds"),
+            created.revision,
+        ),
+    )
+    if terminal_state is TaskState.CANCELLED:
+        terminal = repo.cancel_job(created.job_id, now=finished_at)
+    else:
+        terminal = repo.compare_and_set_job_state(
+            created.job_id,
+            expected_state=TaskState.QUEUED,
+            expected_revision=created.revision,
+            target_state=terminal_state,
+            now=finished_at,
+        )
+
+    job_before = tuple(
+        connection.execute(
+            """
+            SELECT state, revision, updated_at, finished_at, cancel_requested,
+                   normalized_request_hash, requirement_json
+            FROM research_job WHERE job_id = ?
+            """,
+            (created.job_id,),
+        ).fetchone()
+    )
+    profile_before = tuple(
+        connection.execute(
+            """
+            SELECT revision, profile_hash, profile_json, source, created_at, updated_at
+            FROM selection_profile WHERE job_id = ?
+            """,
+            (created.job_id,),
+        ).fetchone()
+    )
+    navigation_before = tuple(
+        tuple(row)
+        for row in connection.execute(
+            """
+            SELECT navigation_kind, reserved_at, platform_called_at, outcome, job_revision
+            FROM budget_event WHERE job_id = ? ORDER BY budget_event_id
+            """,
+            (created.job_id,),
+        )
+    )
+
+    replayed = repo.create_or_reuse_job(
+        request,
+        selection_profile=profile,
+        now=finished_at + timedelta(minutes=9),
+    )
+
+    assert replayed.reused is True
+    assert replayed.job.job_id == created.job_id
+    assert replayed.job.state is terminal_state
+    assert replayed.job.revision == terminal.revision
+    assert replayed.job.finished_at == finished_at
+    assert repo.get_selection_profile(created.job_id) is not None
+    assert (
+        tuple(
+            connection.execute(
+                """
+            SELECT state, revision, updated_at, finished_at, cancel_requested,
+                   normalized_request_hash, requirement_json
+            FROM research_job WHERE job_id = ?
+            """,
+                (created.job_id,),
+            ).fetchone()
+        )
+        == job_before
+    )
+    assert (
+        tuple(
+            connection.execute(
+                """
+            SELECT revision, profile_hash, profile_json, source, created_at, updated_at
+            FROM selection_profile WHERE job_id = ?
+            """,
+                (created.job_id,),
+            ).fetchone()
+        )
+        == profile_before
+    )
+    assert (
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                """
+            SELECT navigation_kind, reserved_at, platform_called_at, outcome, job_revision
+            FROM budget_event WHERE job_id = ? ORDER BY budget_event_id
+            """,
+                (created.job_id,),
+            )
+        )
+        == navigation_before
+    )
+
+    with pytest.raises(RepositoryError, match="正式候选扫描前"):
+        repo.create_or_reuse_job(
+            request,
+            selection_profile=SelectionProfile.from_explicit(
+                min_price_cents=210_000,
+                max_price_cents=250_000,
+                defect_terms=("磕碰", "掉漆"),
+                gift_terms=("原装键盘",),
+            ),
+            now=finished_at + timedelta(minutes=9, seconds=1),
+        )
+
+
+def test_terminal_cached_replay_requires_exact_canonical_profile_json(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 14, 7, 0, tzinfo=UTC)
+    request = ResearchRequest(original_keyword="终态档案规范 JSON")
+    profile = SelectionProfile.from_explicit(gift_terms=("原装键盘",))
+    created = repo.create_or_reuse_job(request, selection_profile=profile, now=now).job
+    repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.COMPLETED,
+        now=now + timedelta(minutes=1),
+    )
+    different_json = SelectionProfile.from_explicit(gift_terms=("触控笔",)).canonical_json
+    connection.execute(
+        "UPDATE selection_profile SET profile_json = ? WHERE job_id = ?",
+        (different_json, created.job_id),
+    )
+
+    with pytest.raises(RepositoryError, match="正式候选扫描前"):
+        repo.create_or_reuse_job(
+            request,
+            selection_profile=profile,
+            now=now + timedelta(minutes=2),
+        )
+
+
+def test_terminal_exact_replay_preserves_initial_source_and_direct_update_gate(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 7, 14, 7, 30, tzinfo=UTC)
+    request = ResearchRequest(
+        original_keyword="终态初始档案来源",
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        condition_terms=("95 新",),
+    )
+    created = repo.create_or_reuse_job(request, now=now).job
+    initial = repo.get_selection_profile(created.job_id)
+    assert initial is not None and initial.source == "initial"
+    terminal = repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.COMPLETED,
+        now=now + timedelta(minutes=1),
+    )
+
+    with pytest.raises(RepositoryError, match="正式候选扫描前"):
+        repo.update_selection_profile(
+            created.job_id,
+            initial.profile,
+            now=now + timedelta(minutes=2),
+        )
+
+    replayed = repo.create_or_reuse_job(
+        request,
+        selection_profile=initial.profile,
+        now=now + timedelta(minutes=2),
+    )
+
+    assert replayed.reused is True
+    assert replayed.job.revision == terminal.revision
+    assert replayed.job.finished_at == terminal.finished_at
+    assert repo.get_selection_profile(created.job_id) == initial
+
+
+def test_terminal_changed_profile_is_rejected_in_cache_and_creates_new_job_after_ttl(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 14, 8, 0, tzinfo=UTC)
+    request = ResearchRequest(original_keyword="终态档案缓存边界")
+    original = SelectionProfile.from_explicit(min_price_cents=200_000, max_price_cents=250_000)
+    changed = SelectionProfile.from_explicit(min_price_cents=210_000, max_price_cents=250_000)
+    created = repo.create_or_reuse_job(request, selection_profile=original, now=now).job
+    terminal = repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.COMPLETED,
+        now=now + timedelta(minutes=1),
+    )
+
+    with pytest.raises(RepositoryError, match="正式候选扫描前"):
+        repo.create_or_reuse_job(
+            request,
+            selection_profile=changed,
+            now=now + timedelta(minutes=10),
+        )
+
+    after_ttl = repo.create_or_reuse_job(
+        request,
+        selection_profile=changed,
+        now=now + timedelta(minutes=11, seconds=1),
+    )
+
+    assert after_ttl.reused is False
+    assert after_ttl.job.job_id != terminal.job_id
+    assert after_ttl.job.state is TaskState.QUEUED
+    assert repo.get_selection_profile(after_ttl.job.job_id).profile == changed  # type: ignore[union-attr]
+    assert repo.get_job(terminal.job_id) == terminal
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 2
 
 
 def test_terminal_job_is_not_reused_after_finished_cache_ttl(
@@ -264,6 +1971,52 @@ def test_concurrent_equal_requests_create_one_job(tmp_path: Path) -> None:
     assert len({job_id for job_id, _ in results}) == 1
     assert [reused for _, reused in results].count(False) == 1
     assert [reused for _, reused in results].count(True) == 7
+
+
+def test_concurrent_plain_and_explicit_requests_keep_one_job_and_the_explicit_profile(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    config.paths.ensure_directories()
+    initialize_database(config.paths.database_path).close()
+    request = ResearchRequest(original_keyword="并发显式筛选档案")
+    profile = SelectionProfile.from_explicit(
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        gift_terms=("原装键盘",),
+    )
+    now = datetime(2026, 7, 13, 8, 0, tzinfo=UTC)
+    barrier = Barrier(2)
+
+    def create_once(use_profile: bool) -> tuple[str, bool]:
+        connection = initialize_database(config.paths.database_path)
+        try:
+            barrier.wait(timeout=10)
+            result = ResearchRepository(connection).create_or_reuse_job(
+                request,
+                selection_profile=profile if use_profile else None,
+                now=now,
+            )
+            return result.job.job_id, result.reused
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create_once, (False, True)))
+
+    assert len({job_id for job_id, _reused in results}) == 1
+    assert sorted(reused for _job_id, reused in results) == [False, True]
+    connection = initialize_database(config.paths.database_path)
+    try:
+        repository = ResearchRepository(connection)
+        job_id = results[0][0]
+        stored = repository.get_selection_profile(job_id)
+        assert stored is not None
+        assert stored.source == "refined"
+        assert stored.profile_hash == profile.canonical_hash
+        assert stored.profile == profile
+        assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 1
+        assert connection.execute("SELECT count(*) FROM budget_event").fetchone()[0] == 0
+    finally:
+        connection.close()
 
 
 def test_job_and_candidate_cursors_traverse_complete_datasets(
@@ -387,6 +2140,102 @@ def test_job_and_candidate_cursors_traverse_complete_datasets(
         repo.list_candidates(candidate_job.job_id, cursor=stale_cursor)
     with pytest.raises(RepositoryError, match="游标"):
         repo.list_jobs(cursor="not-a-valid-cursor")
+
+
+def test_candidate_scan_includes_snapshots_with_missing_title_or_price(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 11, 7, 30, tzinfo=UTC)
+    created = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="nullable snapshot scan"),
+        now=now,
+    ).job
+    job = repo.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.AWAITING_SHORTLIST,
+        now=now,
+    )
+    query_id = repo.get_query_checkpoints(job.job_id)[0].query_id
+    page_id = connection.execute(
+        """
+        INSERT INTO search_page(
+            query_id, page_number, content_fingerprint, raw_item_count,
+            new_item_count, source, parsed_snapshot_json, fetched_at
+        ) VALUES (?, 1, ?, 2, 2, 'network_response', '{}', ?)
+        """,
+        (query_id, "a" * 64, now.isoformat(timespec="milliseconds")),
+    ).lastrowid
+    assert page_id is not None
+    candidates = (
+        ("scan-missing-title", None, 220_000, "relevant"),
+        ("scan-missing-price", "Pad 7S Pro price pending", None, "uncertain"),
+    )
+    for position, (item_id, title, price_cents, relevance) in enumerate(candidates, start=1):
+        timestamp = (now + timedelta(milliseconds=position)).isoformat(timespec="milliseconds")
+        connection.execute(
+            "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+            (item_id, timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO item_snapshot(
+                job_id, query_id, page_id, item_id, captured_at, list_position,
+                title, price_cents, region, content_hash, list_snapshot_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Hangzhou', ?, '{}')
+            """,
+            (
+                job.job_id,
+                query_id,
+                int(page_id),
+                item_id,
+                timestamp,
+                position,
+                title,
+                price_cents,
+                f"{position:064x}",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO research_item(
+                job_id, item_id, first_query_id, relevance, detail_status,
+                first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (job.job_id, item_id, query_id, relevance, timestamp, timestamp),
+        )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET analysis_version = ?, analysis_revision = revision
+        WHERE job_id = ?
+        """,
+        (CURRENT_ANALYSIS_VERSION, job.job_id),
+    )
+    connection.commit()
+
+    page = repo.list_candidates(job.job_id, limit=50, relevance="all", order_by="stable")
+
+    assert page.total == 2
+    assert [(item.item_id, item.title, item.price_cents) for item in page.items] == [
+        ("scan-missing-title", None, 220_000),
+        ("scan-missing-price", "Pad 7S Pro price pending", None),
+    ]
+    proof = repo.record_candidate_scan_page(
+        job.job_id,
+        snapshot_revision=job.revision,
+        expected_total=page.total,
+        cursor=None,
+        item_ids=tuple(candidate.item_id for candidate in page.items),
+        next_cursor=None,
+        has_more=False,
+        now=now + timedelta(seconds=1),
+    )
+    assert proof.complete is True
+    assert proof.processed_unique == proof.expected_total == 2
 
 
 def test_candidate_scan_proof_persists_exact_fifty_item_cursor_chain(
@@ -724,6 +2573,190 @@ def test_checkpoints_use_compare_and_set_and_risk_pause_cannot_self_resume(
     cancelled = repo.cancel_job(job.job_id, now=now + timedelta(minutes=2))
     assert cancelled.state is TaskState.CANCELLED
     assert cancelled.cancel_requested is True
+
+
+@pytest.mark.parametrize("operation_scope", ["seller", "shortlist_refresh"])
+@pytest.mark.parametrize("phase", ["reserved", "platform_called"])
+def test_cancel_job_only_settles_enrichment_attempts_before_platform_call(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+    operation_scope: str,
+    phase: str,
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 13, 12, 0, tzinfo=UTC)
+    timestamp = now.isoformat(timespec="milliseconds")
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword=f"取消竞态-{operation_scope}-{phase}"),
+        now=now,
+    ).job
+    query_id = repo.get_query_checkpoints(job.job_id)[0].query_id
+    item_id = f"item-{operation_scope}-{phase}"
+    seller_id = f"seller-{operation_scope}-{phase}"
+    connection.execute(
+        "UPDATE research_job SET state = 'enriching', coverage_state = 'collecting' WHERE job_id = ?",
+        (job.job_id,),
+    )
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (item_id, timestamp, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job.job_id, item_id, query_id, timestamp, timestamp),
+    )
+    connection.execute(
+        "INSERT INTO seller(seller_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (seller_id, timestamp, timestamp),
+    )
+    detail_budget_id = connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome
+        ) VALUES (?, ?, 'detail', ?, ?, 'completed')
+        """,
+        (f"seed-detail-{operation_scope}-{phase}", job.job_id, timestamp, timestamp),
+    ).lastrowid
+    assert detail_budget_id is not None
+    detail_attempt_id = connection.execute(
+        """
+        INSERT INTO detail_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at
+        ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+        """,
+        (job.job_id, item_id, detail_budget_id, timestamp, timestamp, timestamp),
+    ).lastrowid
+    assert detail_attempt_id is not None
+    connection.execute(
+        """
+        INSERT INTO item_detail(
+            job_id, item_id, attempt_id, seller_id, collected_at, title,
+            price_cents, description, interaction_metrics_json, detail_snapshot_json
+        ) VALUES (?, ?, ?, ?, ?, '离线竞态商品', 230000, '离线详情', '{}', '{}')
+        """,
+        (job.job_id, item_id, detail_attempt_id, seller_id, timestamp),
+    )
+    connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, seller_status,
+            requested_at, updated_at, availability_requested, availability_status
+        ) VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?)
+        """,
+        (
+            job.job_id,
+            item_id,
+            "collecting" if operation_scope == "seller" else "succeeded",
+            timestamp,
+            timestamp,
+            int(operation_scope == "shortlist_refresh"),
+            "collecting" if operation_scope == "shortlist_refresh" else "not_requested",
+        ),
+    )
+    navigation_kind = "seller" if operation_scope == "seller" else "detail"
+    operation_id = f"active-{operation_scope}-{phase}"
+    active_budget_id = connection.execute(
+        """
+        INSERT INTO budget_event(reservation_id, job_id, navigation_kind, reserved_at, outcome)
+        VALUES (?, ?, ?, ?, 'reserved')
+        """,
+        (operation_id, job.job_id, navigation_kind, timestamp),
+    ).lastrowid
+    assert active_budget_id is not None
+    connection.execute(
+        """
+        UPDATE platform_gate
+        SET active_operation_id = ?, active_operation_kind = ?,
+            active_operation_phase = 'reserved', active_job_id = ?,
+            active_acquired_at = ?, active_called_at = NULL, updated_at = ?
+        WHERE singleton_id = 1
+        """,
+        (operation_id, navigation_kind, job.job_id, timestamp, timestamp),
+    )
+    if operation_scope == "seller":
+        connection.execute(
+            """
+            INSERT INTO seller_attempt(
+                job_id, seller_id, budget_event_id, attempt_number, status, reserved_at
+            ) VALUES (?, ?, ?, 1, 'reserved', ?)
+            """,
+            (job.job_id, seller_id, active_budget_id, timestamp),
+        )
+        attempt_table = "seller_attempt"
+    else:
+        connection.execute(
+            """
+            INSERT INTO shortlist_refresh_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status, reserved_at
+            ) VALUES (?, ?, ?, 1, 'reserved', ?)
+            """,
+            (job.job_id, item_id, active_budget_id, timestamp),
+        )
+        attempt_table = "shortlist_refresh_attempt"
+    if phase == "platform_called":
+        connection.execute(
+            """
+            UPDATE budget_event
+            SET outcome = 'platform_called', platform_called_at = ?
+            WHERE budget_event_id = ?
+            """,
+            (timestamp, active_budget_id),
+        )
+        connection.execute(
+            """
+            UPDATE platform_gate
+            SET active_operation_phase = 'platform_called', active_called_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+
+    cancelled = repo.cancel_job(job.job_id, now=now + timedelta(seconds=1))
+
+    attempt = connection.execute(
+        f"SELECT status, finished_at, error_code FROM {attempt_table} WHERE budget_event_id = ?",
+        (active_budget_id,),
+    ).fetchone()
+    candidate = connection.execute(
+        "SELECT seller_status, availability_status FROM candidate_enrichment WHERE job_id = ? AND item_id = ?",
+        (job.job_id, item_id),
+    ).fetchone()
+    budget = connection.execute(
+        "SELECT outcome FROM budget_event WHERE budget_event_id = ?",
+        (active_budget_id,),
+    ).fetchone()
+    gate = connection.execute(
+        "SELECT active_operation_id, active_operation_phase FROM platform_gate WHERE singleton_id = 1"
+    ).fetchone()
+
+    assert cancelled.state is TaskState.CANCELLED
+    assert attempt is not None and candidate is not None and budget is not None and gate is not None
+    if phase == "reserved":
+        assert tuple(attempt) == (
+            "cancelled",
+            (now + timedelta(seconds=1)).isoformat(timespec="milliseconds"),
+            "cancelled_before_platform_call",
+        )
+        expected_candidate_status = ("skipped", "not_requested")
+        if operation_scope == "shortlist_refresh":
+            expected_candidate_status = ("succeeded", "skipped")
+        assert tuple(candidate) == expected_candidate_status
+        assert tuple(budget) == ("cancelled_without_call",)
+        assert tuple(gate) == (None, None)
+    else:
+        assert tuple(attempt) == ("reserved", None, None)
+        expected_candidate_status = ("collecting", "not_requested")
+        if operation_scope == "shortlist_refresh":
+            expected_candidate_status = ("succeeded", "collecting")
+        assert tuple(candidate) == expected_candidate_status
+        assert tuple(budget) == ("platform_called",)
+        assert tuple(gate) == (operation_id, "platform_called")
 
 
 @pytest.mark.parametrize(
