@@ -609,14 +609,15 @@
 | 公开记录 | `PLAN.md`、`PLAN_REVIEW.md` 与上游基线保留本机项目路径、真实验收任务/商品 ID 等开发审计记录；这些不是凭据，但公开后会长期可见。依据用户要求保留计划与审阅历史，本次不重写 Git 历史。 |
 | 完成时间 | 2026-07-15 23:55:27 +08:00 |
 
-### Action 5.2: 创建公开 GitHub 仓库并验证远端 CI [待办]
+### Action 5.2: 创建公开 GitHub 仓库并验证远端 CI [进行中]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 进行中 |
 | 依赖 | Action 5.1 |
 | 描述 | 创建公开仓库 `YRMDLG/xianyu-shopping-assistant`，添加 `origin` 并推送 `main`；设置中文描述和主题，启用 GitHub 私密漏洞报告以兑现 `SECURITY.md`，核对远端默认分支与提交 SHA，并等待 Windows CI 成功。远端只接收 Git 已跟踪内容，不创建 release 或 tag。 |
 | 涉及文件 | `PLAN.md`；GitHub 仓库设置与 `origin` 远端 |
 | 验证命令 | `gh repo create YRMDLG/xianyu-shopping-assistant --public --source . --remote origin`；`git push -u origin main`；`gh api --method PUT repos/YRMDLG/xianyu-shopping-assistant/private-vulnerability-reporting`；`gh repo edit` 设置描述和 topics；用 `gh repo view`、`gh api` 与 `git rev-parse HEAD` 核对公开性、默认分支、漏洞报告状态及远端 SHA；保存精确 `HEAD`，用 `gh run list -w ci.yml -b main -c $sha -e push` 取得对应 `databaseId`，再用 `gh run watch $runId --exit-status` 等待该提交的 CI 成功。PLAN 收尾提交推送后按新 `HEAD` 再执行一次同样检查。 |
 | 验证预期 | 仓库公开可读、默认分支为 `main`，私密漏洞报告已启用，远端 `main` SHA 等于本地 HEAD，CI 结论为 `success`；记录结果后提交并推送 PLAN 收尾，最终远端 SHA 与本地一致且工作区干净。 |
-| 重试次数 | 0/10 |
+| 重试次数 | 1/10 |
+| 第 1 次验证 | 已创建公开仓库 `YRMDLG/xianyu-shopping-assistant`，设置 `main`、中文描述、`codex/mcp/playwright/python/second-hand/xianyu` topics 并启用私密漏洞报告；首次远端 SHA `a991221fad8f9a2aff3a6ecab0386c21ffa4953a` 与本地一致。对应 CI run `29431207563` 在“检查生成契约”失败：Windows runner 将 `generated/tool_manifest.json` 的 743 个 LF checkout 为 CRLF，而生成器按固定 LF 字节比较；错误输出又因 Python 默认 cp1252 无法打印中文而遮蔽原始诊断。该轮未进入 pytest，按失败保留并修复跨平台换行与 CI UTF-8。 |

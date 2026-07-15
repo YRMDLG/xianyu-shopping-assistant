@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 OPENAPI_PATH = ROOT / "contracts" / "openapi.yaml"
 MANIFEST_PATH = ROOT / "generated" / "tool_manifest.json"
 MANIFEST_GENERATOR_PATH = ROOT / "scripts" / "generate_tool_manifest.py"
+GIT_ATTRIBUTES_PATH = ROOT / ".gitattributes"
+CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 
 EXPECTED_TOOLS = {
     "xianyu_get_status",
@@ -761,3 +763,19 @@ def test_generated_manifest_is_reproducible_from_openapi() -> None:
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_generated_manifest_keeps_lf_and_ci_uses_utf8() -> None:
+    manifest_bytes = MANIFEST_PATH.read_bytes()
+    attributes = {
+        line.strip()
+        for line in GIT_ATTRIBUTES_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    workflow = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    assert manifest_bytes.endswith(b"\n")
+    assert b"\r\n" not in manifest_bytes
+    assert "generated/tool_manifest.json text eol=lf" in attributes
+    assert 'PYTHONUTF8: "1"' in workflow
+    assert 'PYTHONIOENCODING: "utf-8"' in workflow

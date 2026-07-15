@@ -1,0 +1,2 @@
+# The manifest generator performs a byte-for-byte reproducibility check.
+generated/tool_manifest.json text eol=lf
