@@ -33,11 +33,17 @@ from xianyu_shopping_assistant.repository import ResearchRepository, ResearchReq
 from xianyu_shopping_assistant.runtime import RuntimeDependencies, create_runtime
 from xianyu_shopping_assistant.safety import (
     ChallengeMarker,
+    GuardedLoginNavigator,
     GuardedPlatformNavigator,
+    LoginPausedError,
+    LoginRouteSignal,
     NavigationKind,
     NavigationResponse,
     ResponseEvidence,
+    RiskHandoffError,
+    RiskKind,
     RiskPausedError,
+    RiskSignal,
     SafetyRepository,
 )
 from xianyu_shopping_assistant.service import LoginSession
@@ -448,11 +454,13 @@ class _FakeContext:
         state: Mapping[str, object],
         target_status: int | None = None,
         visible_selectors: frozenset[str] = frozenset(),
+        close_error: BaseException | None = None,
     ) -> None:
         self.state = state
         self.page = _FakePage(self, target_status, visible_selectors)
         self.storage_state_calls: list[dict[str, object]] = []
         self.closed = False
+        self.close_error = close_error
 
     async def new_page(self) -> Page:
         return cast(Page, self.page)
@@ -462,21 +470,29 @@ class _FakeContext:
         return cast(StorageState, self.state)
 
     async def close(self) -> None:
+        if self.close_error is not None:
+            raise self.close_error
         self.closed = True
 
 
 class _FakeBrowser:
-    def __init__(self, context: _FakeContext) -> None:
+    def __init__(self, context: _FakeContext, close_error: BaseException | None = None) -> None:
         self.context = context
         self.new_context_calls: list[dict[str, object]] = []
         self.closed = False
+        self.close_error = close_error
 
     async def new_context(self, **kwargs: object) -> BrowserContext:
         self.new_context_calls.append(kwargs)
         return cast(BrowserContext, self.context)
 
     async def close(self) -> None:
+        if self.close_error is not None:
+            raise self.close_error
         self.closed = True
+
+    def is_connected(self) -> bool:
+        return not self.closed
 
 
 class _FakeChromium:
@@ -493,8 +509,28 @@ class _FakeChromium:
 
 
 class _FakePlaywright:
-    def __init__(self, chromium: _FakeChromium) -> None:
+    def __init__(
+        self,
+        chromium: _FakeChromium,
+        stop_error: BaseException | None = None,
+        stop_started: asyncio.Event | None = None,
+        stop_release: asyncio.Event | None = None,
+    ) -> None:
         self.chromium = chromium
+        self.stop_error = stop_error
+        self.stop_started = stop_started
+        self.stop_release = stop_release
+        self.stop_calls = 0
+
+    async def stop(self) -> None:
+        self.stop_calls += 1
+        if self.stop_started is not None:
+            self.stop_started.set()
+        if self.stop_release is not None:
+            await self.stop_release.wait()
+        if self.stop_error is not None:
+            raise self.stop_error
+        self.chromium.browser.closed = True
 
 
 class _FakePlaywrightManager:
@@ -518,11 +554,16 @@ def _install_fake_playwright(
     launch_error: PlaywrightError | None = None,
     target_status: int | None = None,
     visible_selectors: frozenset[str] = frozenset(),
+    context_close_error: BaseException | None = None,
+    browser_close_error: BaseException | None = None,
+    stop_error: BaseException | None = None,
+    stop_started: asyncio.Event | None = None,
+    stop_release: asyncio.Event | None = None,
 ) -> tuple[_FakeContext, _FakeBrowser, _FakeChromium, _FakePlaywrightManager]:
-    context = _FakeContext(state, target_status, visible_selectors)
-    browser = _FakeBrowser(context)
+    context = _FakeContext(state, target_status, visible_selectors, context_close_error)
+    browser = _FakeBrowser(context, browser_close_error)
     chromium = _FakeChromium(browser, launch_error)
-    manager = _FakePlaywrightManager(_FakePlaywright(chromium))
+    manager = _FakePlaywrightManager(_FakePlaywright(chromium, stop_error, stop_started, stop_release))
     monkeypatch.setattr(session_module, "async_playwright", lambda: manager)
     return context, browser, chromium, manager
 
@@ -618,6 +659,110 @@ async def test_playwright_backend_returns_target_risk_without_reading_login_stat
     assert response.evidence == ResponseEvidence(http_status=target_status)
     assert probe_calls == 0
     assert context.storage_state_calls == []
+
+
+@pytest.mark.asyncio
+async def test_playwright_login_cleanup_failure_preserves_only_minimal_risk_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = "UNIQUE_LOGIN_BODY_COOKIE_AND_URL"
+    context, browser, _, manager = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("login-cleanup-risk"),
+        target_status=429,
+        context_close_error=RuntimeError(f"{sentinel}: context"),
+        browser_close_error=RuntimeError(f"{sentinel}: browser"),
+        stop_error=RuntimeError(f"{sentinel}: playwright"),
+    )
+
+    with pytest.raises(RiskHandoffError) as handoff_error:
+        await PlaywrightChromeBackend(login_probe=_successful_probe).capture_login_state(3)
+
+    assert handoff_error.value.signal == RiskSignal(kind=RiskKind.HTTP_429, http_status=429)
+    assert handoff_error.value.cancelled is False
+    assert sentinel not in str(handoff_error.value)
+    assert context.closed is False
+    assert browser.closed is False
+    assert manager.exited is True
+
+
+@pytest.mark.asyncio
+async def test_login_risk_force_close_failure_persists_pause_before_cancel_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stop_started = asyncio.Event()
+    stop_release = asyncio.Event()
+    sentinel = "UNIQUE_CANCELLED_LOGIN_BODY_COOKIE_AND_URL"
+    _, browser, _, manager = _install_fake_playwright(
+        monkeypatch,
+        _valid_state("cancelled-login-cleanup-risk"),
+        target_status=429,
+        context_close_error=RuntimeError(f"{sentinel}: context"),
+        browser_close_error=RuntimeError(f"{sentinel}: browser"),
+        stop_error=RuntimeError(f"{sentinel}: playwright"),
+        stop_started=stop_started,
+        stop_release=stop_release,
+    )
+    backend = PlaywrightChromeBackend(login_probe=_successful_probe)
+    database_path = tmp_path / "cancelled-login-risk.sqlite3"
+    connection = initialize_database(database_path)
+    operation_calls = 0
+    now = datetime(2026, 7, 12, 0, 50, tzinfo=UTC)
+
+    async def capture_risk() -> NavigationResponse[StorageStateModel | None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return await backend.capture_login_state(3)
+
+    try:
+        login_task = asyncio.create_task(
+            GuardedLoginNavigator(SafetyRepository(connection)).execute(
+                operation_key="cancelled-login-risk-handoff",
+                operation=capture_risk,
+                persist_success=lambda _value: None,
+                now=now,
+            )
+        )
+        await stop_started.wait()
+        login_task.cancel()
+        await asyncio.sleep(0)
+
+        assert login_task.done() is False
+        stop_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await login_task
+
+        assert operation_calls == 1
+        assert manager.playwright.stop_calls == 1
+        assert browser.closed is False
+        snapshot = SafetyRepository(connection).get_pause_snapshot()
+        assert snapshot.risk_paused is True
+        assert snapshot.risk_reason == RiskKind.HTTP_429.value
+        event = connection.execute("SELECT safe_details_json FROM risk_event").fetchone()
+        assert event is not None
+        assert sentinel not in str(event["safe_details_json"])
+        assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
+    finally:
+        connection.close()
+
+    async def must_not_run() -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    reopened = initialize_database(database_path)
+    try:
+        with pytest.raises(RiskPausedError):
+            await GuardedLoginNavigator(SafetyRepository(reopened)).execute(
+                operation_key="cancelled-login-risk-after-restart",
+                operation=must_not_run,
+                persist_success=lambda _value: None,
+                now=now,
+            )
+        assert operation_calls == 1
+    finally:
+        reopened.close()
 
 
 @pytest.mark.asyncio
@@ -851,6 +996,9 @@ class _FakeBackend:
             await self.release.wait()
         return NavigationResponse(value=self.state, evidence=ResponseEvidence())
 
+    async def force_close(self) -> None:
+        return None
+
     @asynccontextmanager
     async def open_page(self, state: StorageStateModel) -> AsyncGenerator[Page, None]:
         self.open_states.append(state)
@@ -904,12 +1052,34 @@ class _ReusablePageBackend:
         self.timeline: list[str] = []
         self.open_states: list[StorageStateModel] = []
         self.contexts: list[_ReusablePageContext] = []
+        self.force_close_calls = 0
+        self.force_close_error: BaseException | None = None
+        self.force_close_started: asyncio.Event | None = None
+        self.force_close_release: asyncio.Event | None = None
+        self.force_close_finished: asyncio.Event | None = None
 
     def open_page(self, state: StorageStateModel) -> AbstractAsyncContextManager[Page]:
         context = _ReusablePageContext(self.timeline)
         self.open_states.append(state)
         self.contexts.append(context)
         return cast(AbstractAsyncContextManager[Page], context)
+
+    async def force_close(self) -> None:
+        self.force_close_calls += 1
+        try:
+            if self.force_close_started is not None:
+                self.force_close_started.set()
+            if self.force_close_release is not None:
+                await self.force_close_release.wait()
+            if self.force_close_error is not None:
+                raise self.force_close_error
+            for context in self.contexts:
+                context.closed = True
+                context.page.closed = True
+            self.timeline.append("force_closed")
+        finally:
+            if self.force_close_finished is not None:
+                self.force_close_finished.set()
 
 
 def _create_authenticated_page_session(
@@ -1003,8 +1173,58 @@ async def test_authenticated_page_session_discards_risk_page_before_return(
     await session.aclose()
 
 
+class _ExhaustingCleanupBackend:
+    def __init__(self) -> None:
+        self.page = _ReusablePage()
+        self.cleanup_calls = 0
+        self.force_close_calls = 0
+        self.runtime_closed = False
+
+    def open_page(self, _state: StorageStateModel) -> AbstractAsyncContextManager[Page]:
+        return self._open_page()
+
+    @asynccontextmanager
+    async def _open_page(self) -> AsyncGenerator[Page, None]:
+        try:
+            yield cast(Page, self.page)
+        finally:
+            self.cleanup_calls += 1
+            raise RuntimeError("测试 asynccontextmanager 清理失败")
+
+    async def force_close(self) -> None:
+        self.force_close_calls += 1
+        self.runtime_closed = True
+        self.page.closed = True
+
+
 @pytest.mark.asyncio
-async def test_authenticated_page_session_returns_risk_and_poisoned_after_repeated_close_failure(
+async def test_authenticated_page_session_force_closes_after_asynccontextmanager_is_exhausted(
+    tmp_path: Path,
+) -> None:
+    store = EncryptedStorageStateStore(
+        (tmp_path / "exhausted-storage-state.dpapi").resolve(),
+        _ReversingProtector(),
+    )
+    store.save(_valid_state("exhausted"))
+    backend = _ExhaustingCleanupBackend()
+    session = AuthenticatedPageSession(store, cast(BrowserBackend, backend))
+    risk_response = NavigationResponse(value="risk", evidence=ResponseEvidence(http_status=429))
+
+    result = await session.run_authenticated(
+        lambda _page: asyncio.sleep(0, result=risk_response),
+        discard_when=lambda response: response.evidence.http_status == 429,
+    )
+
+    assert result is risk_response
+    assert backend.cleanup_calls == 1
+    assert backend.force_close_calls == 1
+    assert backend.runtime_closed is True
+    with pytest.raises(BrowserSessionError, match="已经关闭"):
+        await session.run_authenticated(lambda _page: asyncio.sleep(0))
+
+
+@pytest.mark.asyncio
+async def test_authenticated_page_session_force_closes_risk_runtime_before_return_after_repeated_close_failure(
     tmp_path: Path,
 ) -> None:
     _, backend, session = _create_authenticated_page_session(tmp_path)
@@ -1058,9 +1278,12 @@ async def test_authenticated_page_session_returns_risk_and_poisoned_after_repeat
                 operation=collect_risk,
                 now=now,
             )
+        backend.timeline.append("risk_persisted")
 
         assert page_context.exit_calls == 2
-        assert page_context.closed is False
+        assert page_context.closed is True
+        assert backend.force_close_calls == 1
+        assert backend.timeline[-2:] == ["force_closed", "risk_persisted"]
         assert connection.execute("SELECT paused FROM risk_state WHERE singleton_id = 1").fetchone()[0] == 1
         assert operation_calls == 1
 
@@ -1080,6 +1303,313 @@ async def test_authenticated_page_session_returns_risk_and_poisoned_after_repeat
         await session.aclose()
         assert page_context.closed is True
     finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("evidence", "expected_error", "expected_kind", "expected_state"),
+    [
+        (ResponseEvidence(http_status=403), RiskPausedError, RiskKind.HTTP_403, TaskState.PAUSED_RISK),
+        (ResponseEvidence(http_status=429), RiskPausedError, RiskKind.HTTP_429, TaskState.PAUSED_RISK),
+        (
+            ResponseEvidence(visible_challenge=ChallengeMarker.BAXIA_DIALOG),
+            RiskPausedError,
+            RiskKind.CHALLENGE,
+            TaskState.PAUSED_RISK,
+        ),
+        (
+            ResponseEvidence(login_route=LoginRouteSignal.PASSPORT_HOST),
+            LoginPausedError,
+            RiskKind.LOGIN_REQUIRED,
+            TaskState.PAUSED_LOGIN,
+        ),
+    ],
+)
+async def test_risk_cleanup_failure_persists_minimal_pause_and_restart_makes_zero_calls(
+    tmp_path: Path,
+    evidence: ResponseEvidence,
+    expected_error: type[Exception],
+    expected_kind: RiskKind,
+    expected_state: TaskState,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+    database_path = tmp_path / f"risk-handoff-{expected_kind.value}.sqlite3"
+    connection = initialize_database(database_path)
+    call_count = 0
+    sentinel = "UNIQUE_RISK_PAGE_BODY_AND_COOKIE"
+    now = datetime(2026, 7, 12, 1, 10, tzinfo=UTC)
+
+    async def open_page(_page: Page) -> None:
+        return None
+
+    async def risky_operation(_page: Page) -> NavigationResponse[str]:
+        nonlocal call_count
+        call_count += 1
+        return NavigationResponse(value=sentinel, evidence=evidence)
+
+    async def must_not_run() -> NavigationResponse[str]:
+        nonlocal call_count
+        call_count += 1
+        return NavigationResponse(value="unexpected", evidence=ResponseEvidence())
+
+    await session.run_authenticated(open_page)
+    page_context = backend.contexts[0]
+    page_context.close_failures_remaining = 2
+    backend.force_close_error = RuntimeError(f"{sentinel}: 强制关闭失败")
+
+    try:
+        repository = ResearchRepository(connection)
+        trigger = repository.create_or_reuse_job(
+            ResearchRequest(original_keyword=f"风险交接-{expected_kind.value}"),
+            now=now,
+        ).job
+        active = repository.compare_and_set_job_state(
+            trigger.job_id,
+            expected_state=TaskState.QUEUED,
+            expected_revision=trigger.revision,
+            target_state=TaskState.COLLECTING_SEARCH,
+            now=now,
+        )
+        queued = repository.create_or_reuse_job(
+            ResearchRequest(original_keyword=f"后续零外呼-{expected_kind.value}"),
+            now=now,
+        ).job
+        navigator = GuardedPlatformNavigator(SafetyRepository(connection))
+
+        async def collect_risk() -> NavigationResponse[str]:
+            return await session.run_authenticated(
+                risky_operation,
+                discard_when=lambda response: response.evidence == evidence,
+            )
+
+        with pytest.raises(expected_error) as pause_error:
+            await navigator.execute(
+                job_id=active.job_id,
+                expected_job_revision=active.revision,
+                kind=NavigationKind.SEARCH,
+                operation_key=f"risk-handoff-{expected_kind.value}",
+                operation=collect_risk,
+                now=now,
+            )
+
+        assert sentinel not in str(pause_error.value)
+        assert backend.force_close_calls == 1
+        assert call_count == 1
+        snapshot = SafetyRepository(connection).get_pause_snapshot()
+        assert snapshot.risk_paused is (expected_state is TaskState.PAUSED_RISK)
+        assert snapshot.login_paused is (expected_state is TaskState.PAUSED_LOGIN)
+        event = connection.execute("SELECT event_kind, safe_details_json FROM risk_event").fetchone()
+        assert event is not None
+        assert str(event["event_kind"]) == expected_kind.value
+        assert sentinel not in str(event["safe_details_json"])
+        paused_trigger = repository.get_job(active.job_id)
+        assert paused_trigger is not None and paused_trigger.state is expected_state
+
+        with pytest.raises(expected_error):
+            await navigator.execute(
+                job_id=queued.job_id,
+                expected_job_revision=queued.revision,
+                kind=NavigationKind.DETAIL,
+                operation_key=f"same-process-zero-call-{expected_kind.value}",
+                operation=must_not_run,
+                now=now,
+            )
+        assert call_count == 1
+    finally:
+        connection.close()
+
+    reopened = initialize_database(database_path)
+    try:
+        with pytest.raises(expected_error):
+            await GuardedPlatformNavigator(SafetyRepository(reopened)).execute(
+                job_id=queued.job_id,
+                expected_job_revision=queued.revision,
+                kind=NavigationKind.DETAIL,
+                operation_key=f"restart-zero-call-{expected_kind.value}",
+                operation=must_not_run,
+                now=now,
+            )
+        assert call_count == 1
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_risk_force_close_finishes_and_persists_pause_before_cancel_propagates(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+    connection = initialize_database(tmp_path / "risk-force-close-cancel.sqlite3")
+    now = datetime(2026, 7, 12, 1, 20, tzinfo=UTC)
+    backend.force_close_started = asyncio.Event()
+    backend.force_close_release = asyncio.Event()
+
+    async def open_page(_page: Page) -> None:
+        return None
+
+    async def return_risk(_page: Page) -> NavigationResponse[None]:
+        return NavigationResponse(value=None, evidence=ResponseEvidence(http_status=429))
+
+    await session.run_authenticated(open_page)
+    page_context = backend.contexts[0]
+    page_context.close_failures_remaining = 2
+
+    try:
+        repository = ResearchRepository(connection)
+        created = repository.create_or_reuse_job(
+            ResearchRequest(original_keyword="风险强制关闭取消传播"),
+            now=now,
+        ).job
+        active = repository.compare_and_set_job_state(
+            created.job_id,
+            expected_state=TaskState.QUEUED,
+            expected_revision=created.revision,
+            target_state=TaskState.COLLECTING_SEARCH,
+            now=now,
+        )
+
+        async def collect_risk() -> NavigationResponse[None]:
+            return await session.run_authenticated(
+                return_risk,
+                discard_when=lambda response: response.evidence.http_status == 429,
+            )
+
+        navigation_task = asyncio.create_task(
+            GuardedPlatformNavigator(SafetyRepository(connection)).execute(
+                job_id=active.job_id,
+                expected_job_revision=active.revision,
+                kind=NavigationKind.SEARCH,
+                operation_key="risk-force-close-cancel",
+                operation=collect_risk,
+                now=now,
+            )
+        )
+        await backend.force_close_started.wait()
+        navigation_task.cancel()
+        await asyncio.sleep(0)
+
+        assert navigation_task.done() is False
+        assert backend.contexts[0].closed is False
+        backend.force_close_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await navigation_task
+
+        assert backend.contexts[0].closed is True
+        assert backend.force_close_calls == 1
+        snapshot = SafetyRepository(connection).get_pause_snapshot()
+        assert snapshot.risk_paused is True
+        assert snapshot.risk_reason == RiskKind.HTTP_429.value
+        assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
+    finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+async def test_risk_force_close_timeout_pauses_promptly_and_background_error_is_consumed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(session_module, "FORCE_CLOSE_TIMEOUT_SECONDS", 0.01)
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+    connection = initialize_database(tmp_path / "risk-force-close-timeout.sqlite3")
+    now = datetime(2026, 7, 12, 1, 25, tzinfo=UTC)
+    backend.force_close_started = asyncio.Event()
+    backend.force_close_release = asyncio.Event()
+    backend.force_close_finished = asyncio.Event()
+    sentinel = "UNIQUE_BACKGROUND_FORCE_CLOSE_ERROR"
+    backend.force_close_error = RuntimeError(sentinel)
+    operation_calls = 0
+
+    async def open_page(_page: Page) -> None:
+        return None
+
+    async def return_risk(_page: Page) -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence(http_status=429))
+
+    async def must_not_run() -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    await session.run_authenticated(open_page)
+    backend.contexts[0].close_failures_remaining = 2
+    loop = asyncio.get_running_loop()
+    unhandled_contexts: list[dict[str, object]] = []
+    previous_exception_handler = loop.get_exception_handler()
+
+    def record_unhandled(_loop: asyncio.AbstractEventLoop, context: dict[str, object]) -> None:
+        unhandled_contexts.append(context)
+
+    loop.set_exception_handler(record_unhandled)
+    try:
+        repository = ResearchRepository(connection)
+        created = repository.create_or_reuse_job(
+            ResearchRequest(original_keyword="风险强制关闭超时"),
+            now=now,
+        ).job
+        active = repository.compare_and_set_job_state(
+            created.job_id,
+            expected_state=TaskState.QUEUED,
+            expected_revision=created.revision,
+            target_state=TaskState.COLLECTING_SEARCH,
+            now=now,
+        )
+        queued = repository.create_or_reuse_job(
+            ResearchRequest(original_keyword="风险超时后零外呼"),
+            now=now,
+        ).job
+        navigator = GuardedPlatformNavigator(SafetyRepository(connection))
+
+        async def collect_risk() -> NavigationResponse[None]:
+            return await session.run_authenticated(
+                return_risk,
+                discard_when=lambda response: response.evidence.http_status == 429,
+            )
+
+        started_at = loop.time()
+        with pytest.raises(RiskPausedError):
+            await navigator.execute(
+                job_id=active.job_id,
+                expected_job_revision=active.revision,
+                kind=NavigationKind.SEARCH,
+                operation_key="risk-force-close-timeout",
+                operation=collect_risk,
+                now=now,
+            )
+        elapsed = loop.time() - started_at
+
+        assert elapsed < 0.5
+        assert backend.force_close_started.is_set()
+        assert backend.force_close_finished.is_set() is False
+        assert operation_calls == 1
+        snapshot = SafetyRepository(connection).get_pause_snapshot()
+        assert snapshot.risk_paused is True
+        assert snapshot.risk_reason == RiskKind.HTTP_429.value
+
+        with pytest.raises(RiskPausedError):
+            await navigator.execute(
+                job_id=queued.job_id,
+                expected_job_revision=queued.revision,
+                kind=NavigationKind.DETAIL,
+                operation_key="risk-force-close-timeout-followup",
+                operation=must_not_run,
+                now=now,
+            )
+        assert operation_calls == 1
+
+        backend.force_close_release.set()
+        await asyncio.wait_for(backend.force_close_finished.wait(), timeout=0.5)
+        await asyncio.sleep(0)
+        assert unhandled_contexts == []
+    finally:
+        backend.force_close_release.set()
+        if backend.force_close_started.is_set() and not backend.force_close_finished.is_set():
+            await asyncio.wait_for(backend.force_close_finished.wait(), timeout=0.5)
+            await asyncio.sleep(0)
+        loop.set_exception_handler(previous_exception_handler)
         connection.close()
 
 
@@ -1127,7 +1657,8 @@ async def test_authenticated_page_session_poisoned_when_operation_and_close_both
         await session.run_authenticated(fail_operation)
 
     assert context.exit_calls == 2
-    assert context.closed is False
+    assert context.closed is True
+    assert backend.force_close_calls == 1
     with pytest.raises(BrowserSessionError, match="已经关闭"):
         await session.run_authenticated(fail_operation)
     assert operation_calls == 1

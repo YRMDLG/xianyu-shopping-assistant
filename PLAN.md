@@ -3,7 +3,7 @@
 > 生成时间: 2026-07-11 03:30
 > 需求来源: 用户确认的“接近全量采集 + Codex MCP/Skill 推荐”方案
 > 项目路径: `F:\MyCode\xianyu-ai-monitor`
-> 整体状态: 已完成
+> 整体状态: 进行中
 > 技术栈: Python 3.12.10, Playwright, MCP Python SDK, SQLite, Pydantic, Pillow, pytest, Ruff, Pyright, PowerShell 5.1
 
 ## 固定范围与执行协议
@@ -586,3 +586,37 @@
 | 正式 Codex Gate | 第一个正式任务退出码 0，耗时 449.5 秒，thread `019f6535-7ba4-7630-a78c-4ffb6f76882f`；第二个原样重放任务退出码 0，耗时 277.3 秒，thread `019f653e-48cd-7c23-95dd-096a77f7406b`。两者均隐式读取唯一缓存版本 `0.1.0+codex.20260715081936` 的 Skill，并只调用状态、进度、终态报告和绑定 revision `1084` 的缓存详情；禁止工具集合为空，输出符合 Schema。两次答案均只把 `partial` 当前账号缓存作为有限覆盖并给出 3 个有条件建议；模型元数据缺失仅产生 CLI fallback 警告，不是插件工具错误，未改变业务状态。 |
 | 零导航证明 | T0、T1、T2 的 `job_digest=56642079...`、`target_dataset_digest=acc78a1f...`、`budget_digest=c1bc1485...`、`risk_digest=f44c6d88...`、`risk_event_digest=4de5449d...`、`platform_gate_digest=4355df02...`、`image_files_digest=f967b489...` 逐字段相等；三次导航均为 search/detail/seller/total=`21/317/10/348`，所以两个新任务的平台导航增量分别为 0。 |
 | 完成时间 | 2026-07-15 18:29:29 +08:00 |
+
+## Phase 5: GitHub 发布与持续验证 [进行中]
+
+> 状态: 进行中
+> 说明: 修复公开仓库使用体验，完成独立代码审查和全量发布 Gate，再以公开仓库形式上传 GitHub
+
+### Action 5.1: 完成公开发布审计并形成发布候选 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.17 |
+| 描述 | 三路独立只读审查覆盖核心 SQLite/采集/风险状态机、MCP/Skill/安装生命周期和 GitHub 发布就绪度；修复所有 P1/P2 及确定的公开使用问题。README 不再写死本机路径，项目元数据声明仓库与文档地址；新增 Windows CI，使用哈希锁依赖执行离线全量测试、Ruff、Pyright、构建和生成契约检查；新增 GitHub 安全报告入口。修复风险页面清理失败时风险证据丢失、取消覆盖持久暂停、状态筛选任务分页漂移及读快照竞态、CI 前序退出码被覆盖、已撤回构建依赖和无 Git 源码包误收运行态目录。发布前扫描当前发布集合与完整 Git 历史中的凭据和运行态文件且只报告命中文件名，不提交数据库、DPAPI 登录态、日志、图片、导出、SBOM 或构建产物。本 Action 只在完整本地 Gate 通过后形成发布候选提交。 |
+| 涉及文件 | `PLAN.md`、`README.md`、`pyproject.toml`、`requirements.lock`、`.github/workflows/ci.yml`、`SECURITY.md`、插件 manifest、风险/会话/仓储实现及对应测试 |
+| 验证命令 | `$env:PYTHONUTF8='1'; .runtime\python.exe scripts\generate_tool_manifest.py --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\unit tests\integration tests\contract tests\e2e --basetemp .test-tmp\action-5.1-full -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pip check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py plugin\xianyu-shopping-assistant; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe C:\Users\YRMDLG\.codex\skills\.system\skill-creator\scripts\quick_validate.py plugin\xianyu-shopping-assistant\skills\xianyu-buying-assistant; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -CheckOnly; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git diff --check`；再生成并验证忽略提交的 CycloneDX 1.6 SBOM，执行当前树/完整 Git 历史敏感扫描、Git 完整性/大文件/运行态检查和 `doctor.ps1`；全部通过后用 `git-commit` 创建发布候选提交。 |
+| 验证预期 | 全部独立审查无未修复 P1/P2；全量测试、格式、类型、构建、依赖、插件/Skill、安装只读检查、SBOM、数据库诊断和敏感扫描全部通过。仓库中无凭据或运行态文件；发布候选提交成功且提交后 Git 工作区干净。不声称数学意义上的零缺陷，只声明在既定边界、测试矩阵与实机证据内没有已知阻断缺陷。 |
+| 重试次数 | 1/10 |
+| 第 1 次验证 | 初始完整 Gate 为 `1256 passed`，Ruff、58 文件格式、Pyright、构建、依赖、插件/Skill 与安装只读检查均通过；独立只读复审随后发现 Windows CI 把 Ruff lint/format 放在同一 PowerShell step，前序失败可能被后序成功退出码覆盖，故本轮不作为发布通过。复审同时指出 `list_jobs` 仓储方法本身未绑定状态摘要、总数和页面行的同一读快照；生产 MCP 虽已有外层快照，仍一并修复仓储边界并补双连接竞态回归。 |
+| 最终验证 | CI 拆为两个独立 step；`list_jobs` 在无外部事务时自行使用 deferred 读事务，已有事务时只借用调用方快照。双连接定向回归与 MCP 集成为 `120 passed`，独立复核未发现新增 P1/P2/P3。最终完整 Gate 为 `1257 passed`（455.27 秒），Ruff 全规则、58 文件格式、全项目 Pyright `0 errors, 0 warnings`、sdist/wheel、`pip check`、官方插件/Skill 校验和 `install.ps1 -CheckOnly` 全部通过。 |
+| 发布卫生 | 实际发布集合 86 个文件，当前集合和 37 个可达提交的高置信凭据命中、运行态/敏感路径均为 0；`git fsck --full --strict` 无损坏，仅有 1 个不会推送的 dangling blob，可达 Git blob 大于 5 MiB 为 0。CycloneDX 1.6 SBOM 为 81 个组件、82 个依赖节点、17 个根直接依赖，SHA-256 `B99748275EBFA16EF9FA055BD181BBBD9D2CD883515F4F2BB0ED183D069AF3B1`，位于忽略目录。精确收敛插件 companion 后，SQLite `wal_checkpoint(TRUNCATE)=(0,0,0)`、`quick_check=ok`、外键错误 0，doctor 显示风险/登录未暂停且全部未结操作为 0；WAL/SHM 均不存在。 |
+| 公开记录 | `PLAN.md`、`PLAN_REVIEW.md` 与上游基线保留本机项目路径、真实验收任务/商品 ID 等开发审计记录；这些不是凭据，但公开后会长期可见。依据用户要求保留计划与审阅历史，本次不重写 Git 历史。 |
+| 完成时间 | 2026-07-15 23:55:27 +08:00 |
+
+### Action 5.2: 创建公开 GitHub 仓库并验证远端 CI [待办]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 待办 |
+| 依赖 | Action 5.1 |
+| 描述 | 创建公开仓库 `YRMDLG/xianyu-shopping-assistant`，添加 `origin` 并推送 `main`；设置中文描述和主题，启用 GitHub 私密漏洞报告以兑现 `SECURITY.md`，核对远端默认分支与提交 SHA，并等待 Windows CI 成功。远端只接收 Git 已跟踪内容，不创建 release 或 tag。 |
+| 涉及文件 | `PLAN.md`；GitHub 仓库设置与 `origin` 远端 |
+| 验证命令 | `gh repo create YRMDLG/xianyu-shopping-assistant --public --source . --remote origin`；`git push -u origin main`；`gh api --method PUT repos/YRMDLG/xianyu-shopping-assistant/private-vulnerability-reporting`；`gh repo edit` 设置描述和 topics；用 `gh repo view`、`gh api` 与 `git rev-parse HEAD` 核对公开性、默认分支、漏洞报告状态及远端 SHA；保存精确 `HEAD`，用 `gh run list -w ci.yml -b main -c $sha -e push` 取得对应 `databaseId`，再用 `gh run watch $runId --exit-status` 等待该提交的 CI 成功。PLAN 收尾提交推送后按新 `HEAD` 再执行一次同样检查。 |
+| 验证预期 | 仓库公开可读、默认分支为 `main`，私密漏洞报告已启用，远端 `main` SHA 等于本地 HEAD，CI 结论为 `success`；记录结果后提交并推送 PLAN 收尾，最终远端 SHA 与本地一致且工作区干净。 |
+| 重试次数 | 0/10 |

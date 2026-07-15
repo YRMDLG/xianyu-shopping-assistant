@@ -19,8 +19,10 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playwright.async_api import (
+    Browser,
     BrowserContext,
     Page,
+    Playwright,
     Response,
     StorageState,
     async_playwright,
@@ -45,9 +47,12 @@ from xianyu_shopping_assistant.safety import (
     NavigationResponse,
     PlatformCallBusyError,
     ResponseEvidence,
+    RiskHandoffError,
+    RiskSignal,
     SafePlatformOperationError,
     SafetyRepository,
     WorkerFenceIdentity,
+    classify_risk,
 )
 
 GOOFISH_HOME_URL: Final = "https://www.goofish.com"
@@ -55,6 +60,7 @@ LOGIN_TIMEOUT_SECONDS: Final = 180
 LOGIN_POLL_SECONDS: Final = 1.0
 LOGIN_RISK_POLL_SECONDS: Final = 0.25
 LOGIN_PAGE_READY_TIMEOUT_MS: Final = 15_000
+FORCE_CLOSE_TIMEOUT_SECONDS: Final = 15.0
 
 _LOGIN_IFRAME_SELECTOR: Final = "#alibaba-login-box"
 _QR_CANVAS_SELECTOR: Final = ".qrcode-login canvas"
@@ -552,6 +558,52 @@ class BrowserBackend(Protocol):
 
     def open_page(self, state: StorageStateModel) -> AbstractAsyncContextManager[Page]: ...
 
+    async def force_close(self) -> None:
+        """强制终止后端仍持有的全部专用浏览器运行时。"""
+        ...
+
+
+def _navigation_risk_signal(value: object) -> RiskSignal | None:
+    if type(value) is not NavigationResponse:
+        return None
+    response = cast(NavigationResponse[object], value)
+    return classify_risk(response.evidence)
+
+
+def _consume_force_close_result(task: asyncio.Task[None]) -> None:
+    with suppress(BaseException):
+        task.result()
+
+
+async def _force_close_backend(backend: BrowserBackend) -> asyncio.CancelledError | None:
+    """屏蔽调用方取消直到强制清理完成，并将取消留给上层传播。"""
+    force_close_task = asyncio.create_task(backend.force_close())
+    cancelled: asyncio.CancelledError | None = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + FORCE_CLOSE_TIMEOUT_SECONDS
+    while not force_close_task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            force_close_task.add_done_callback(_consume_force_close_result)
+            raise BrowserSessionError("强制终止专用系统 Chrome 超时，当前运行时必须停止。")
+        try:
+            async with asyncio.timeout(remaining):
+                await asyncio.shield(force_close_task)
+        except asyncio.CancelledError as error:
+            if cancelled is None:
+                cancelled = error
+        except TimeoutError:
+            if not force_close_task.done():
+                force_close_task.add_done_callback(_consume_force_close_result)
+                raise BrowserSessionError("强制终止专用系统 Chrome 超时，当前运行时必须停止。") from None
+        except BaseException:
+            break
+    try:
+        force_close_task.result()
+    except BaseException:
+        raise BrowserSessionError("无法强制终止专用系统 Chrome，当前运行时必须停止。") from None
+    return cancelled
+
 
 class LoginSafetyNavigator(Protocol):
     """扫码登录所需的持久单飞和风险编排契约。"""
@@ -679,6 +731,12 @@ async def _cancel_monitor_task(task: asyncio.Task[object] | None) -> None:
     await asyncio.gather(task, return_exceptions=True)
 
 
+@dataclass(frozen=True, slots=True)
+class _ActiveBrowserRuntime:
+    playwright: Playwright
+    browser: Browser
+
+
 class PlaywrightChromeBackend:
     """以固定安全参数启动系统 Chrome 的非持久专用上下文。"""
 
@@ -689,12 +747,38 @@ class PlaywrightChromeBackend:
     ) -> None:
         self._login_probe = login_probe
         self._challenge_probe = challenge_probe
+        self._active_runtimes: dict[int, _ActiveBrowserRuntime] = {}
+
+    async def force_close(self) -> None:
+        """停止仍存活的 Playwright 运行时，确保风险页面不会继续自行联网。"""
+        failed = False
+        for runtime_id, runtime in tuple(self._active_runtimes.items()):
+            if runtime.browser.is_connected():
+                try:
+                    await runtime.playwright.stop()
+                except BaseException:
+                    failed = True
+            if runtime.browser.is_connected():
+                failed = True
+            else:
+                self._active_runtimes.pop(runtime_id, None)
+        if failed or self._active_runtimes:
+            raise BrowserSessionError("无法强制终止专用系统 Chrome，当前运行时必须停止。")
 
     async def capture_login_state(
         self,
         timeout_seconds: int,
     ) -> NavigationResponse[StorageStateModel | None]:
         """在空上下文中等待扫码，并只从内存取得 storage_state。"""
+        detected_signal: RiskSignal | None = None
+
+        def risk_response(evidence: ResponseEvidence) -> NavigationResponse[StorageStateModel | None]:
+            nonlocal detected_signal
+            detected_signal = classify_risk(evidence)
+            if detected_signal is None:
+                raise BrowserSessionError("登录风险证据无法分类，当前运行时必须停止。")
+            return NavigationResponse(value=None, evidence=evidence)
+
         try:
             async with self._open_context(state=None) as context:
                 page = await context.new_page()
@@ -709,17 +793,14 @@ class PlaywrightChromeBackend:
                     )
                     target_status = None if target_response is None else target_response.status
                     if target_status in {403, 429}:
-                        return NavigationResponse(
-                            value=None,
-                            evidence=ResponseEvidence(http_status=target_status),
-                        )
+                        return risk_response(ResponseEvidence(http_status=target_status))
                     initial_risk = await _current_login_risk(
                         page,
                         response_tracker,
                         self._challenge_probe,
                     )
                     if initial_risk is not None:
-                        return NavigationResponse(value=None, evidence=initial_risk)
+                        return risk_response(initial_risk)
 
                     login_task = asyncio.create_task(self._login_probe(page, timeout_seconds))
                     risk_task = asyncio.create_task(
@@ -734,7 +815,7 @@ class PlaywrightChromeBackend:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if risk_task in done:
-                        return NavigationResponse(value=None, evidence=risk_task.result())
+                        return risk_response(risk_task.result())
                     if not login_task.result():
                         final_risk = await _current_login_risk(
                             page,
@@ -742,7 +823,7 @@ class PlaywrightChromeBackend:
                             self._challenge_probe,
                         )
                         if final_risk is not None:
-                            return NavigationResponse(value=None, evidence=final_risk)
+                            return risk_response(final_risk)
                         raise LoginTimeoutError("扫码登录超时，原有加密登录态保持不变。")
 
                     final_risk = await _current_login_risk(
@@ -751,7 +832,7 @@ class PlaywrightChromeBackend:
                         self._challenge_probe,
                     )
                     if final_risk is not None:
-                        return NavigationResponse(value=None, evidence=final_risk)
+                        return risk_response(final_risk)
                     raw_state = await context.storage_state(indexed_db=False)
                     state = StorageStateModel.from_mapping(cast(Mapping[str, object], raw_state))
                     final_risk = await _current_login_risk(
@@ -760,7 +841,7 @@ class PlaywrightChromeBackend:
                         self._challenge_probe,
                     )
                     if final_risk is not None:
-                        return NavigationResponse(value=None, evidence=final_risk)
+                        return risk_response(final_risk)
                     if not _storage_state_has_required_markers(state):
                         raise LoginPageError("浏览器未形成完整登录态，原有状态未被覆盖。")
                     return NavigationResponse(
@@ -771,10 +852,27 @@ class PlaywrightChromeBackend:
                     await _cancel_monitor_task(login_task)
                     await _cancel_monitor_task(risk_task)
                     page.remove_listener("response", response_tracker.observe)
-        except SessionError:
+        except BaseException as error:
+            if detected_signal is not None:
+                current_task = asyncio.current_task()
+                cancelled = isinstance(error, asyncio.CancelledError) or bool(
+                    current_task is not None and current_task.cancelling()
+                )
+                try:
+                    force_cancelled = await _force_close_backend(self)
+                except BrowserSessionError:
+                    force_cancelled = None
+                if force_cancelled is not None:
+                    cancelled = True
+                current_task = asyncio.current_task()
+                if current_task is not None and current_task.cancelling():
+                    cancelled = True
+                raise RiskHandoffError(detected_signal, cancelled=cancelled) from None
+            if isinstance(error, (SessionError, asyncio.CancelledError)):
+                raise
+            if isinstance(error, PlaywrightError):
+                raise BrowserSessionError("无法启动或控制系统 Chrome，请运行本地诊断。") from None
             raise
-        except PlaywrightError:
-            raise BrowserSessionError("无法启动或控制系统 Chrome，请运行本地诊断。") from None
 
     @asynccontextmanager
     async def open_page(self, state: StorageStateModel) -> AsyncGenerator[Page, None]:
@@ -791,6 +889,11 @@ class PlaywrightChromeBackend:
     async def _open_context(self, state: StorageStateModel | None) -> AsyncGenerator[BrowserContext, None]:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(channel="chrome", headless=False)
+            runtime_id = id(browser)
+            self._active_runtimes[runtime_id] = _ActiveBrowserRuntime(
+                playwright=playwright,
+                browser=browser,
+            )
             context: BrowserContext | None = None
             try:
                 if state is None:
@@ -804,6 +907,7 @@ class PlaywrightChromeBackend:
                         await context.close()
                 finally:
                     await browser.close()
+                    self._active_runtimes.pop(runtime_id, None)
 
 
 class AuthenticatedPageSession:
@@ -847,8 +951,20 @@ class AuthenticatedPageSession:
             try:
                 result = await operation(self._page)
                 if discard_when is not None and discard_when(result):
-                    await self._discard_page()
+                    try:
+                        await self._discard_page()
+                    except (BrowserSessionError, asyncio.CancelledError) as error:
+                        signal = _navigation_risk_signal(result)
+                        if signal is None:
+                            raise
+                        current_task = asyncio.current_task()
+                        cancelled = isinstance(error, asyncio.CancelledError) or bool(
+                            current_task is not None and current_task.cancelling()
+                        )
+                        raise RiskHandoffError(signal, cancelled=cancelled) from None
                 return result
+            except RiskHandoffError:
+                raise
             except PlaywrightError:
                 await self._discard_page()
                 raise BrowserSessionError("无法控制专用系统 Chrome 页面，请运行本地诊断。") from None
@@ -865,7 +981,7 @@ class AuthenticatedPageSession:
             self._closed = True
             self._poisoned = False
 
-    async def _close_page(self) -> None:
+    async def _close_page(self, *, clear_on_success: bool = True) -> None:
         context = self._page_context
         if context is not None:
             try:
@@ -877,13 +993,13 @@ class AuthenticatedPageSession:
                     with suppress(Exception, asyncio.CancelledError):
                         await cast(Callable[[], Awaitable[None]], close_page)()
                 raise
-            if self._page_context is context:
+            if clear_on_success and self._page_context is context:
                 self._page_context = None
                 self._page = None
                 self._state_digest = None
 
-    async def _close_page_protected(self) -> None:
-        close_task = asyncio.create_task(self._close_page())
+    async def _close_page_protected(self, *, clear_on_success: bool = True) -> None:
+        close_task = asyncio.create_task(self._close_page(clear_on_success=clear_on_success))
         try:
             await asyncio.shield(close_task)
         except asyncio.CancelledError:
@@ -891,15 +1007,37 @@ class AuthenticatedPageSession:
             raise
 
     async def _discard_page(self) -> None:
+        close_failed = False
+        close_cancelled: asyncio.CancelledError | None = None
         for _attempt in range(2):
             try:
-                await self._close_page_protected()
-            except (Exception, asyncio.CancelledError):
-                if self._page_context is None:
-                    return
+                await self._close_page_protected(clear_on_success=not close_failed)
+            except asyncio.CancelledError as error:
+                close_cancelled = error
+                if self._page_context is not None:
+                    close_failed = True
+                    continue
+                break
+            except Exception:
+                close_failed = True
                 continue
-            return
-        self._poisoned = True
+            break
+
+        force_cancelled: asyncio.CancelledError | None = None
+        if close_failed or self._page_context is not None:
+            self._poisoned = True
+            force_cancelled = await _force_close_backend(self._backend)
+            self._page_context = None
+            self._page = None
+            self._state_digest = None
+
+        if close_cancelled is not None:
+            raise close_cancelled
+        if force_cancelled is not None:
+            raise force_cancelled
+        current_task = asyncio.current_task()
+        if current_task is not None and current_task.cancelling():
+            raise asyncio.CancelledError
 
 
 class ChromeLoginSession:

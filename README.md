@@ -1,6 +1,6 @@
 # 闲鱼 Codex 全量选品助手
 
-`xianyu-shopping-assistant` 是一个仅供个人使用的 Codex 插件。你可以在一次 Codex 对话中描述想买的二手商品，插件会通过专用的可见 Chrome 只读采集当前账号可发现的闲鱼网页结果；优先详情形成有界缓存样本后可先给暂定条件建议并继续长尾，最终再由 Codex 逐页比较完整紧凑候选、维护最多 20 项滚动短名单，并给出最多 3 个正式购买建议。
+`xianyu-shopping-assistant` 是一个默认面向个人只读场景设计的 Codex 插件。你可以在一次 Codex 对话中描述想买的二手商品，插件会通过专用的可见 Chrome 只读采集当前账号可发现的闲鱼网页结果；优先详情形成有界缓存样本后可先给暂定条件建议并继续长尾，最终再由 Codex 逐页比较完整紧凑候选、维护最多 20 项滚动短名单，并给出最多 3 个正式购买建议。
 
 这里的“全量”不是闲鱼平台数据库全量，而是当前账号在采集时能够连续翻到、且没有触发结构错误或安全停止的全部网页结果。采集频率保守，但仍不能保证账号零风险。详细边界见 [安全与覆盖边界](docs/SAFETY.md)。
 
@@ -9,6 +9,7 @@
 - Windows x64；项目面向 Windows 10、Windows PowerShell 5.1 和当前 Windows 用户的 DPAPI。
 - 已安装 Codex CLI，且 `codex --version` 可在 PowerShell 中正常执行。
 - 已安装正式版 Google Chrome。插件不会读取日常 Chrome Profile。
+- 从 GitHub 获取源码时需要 Git；也可以下载仓库源码压缩包后在解压目录中执行安装。
 - 安装时可访问 Python 官方下载地址和 Python 包源；使用时可访问闲鱼网页版。
 - 当前用户可写入 `%LOCALAPPDATA%` 和 `%USERPROFILE%`。
 
@@ -16,10 +17,11 @@
 
 ## 安装
 
-在项目根目录打开 PowerShell。先执行只读检查，再正式安装：
+克隆仓库并进入项目根目录。先执行只读检查，再正式安装：
 
 ```powershell
-Set-Location F:\MyCode\xianyu-ai-monitor
+git clone https://github.com/YRMDLG/xianyu-shopping-assistant.git
+Set-Location .\xianyu-shopping-assistant
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CheckOnly
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
@@ -114,7 +116,6 @@ codex plugin list --json
 默认诊断是只读操作。先关闭所有正在使用本插件的 Codex 任务，再运行：
 
 ```powershell
-Set-Location F:\MyCode\xianyu-ai-monitor
 powershell -NoProfile -ExecutionPolicy Bypass -File .\doctor.ps1
 ```
 
@@ -133,7 +134,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\doctor.ps1 -ResumeRisk -Co
 关闭所有使用本插件的 Codex 任务，在新版源码根目录先检查再更新：
 
 ```powershell
-Set-Location F:\MyCode\xianyu-ai-monitor
 powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -CheckOnly
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1
@@ -147,7 +147,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 关闭使用本插件的 Codex 任务。普通卸载移除 Codex 插件、插件副本和运行代码，但保留本地研究数据，便于以后重新安装复用：
 
 ```powershell
-Set-Location F:\MyCode\xianyu-ai-monitor
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
@@ -166,7 +165,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -PurgeData -
 准备项目隔离开发环境：
 
 ```powershell
-Set-Location F:\MyCode\xianyu-ai-monitor
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-dev.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-dev.ps1 -Check
 ```
@@ -199,10 +197,10 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 git diff --check
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$tracked = @(git ls-files)
+$releaseFiles = @(git ls-files --cached --others --exclude-standard)
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $forbiddenRuntimeFiles = @(
-    $tracked | Where-Object {
+    $releaseFiles | Where-Object {
         $_ -match '(^|/)(data|logs|exports|images|state|\.runtime)(/|$)' -or
         $_ -match '\.(dpapi|sqlite3?|db(?:-shm|-wal)?|log)$' -or
         $_ -match '(^|/)storage_state.*\.json$' -or
@@ -210,22 +208,53 @@ $forbiddenRuntimeFiles = @(
     }
 )
 if ($forbiddenRuntimeFiles.Count -ne 0) {
-    throw "发现被 Git 跟踪的运行态或敏感文件：$($forbiddenRuntimeFiles -join ', ')"
+    throw "发布集合包含运行态或敏感文件：$($forbiddenRuntimeFiles -join ', ')"
 }
 
 $secretPattern = @(
     'AKIA' + '[0-9A-Z]{16}',
     'gh[pousr]_' + '[A-Za-z0-9]{36,}',
+    'github_' + 'pat_[A-Za-z0-9_]{20,}',
     'sk-proj-' + '[A-Za-z0-9_-]{40,}',
     'sk-' + '[A-Za-z0-9]{20,}',
-    '-----BEGIN ' + '(?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+    '-----BEGIN ' + '(RSA |EC |OPENSSH )?PRIVATE KEY-----'
 ) -join '|'
-$secretHits = @(rg -n --hidden -g '!.git/**' -g '!.runtime/**' -g '!dist/**' -g '!sbom/**' $secretPattern .)
+$secretFiles = @(& rg -l -a -e $secretPattern -- @releaseFiles)
 $secretScanExit = $LASTEXITCODE
 if ($secretScanExit -gt 1) { exit $secretScanExit }
-if ($secretHits.Count -ne 0) {
-    $secretHits
-    throw '敏感信息扫描发现疑似凭据。'
+if ($secretFiles.Count -ne 0) {
+    throw "发布集合发现疑似凭据，命中文件：$($secretFiles -join ', ')"
+}
+
+$historySecretFiles = @()
+$commits = @(git rev-list --all)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+foreach ($commit in $commits) {
+    $matches = @(& git grep -a -l -E $secretPattern $commit --)
+    $historyScanExit = $LASTEXITCODE
+    if ($historyScanExit -gt 1) { exit $historyScanExit }
+    $historySecretFiles += $matches
+}
+$historySecretFiles = @($historySecretFiles | Sort-Object -Unique)
+if ($historySecretFiles.Count -ne 0) {
+    throw "可达 Git 历史发现疑似凭据，命中文件：$($historySecretFiles -join ', ')"
+}
+
+$historyRuntimeFiles = @(
+    git log --all --name-only --format= |
+        Where-Object {
+            $_ -and (
+                $_ -match '(^|/)(data|logs|exports|images|state|\.runtime)(/|$)' -or
+                $_ -match '\.(dpapi|sqlite3?|db(?:-shm|-wal)?|log)$' -or
+                $_ -match '(^|/)storage_state.*\.json$' -or
+                ($_ -match '(^|/)\.env(?:\.|$)' -and $_ -notmatch '\.env\.example$')
+            )
+        } |
+        Sort-Object -Unique
+)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($historyRuntimeFiles.Count -ne 0) {
+    throw "可达 Git 历史包含运行态或敏感路径：$($historyRuntimeFiles -join ', ')"
 }
 ```
 

@@ -1069,20 +1069,33 @@ class ResearchRepository:
         states: Sequence[TaskState] = (),
     ) -> Page[JobRecord]:
         """按创建时间和任务 ID 稳定倒序分页本地任务。"""
+        with self._read_transaction():
+            return self._list_jobs_snapshot(cursor=cursor, limit=limit, states=states)
+
+    def _list_jobs_snapshot(
+        self,
+        *,
+        cursor: str | None,
+        limit: int,
+        states: Sequence[TaskState],
+    ) -> Page[JobRecord]:
         _validate_limit(limit)
         state_values = tuple(sorted({state.value for state in states}))
         scope = f"jobs:{','.join(state_values) if state_values else 'all'}"
-        parameters: list[object] = []
-        where: list[str] = []
+        filter_parameters: list[object] = []
+        filter_where: list[str] = []
         if state_values:
-            where.append(f"state IN ({','.join('?' for _ in state_values)})")
-            parameters.extend(state_values)
+            filter_where.append(f"state IN ({','.join('?' for _ in state_values)})")
+            filter_parameters.extend(state_values)
+        expected_state_digest: str | None = None
+        created_at = ""
+        job_id = ""
+        total = 0
         if cursor is not None:
-            anchor_text, created_at, job_id, total_text = _decode_cursor(
-                cursor,
-                scope,
-                expected_parts=4,
-            )
+            parts = _decode_cursor(cursor, scope, expected_parts=5 if state_values else 4)
+            anchor_text, created_at, job_id, total_text = parts[:4]
+            if state_values:
+                expected_state_digest = parts[4]
             try:
                 anchor = int(anchor_text)
                 total = int(total_text)
@@ -1090,40 +1103,51 @@ class ResearchRepository:
                 raise RepositoryError("分页游标包含无效的任务锚点。") from None
             if anchor < 0 or total < 0:
                 raise RepositoryError("分页游标包含无效的任务锚点。")
-            where.append("rowid <= ?")
-            parameters.append(anchor)
-            where.append("(created_at < ? OR (created_at = ? AND job_id < ?))")
-            parameters.extend((created_at, created_at, job_id))
         else:
-            initial_where = f"WHERE {' AND '.join(where)}" if where else ""
-            initial_parameters = tuple(parameters)
+            initial_where = f"WHERE {' AND '.join(filter_where)}" if filter_where else ""
             anchor = int(
                 self._connection.execute(
                     f"SELECT COALESCE(max(rowid), 0) FROM research_job {initial_where}",
-                    initial_parameters,
+                    tuple(filter_parameters),
                 ).fetchone()[0]
             )
             if anchor == 0:
                 return Page(items=(), next_cursor=None, total=0)
-            where.append("rowid <= ?")
-            parameters.append(anchor)
-            anchored_where = f"WHERE {' AND '.join(where)}"
+
+        anchored_where = [*filter_where, "rowid <= ?"]
+        anchored_parameters = (*filter_parameters, anchor)
+        if state_values:
+            state_digest = _job_state_snapshot_digest(
+                self._connection,
+                where=anchored_where,
+                parameters=anchored_parameters,
+            )
+            if expected_state_digest is not None and expected_state_digest != state_digest:
+                raise RepositoryError("任务列表状态快照已变化，请从第一页重新读取。")
+        else:
+            state_digest = None
+        if cursor is None:
             total = int(
                 self._connection.execute(
-                    f"SELECT count(*) FROM research_job {anchored_where}",
-                    tuple(parameters),
+                    f"SELECT count(*) FROM research_job WHERE {' AND '.join(anchored_where)}",
+                    anchored_parameters,
                 ).fetchone()[0]
             )
-        where_sql = f"WHERE {' AND '.join(where)}"
+
+        page_where = list(anchored_where)
+        page_parameters: tuple[object, ...] = anchored_parameters
+        if cursor is not None:
+            page_where.append("(created_at < ? OR (created_at = ? AND job_id < ?))")
+            page_parameters = (*page_parameters, created_at, created_at, job_id)
         rows = list(
             self._connection.execute(
                 f"""
                 SELECT * FROM research_job
-                {where_sql}
+                WHERE {" AND ".join(page_where)}
                 ORDER BY created_at DESC, job_id DESC
                 LIMIT ?
                 """,
-                (*parameters, limit + 1),
+                (*page_parameters, limit + 1),
             )
         )
         has_more = len(rows) > limit
@@ -1131,13 +1155,15 @@ class ResearchRepository:
         next_cursor = None
         if has_more and visible:
             last = visible[-1]
-            next_cursor = _encode_cursor(
-                scope,
+            cursor_parts = (
                 str(anchor),
                 str(last["created_at"]),
                 str(last["job_id"]),
                 str(total),
             )
+            if state_digest is not None:
+                cursor_parts = (*cursor_parts, state_digest)
+            next_cursor = _encode_cursor(scope, *cursor_parts)
         return Page(items=tuple(_job_from_row(row) for row in visible), next_cursor=next_cursor, total=total)
 
     def list_candidates(
@@ -1625,6 +1651,25 @@ class ResearchRepository:
             self._connection.rollback()
             raise RepositoryError("本地数据库操作失败。") from None
         except Exception:
+            self._connection.rollback()
+            raise
+
+    @contextmanager
+    def _read_transaction(self) -> Generator[None, None, None]:
+        if self._connection.in_transaction:
+            yield
+            return
+        try:
+            self._connection.execute("BEGIN")
+            yield
+            self._connection.commit()
+        except RepositoryError:
+            self._connection.rollback()
+            raise
+        except sqlite3.Error:
+            self._connection.rollback()
+            raise RepositoryError("本地数据库读取失败。") from None
+        except BaseException:
             self._connection.rollback()
             raise
 
@@ -2314,6 +2359,27 @@ def _candidate_scan_from_row(row: sqlite3.Row) -> CandidateScanRecord:
 def _encode_cursor(scope: str, *parts: str) -> str:
     payload = json.dumps({"v": 1, "scope": scope, "parts": parts}, separators=(",", ":"))
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _job_state_snapshot_digest(
+    connection: sqlite3.Connection,
+    *,
+    where: Sequence[str],
+    parameters: Sequence[object],
+) -> str:
+    digest = sha256()
+    for row in connection.execute(
+        f"SELECT job_id, state FROM research_job WHERE {' AND '.join(where)} ORDER BY job_id",
+        tuple(parameters),
+    ):
+        payload = json.dumps(
+            (str(row["job_id"]), str(row["state"])),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        digest.update(payload)
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def _decode_cursor(cursor: str, expected_scope: str, *, expected_parts: int) -> tuple[str, ...]:

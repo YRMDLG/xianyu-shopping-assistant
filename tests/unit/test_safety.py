@@ -37,6 +37,7 @@ from xianyu_shopping_assistant.safety import (
     ReservationUsedError,
     ResponseEvidence,
     ResponseScope,
+    RiskHandoffError,
     RiskKind,
     RiskPausedError,
     RiskSignal,
@@ -2550,6 +2551,90 @@ async def test_login_target_risk_pauses_globally_without_consuming_navigation_bu
             now=now + timedelta(minutes=1),
         )
     assert operation_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "signal",
+    [
+        RiskSignal(kind=RiskKind.HTTP_403, http_status=403),
+        RiskSignal(kind=RiskKind.HTTP_429, http_status=429),
+        RiskSignal(kind=RiskKind.CHALLENGE, detector_id=DetectorId.BAXIA_DIALOG),
+    ],
+)
+async def test_login_risk_handoff_persists_pause_and_restart_makes_zero_calls(
+    safety_database: tuple[sqlite3.Connection, Path],
+    signal: RiskSignal,
+) -> None:
+    connection, database_path = safety_database
+    now = datetime(2026, 7, 11, 6, 5, tzinfo=UTC)
+    _create_active_job(connection, f"登录风险交接-{signal.kind.value}", now=now)
+    operation_calls = 0
+
+    async def interrupted_risk() -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        raise RiskHandoffError(signal)
+
+    with pytest.raises(RiskPausedError):
+        await GuardedLoginNavigator(SafetyRepository(connection)).execute(
+            operation_key=f"login-risk-handoff-{signal.kind.value}",
+            operation=interrupted_risk,
+            persist_success=lambda _value: None,
+            now=now,
+        )
+
+    assert operation_calls == 1
+    snapshot = SafetyRepository(connection).get_pause_snapshot()
+    assert snapshot.risk_paused is True
+    assert snapshot.risk_reason == signal.kind.value
+    event = connection.execute("SELECT event_kind, safe_details_json FROM risk_event").fetchone()
+    assert event is not None
+    assert str(event["event_kind"]) == signal.kind.value
+    assert "UNIQUE_LOGIN_BODY_COOKIE_AND_URL" not in str(event["safe_details_json"])
+
+    async def must_not_run() -> NavigationResponse[None]:
+        nonlocal operation_calls
+        operation_calls += 1
+        return NavigationResponse(value=None, evidence=ResponseEvidence())
+
+    reopened = initialize_database(database_path)
+    try:
+        with pytest.raises(RiskPausedError):
+            await GuardedLoginNavigator(SafetyRepository(reopened)).execute(
+                operation_key=f"login-risk-handoff-restart-{signal.kind.value}",
+                operation=must_not_run,
+                persist_success=lambda _value: None,
+                now=now,
+            )
+        assert operation_calls == 1
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_risk_handoff_persists_pause_before_propagating_cancel(
+    safety_database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = safety_database
+    now = datetime(2026, 7, 11, 6, 6, tzinfo=UTC)
+    signal = RiskSignal(kind=RiskKind.HTTP_429, http_status=429)
+
+    async def interrupted_risk() -> NavigationResponse[None]:
+        raise RiskHandoffError(signal, cancelled=True)
+
+    with pytest.raises(asyncio.CancelledError):
+        await GuardedLoginNavigator(SafetyRepository(connection)).execute(
+            operation_key="login-risk-handoff-cancelled",
+            operation=interrupted_risk,
+            persist_success=lambda _value: None,
+            now=now,
+        )
+
+    snapshot = SafetyRepository(connection).get_pause_snapshot()
+    assert snapshot.risk_paused is True
+    assert snapshot.risk_reason == RiskKind.HTTP_429.value
+    assert connection.execute("SELECT active_operation_id FROM platform_gate").fetchone()[0] is None
 
 
 @pytest.mark.asyncio

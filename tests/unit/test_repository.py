@@ -2146,6 +2146,91 @@ def test_job_and_candidate_cursors_traverse_complete_datasets(
         repo.list_jobs(cursor="not-a-valid-cursor")
 
 
+def test_filtered_job_cursor_rejects_state_drift_and_normalizes_state_scope(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _, _ = repository
+    base_time = datetime(2026, 7, 11, 7, 0, tzinfo=UTC)
+    jobs = tuple(
+        repo.create_or_reuse_job(
+            ResearchRequest(original_keyword=f"状态筛选分页 {index}"),
+            now=base_time + timedelta(seconds=index),
+        ).job
+        for index in range(3)
+    )
+
+    first = repo.list_jobs(
+        limit=1,
+        states=(TaskState.QUEUED, TaskState.FAILED),
+    )
+    assert first.next_cursor is not None
+    normalized = repo.list_jobs(
+        cursor=first.next_cursor,
+        limit=1,
+        states=(TaskState.FAILED, TaskState.QUEUED, TaskState.FAILED),
+    )
+    assert len(normalized.items) == 1
+    with pytest.raises(RepositoryError, match="不属于"):
+        repo.list_jobs(
+            cursor=first.next_cursor,
+            limit=1,
+            states=(TaskState.QUEUED,),
+        )
+
+    repo.cancel_job(jobs[1].job_id, now=base_time + timedelta(minutes=1))
+
+    with pytest.raises(RepositoryError, match="状态快照已变化"):
+        repo.list_jobs(
+            cursor=first.next_cursor,
+            limit=1,
+            states=(TaskState.FAILED, TaskState.QUEUED),
+        )
+
+
+def test_filtered_job_page_uses_one_read_snapshot_during_state_change(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    base_time = datetime(2026, 7, 11, 7, 15, tzinfo=UTC)
+    jobs = tuple(
+        repo.create_or_reuse_job(
+            ResearchRequest(original_keyword=f"并发状态分页 {index}"),
+            now=base_time + timedelta(seconds=index),
+        ).job
+        for index in range(3)
+    )
+    database_path = Path(str(connection.execute("PRAGMA database_list").fetchone()[2]))
+    writer_connection = initialize_database(database_path)
+    writer = ResearchRepository(writer_connection)
+    mutation_errors: list[BaseException] = []
+    mutation_started = False
+
+    def mutate_before_page_rows(statement: str) -> None:
+        nonlocal mutation_started
+        normalized = " ".join(statement.split()).casefold()
+        if mutation_started or "select * from research_job" not in normalized:
+            return
+        mutation_started = True
+        try:
+            writer.cancel_job(jobs[-1].job_id, now=base_time + timedelta(minutes=1))
+        except BaseException as error:  # pragma: no cover - 断言会保留回调异常
+            mutation_errors.append(error)
+
+    connection.set_trace_callback(mutate_before_page_rows)
+    try:
+        page = repo.list_jobs(limit=1, states=(TaskState.QUEUED,))
+    finally:
+        connection.set_trace_callback(None)
+        writer_connection.close()
+
+    assert mutation_started is True
+    assert mutation_errors == []
+    assert page.total == 3
+    assert [job.job_id for job in page.items] == [jobs[-1].job_id]
+    assert connection.in_transaction is False
+    assert repo.list_jobs(states=(TaskState.QUEUED,)).total == 2
+
+
 def test_candidate_scan_includes_snapshots_with_missing_title_or_price(
     repository: tuple[ResearchRepository, sqlite3.Connection, Path],
 ) -> None:

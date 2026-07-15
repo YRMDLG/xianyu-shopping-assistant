@@ -17,7 +17,7 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "闲鱼选品助手",
-    "shortDescription": "按需采集公开闲鱼商品并完成全市场比较",
+    "shortDescription": "完整比较当前账号可发现的公开闲鱼商品",
     "longDescription": "使用只读本地 MCP 采集当前账号可发现的闲鱼商品，保留覆盖范围与风险证据，并由 Codex 完成比较和购买建议。",
     "developerName": "YRMDLG",
     "category": "Productivity",

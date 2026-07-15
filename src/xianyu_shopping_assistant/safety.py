@@ -282,6 +282,16 @@ class RiskSignal:
         _validate_risk_signal(self)
 
 
+class RiskHandoffError(SafePlatformOperationError):
+    """风险结果因清理失败或取消无法正常返回，仅保留最小分类信号。"""
+
+    def __init__(self, signal: RiskSignal, *, cancelled: bool = False) -> None:
+        _validate_risk_signal(signal)
+        super().__init__("平台风险结果交接中断，必须先持久化安全暂停。")
+        self.signal = signal
+        self.cancelled = bool(cancelled)
+
+
 @dataclass(frozen=True, slots=True)
 class ReservationDecision:
     """预算检查后的结果，不包含任何平台内容。"""
@@ -2335,6 +2345,22 @@ class GuardedPlatformNavigator:
             try:
                 async with asyncio.timeout(self._operation_timeout_seconds):
                     raw_response = await operation()
+            except RiskHandoffError as error:
+                signal = error.signal
+                self._repository.trip_pause(
+                    job_id,
+                    operation_key,
+                    kind,
+                    signal,
+                    worker_fence=self._worker_fence,
+                    failure_checkpoint=failure_checkpoint,
+                    now=self._stage_time(now),
+                )
+                if error.cancelled:
+                    raise asyncio.CancelledError from None
+                if signal.kind is RiskKind.LOGIN_REQUIRED:
+                    raise LoginPausedError("登录态失效，已持久暂停并停止后续平台外呼。") from None
+                raise RiskPausedError("检测到平台风险，已持久暂停并停止后续平台外呼。") from None
             except asyncio.CancelledError:
                 if self._worker_fence is None:
                     self._repository.finish_call(
@@ -2445,6 +2471,15 @@ class GuardedLoginNavigator:
             self._repository.begin_login_call(operation_key, now=now)
             try:
                 raw_response = await operation()
+            except RiskHandoffError as error:
+                signal = error.signal
+                if signal.kind is RiskKind.LOGIN_REQUIRED:
+                    self._repository.fail_closed_authorized_call(operation_key, login=True)
+                    raise SafetyStorageError("登录入口返回了无效的登录需求证据，进程已停止外呼。") from None
+                self._repository.trip_login_risk(operation_key, signal, now=now)
+                if error.cancelled:
+                    raise asyncio.CancelledError from None
+                raise RiskPausedError("登录入口检测到平台风险，已停止全部平台外呼。") from None
             except asyncio.CancelledError:
                 self._repository.abort_login_call(operation_key)
                 raise
