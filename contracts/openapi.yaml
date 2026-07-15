@@ -441,7 +441,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [job_id, candidate_ids]
+              required: [job_id, snapshot_revision, candidate_ids]
               properties:
                 job_id:
                   type: string
@@ -453,10 +453,9 @@ paths:
                   default: final
                   description: final 仅在 awaiting_shortlist、completed 或 partial 且分析快照可读时使用；provisional 仅在详情采集或详情预算等待且 provisional_preview.ready=true 时只读已缓存详情，不产生平台导航或补抓
                 snapshot_revision:
-                  type: [integer, "null"]
+                  type: integer
                   minimum: 0
-                  default: null
-                  description: 候选列表返回的任务 revision；provisional 必须原样传入以拒绝跨调用拼接不同缓存快照，final 可省略
+                  description: 产生 candidate_ids 的候选列表或最新进度返回的任务 revision；final 与 provisional 都必须原样传入，以拒绝跨调用拼接不同缓存快照
                 candidate_ids:
                   type: array
                   minItems: 1
@@ -468,15 +467,6 @@ paths:
                     maxLength: 128
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
                   description: 当前任务中的 1 至 10 个候选 ID，限制完整详情响应大小
-              allOf:
-                - if:
-                    properties:
-                      analysis_scope: {const: provisional}
-                    required: [analysis_scope]
-                  then:
-                    required: [snapshot_revision]
-                    properties:
-                      snapshot_revision: {type: integer, minimum: 0}
       responses:
         "200":
           description: 已缓存候选详情
@@ -1774,7 +1764,7 @@ components:
         snapshot_revision:
           type: integer
           minimum: 0
-          description: 本批详情绑定的研究任务 revision；provisional 必须与候选列表回显值一致
+          description: 本批详情绑定的研究任务 revision；final 与 provisional 都必须与请求及其候选来源回显值一致
         items:
           type: array
           maxItems: 10

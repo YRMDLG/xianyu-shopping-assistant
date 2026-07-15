@@ -247,6 +247,12 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     assert all(
         fragment in details_summary for fragment in ("awaiting_shortlist", "completed", "partial", "analysis_not_ready")
     )
+    assert set(details["required"]) == {"job_id", "snapshot_revision", "candidate_ids"}
+    assert details["properties"]["snapshot_revision"] == {
+        "type": "integer",
+        "minimum": 0,
+        "description": details["properties"]["snapshot_revision"]["description"],
+    }
     assert details["properties"]["candidate_ids"]["maxItems"] == 10
     assert images["properties"]["candidate_ids"]["maxItems"] == 10
     assert images["properties"]["max_images_per_candidate"]["maximum"] == 5
@@ -302,23 +308,13 @@ def test_provisional_analysis_scope_is_bounded_and_self_identifying() -> None:
     }
     assert details["properties"]["candidate_ids"]["maxItems"] == 10
     assert details["properties"]["snapshot_revision"] == {
-        "type": ["integer", "null"],
+        "type": "integer",
         "minimum": 0,
-        "default": None,
         "description": details["properties"]["snapshot_revision"]["description"],
     }
-    assert details["allOf"] == [
-        {
-            "if": {
-                "properties": {"analysis_scope": {"const": "provisional"}},
-                "required": ["analysis_scope"],
-            },
-            "then": {
-                "required": ["snapshot_revision"],
-                "properties": {"snapshot_revision": {"type": "integer", "minimum": 0}},
-            },
-        }
-    ]
+    assert "snapshot_revision" in details["required"]
+    assert "allOf" not in details
+    assert all(term in details["properties"]["snapshot_revision"]["description"] for term in ("final", "provisional"))
     assert all(term in by_name["xianyu_get_candidate_details"]["summary"] for term in ("缓存", "provisional", "final"))
 
     candidate_page = schemas["CandidatePage"]
@@ -336,6 +332,9 @@ def test_provisional_analysis_scope_is_bounded_and_self_identifying() -> None:
         "minimum": 0,
         "description": detail_result["properties"]["snapshot_revision"]["description"],
     }
+    assert all(
+        term in detail_result["properties"]["snapshot_revision"]["description"] for term in ("final", "provisional")
+    )
     assert detail_result["properties"]["items"]["maxItems"] == 10
     assert detail_result["properties"]["missing_candidate_ids"]["maxItems"] == 10
 

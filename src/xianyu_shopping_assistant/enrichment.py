@@ -304,10 +304,10 @@ class HttpxImageFetcher:
                 final_url = str(response.url)
                 _validate_image_url(final_url)
                 redirect_url = response.headers.get("location")
-                if redirect_url is not None or 300 <= response.status_code <= 399:
-                    raise ImageRejectedError("图片响应发生重定向，已拒绝。")
                 if response.status_code in {403, 429}:
                     raise ImageRiskError(response.status_code)
+                if redirect_url is not None or 300 <= response.status_code <= 399:
+                    raise ImageRejectedError("图片响应发生重定向，已拒绝。")
                 if response.status_code != 200:
                     raise ImageRejectedError("图片响应状态不是 200，已拒绝。")
                 if final_url != source_url:

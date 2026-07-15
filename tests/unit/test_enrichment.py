@@ -25,6 +25,7 @@ from xianyu_shopping_assistant.enrichment import (
     EnrichmentStateError,
     HttpxImageFetcher,
     ImageFetchCapture,
+    ImageRiskError,
     ImageStore,
     ResearchEnricher,
     ResearchPipeline,
@@ -1548,6 +1549,31 @@ async def test_httpx_fetcher_uses_identity_without_credentials_and_does_not_foll
     assert requests[0].headers["accept-encoding"] == "identity"
     assert "cookie" not in requests[0].headers
     assert "authorization" not in requests[0].headers
+    assert stream.iterated is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 429])
+async def test_httpx_fetcher_prioritizes_risk_status_over_redirect_header(status_code: int) -> None:
+    requests: list[httpx.Request] = []
+    stream = TrackingAsyncStream((b"risk-body-must-not-be-read",))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            status_code,
+            headers={"location": "https://img.alicdn.com/challenge"},
+            stream=stream,
+            request=request,
+        )
+
+    fetcher = HttpxImageFetcher(transport=httpx.MockTransport(handler))
+
+    with pytest.raises(ImageRiskError) as error:
+        await fetcher.fetch("https://gw.alicdn.com/source.jpg")
+
+    assert error.value.status_code == status_code
+    assert len(requests) == 1
     assert stream.iterated is False
 
 

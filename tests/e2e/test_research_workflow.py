@@ -964,7 +964,11 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
 
         details = await harness.invoke(
             "xianyu_get_candidate_details",
-            {"job_id": job_id, "candidate_ids": list(shortlist_ids)},
+            {
+                "job_id": job_id,
+                "candidate_ids": list(shortlist_ids),
+                "snapshot_revision": _required_int(resumed.get("revision"), "终态进度 revision"),
+            },
         )
         detail_items = _object_list(details.get("items"), "candidate_details")
         assert len(detail_items) == len(shortlist_ids)
@@ -1052,7 +1056,10 @@ async def test_complete_scan_keeps_late_best_candidate_in_rolling_shortlist(tmp_
             rolling_shortlist.extend(
                 item
                 for item in all_items[offset : offset + 50]
-                if item.get("relevance") in {"relevant", "uncertain"} and item.get("detail_status") == "succeeded"
+                if item.get("relevance") in {"relevant", "uncertain"}
+                and item.get("detail_status") == "succeeded"
+                and item.get("score") is not None
+                and item.get("rank_position") is not None
             )
             rolling_shortlist.sort(
                 key=lambda item: _required_number(item.get("score"), "候选评分"),
@@ -1067,7 +1074,13 @@ async def test_complete_scan_keeps_late_best_candidate_in_rolling_shortlist(tmp_
         assert "candidate-50" in shortlist_ids
         details = await harness.invoke(
             "xianyu_get_candidate_details",
-            _json_mapping({"job_id": job_id, "candidate_ids": shortlist_ids}),
+            _json_mapping(
+                {
+                    "job_id": job_id,
+                    "candidate_ids": shortlist_ids,
+                    "snapshot_revision": awaiting.revision,
+                }
+            ),
         )
         assert {
             _required_text(item.get("candidate_id"), "短名单详情候选 ID")

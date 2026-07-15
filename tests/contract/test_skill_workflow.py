@@ -350,7 +350,18 @@ def test_skill_emits_only_a_bounded_provisional_preview_then_keeps_polling_long_
     detail_context = _contexts(body, "CandidateDetailsResult.analysis_scope=provisional", radius=7)
     assert "xianyu_get_candidate_details" in detail_context
     _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
-    assert all(term in detail_context for term in ("snapshot_revision", "本地缓存", "不补抓", "零平台导航"))
+    assert all(
+        term in detail_context
+        for term in (
+            "snapshot_revision",
+            "detail_status=succeeded",
+            "score",
+            "rank_position",
+            "本地缓存",
+            "不补抓",
+            "零平台导航",
+        )
+    )
     assert all(
         term in detail_context for term in ("不补卖家", "不读图片", "不刷新在售", "不提交 `xianyu_enrich_candidates`")
     )
@@ -471,7 +482,10 @@ def test_skill_keeps_a_bounded_rolling_shortlist_and_reads_details_only_after_sc
     assert contract_detail_limit == SKILL_DETAIL_BATCH_LIMIT
 
     rolling_context = _contexts(shortlist_section, "后续页面候选", radius=5)
-    assert all(term in rolling_context for term in ("relevant", "uncertain", "detail_status=succeeded"))
+    assert all(
+        term in rolling_context
+        for term in ("relevant", "uncertain", "detail_status=succeeded", "score", "rank_position", "非空")
+    )
     assert "淘汰第一页候选" in rolling_context
     assert any(term in rolling_context for term in ("不能把最低价或总分", "不得把最低价或总分"))
     _assert_parameter_limit(rolling_context, "滚动短名单", SKILL_ROLLING_SHORTLIST_LIMIT)
@@ -486,6 +500,17 @@ def test_skill_keeps_a_bounded_rolling_shortlist_and_reads_details_only_after_sc
     assert "分批" in detail_context
     _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
     assert "missing_candidate_ids" in detail_context
+    assert all(
+        term in detail_context
+        for term in (
+            "snapshot_revision",
+            "第一页原样",
+            "CandidateDetailsResult.analysis_scope=final",
+            "detail_status=succeeded",
+            "score",
+            "rank_position",
+        )
+    )
     assert all(term in detail_context for term in ("自由文本 `requirement`", "语义覆盖"))
 
     selection_context = shortlist_section[detail_position:enrich_position]
@@ -555,6 +580,17 @@ def test_skill_restarts_the_whole_scan_at_most_once_when_snapshot_changes() -> N
     assert "cursor=null" in body
     assert 'projection="scan"' in body
     assert "candidate_scan_incomplete" in body
+
+
+def test_skill_recovers_candidate_snapshot_changes_by_analysis_stage() -> None:
+    _, body = _load_skill()
+    context = _contexts(body, "必须按当前阶段处理", radius=2)
+
+    assert all(state in context for state in ("provisional", "awaiting_shortlist", "completed", "partial"))
+    assert all(term in context for term in ("进度轮询", "固定第一页", "最新进度", "新 `revision`"))
+    assert all(term in context for term in ("最多", "重试详情一次", "第二次变化就停止"))
+    assert "终态禁止重新调用 `xianyu_list_candidates`" in context
+    assert "不能拼接不同快照" in context
 
 
 def test_skill_keeps_full_collected_details_in_sqlite_without_loading_all_full_text() -> None:
@@ -865,6 +901,8 @@ def test_skill_terminal_recovery_requires_the_persisted_candidate_summary() -> N
         "availability",
     }
     assert "xianyu_get_candidate_details" in recovery_context
+    assert all(term in recovery_context for term in ("snapshot_revision", "最新进度", "revision", "响应同值"))
+    assert "missing_candidate_ids" in recovery_context
     assert required_summary_fields <= set(re.findall(r"`([a-z_]+)`", recovery_context))
     assert "summary" in CandidateDetailOutput.model_fields
     assert required_summary_fields <= CandidateSummaryOutput.model_fields.keys()

@@ -422,7 +422,7 @@ class CandidateIdsRequest(JobRequest):
         max_length=10,
     )
     analysis_scope: AnalysisScopeValue = "final"
-    snapshot_revision: int | None = Field(default=None, ge=0)
+    snapshot_revision: int = Field(ge=0)
 
     @field_validator("candidate_ids")
     @classmethod
@@ -430,12 +430,6 @@ class CandidateIdsRequest(JobRequest):
         if len(set(values)) != len(values):
             raise ValueError("候选 ID 不能重复")
         return values
-
-    @model_validator(mode="after")
-    def require_provisional_snapshot_revision(self) -> CandidateIdsRequest:
-        if self.analysis_scope == "provisional" and self.snapshot_revision is None:
-            raise ValueError("暂定详情必须绑定候选列表返回的 snapshot_revision")
-        return self
 
 
 class CandidateImagesRequest(JobRequest):
@@ -1204,7 +1198,7 @@ class AssistantService:
                     self._ensure_terminal_analysis_current(self._require_job(request.job_id))
                 with _read_snapshot(self._connection):
                     snapshot_job = self._require_job(request.job_id)
-                    if request.snapshot_revision is not None and request.snapshot_revision != snapshot_job.revision:
+                    if request.snapshot_revision != snapshot_job.revision:
                         raise CandidateSnapshotChangedError("候选详情请求不属于当前快照，请重新读取候选列表。")
                     if request.analysis_scope == "provisional":
                         self._require_provisional_preview(snapshot_job)
@@ -2045,27 +2039,17 @@ class AssistantService:
             (job_id, *candidate_ids),
         )
         by_id = {str(row["item_id"]): row for row in rows}
-        unavailable = [
-            candidate_id for candidate_id in candidate_ids if candidate_id in by_id and candidate_id not in ranked
-        ]
-        if unavailable:
-            raise _tool_error(
-                "candidate_summary_unavailable",
-                "候选详情缺少当前分析快照中的排名证据，已拒绝返回不完整摘要。",
-                retryable=False,
-                details={"job_id": job_id, "candidate_ids": cast(JsonValue, unavailable)},
-            )
         display = self._candidate_display(job_id, tuple(by_id))
         items: list[CandidateDetailOutput] = []
         missing: list[str] = []
         for candidate_id in candidate_ids:
             row = by_id.get(candidate_id)
-            if row is None:
+            analysis = ranked.get(candidate_id)
+            if row is None or analysis is None:
                 missing.append(candidate_id)
                 continue
             display_row = display.get(candidate_id)
-            analysis = ranked.get(candidate_id)
-            if display_row is None or analysis is None:
+            if display_row is None:
                 raise RepositoryError("候选详情与当前分析快照关联不一致。")
             image_rows = tuple(
                 self._connection.execute(

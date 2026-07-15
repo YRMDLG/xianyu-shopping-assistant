@@ -506,7 +506,8 @@
         "additionalProperties": false,
         "required": [
           "candidate_ids",
-          "job_id"
+          "job_id",
+          "snapshot_revision"
         ],
         "properties": {
           "job_id": {
@@ -524,13 +525,9 @@
             "description": "final \u4ec5\u5728 awaiting_shortlist\u3001completed \u6216 partial \u4e14\u5206\u6790\u5feb\u7167\u53ef\u8bfb\u65f6\u4f7f\u7528\uff1bprovisional \u4ec5\u5728\u8be6\u60c5\u91c7\u96c6\u6216\u8be6\u60c5\u9884\u7b97\u7b49\u5f85\u4e14 provisional_preview.ready=true \u65f6\u53ea\u8bfb\u5df2\u7f13\u5b58\u8be6\u60c5\uff0c\u4e0d\u4ea7\u751f\u5e73\u53f0\u5bfc\u822a\u6216\u8865\u6293"
           },
           "snapshot_revision": {
-            "type": [
-              "integer",
-              "null"
-            ],
+            "type": "integer",
             "minimum": 0,
-            "default": null,
-            "description": "\u5019\u9009\u5217\u8868\u8fd4\u56de\u7684\u4efb\u52a1 revision\uff1bprovisional \u5fc5\u987b\u539f\u6837\u4f20\u5165\u4ee5\u62d2\u7edd\u8de8\u8c03\u7528\u62fc\u63a5\u4e0d\u540c\u7f13\u5b58\u5feb\u7167\uff0cfinal \u53ef\u7701\u7565"
+            "description": "\u4ea7\u751f candidate_ids \u7684\u5019\u9009\u5217\u8868\u6216\u6700\u65b0\u8fdb\u5ea6\u8fd4\u56de\u7684\u4efb\u52a1 revision\uff1bfinal \u4e0e provisional \u90fd\u5fc5\u987b\u539f\u6837\u4f20\u5165\uff0c\u4ee5\u62d2\u7edd\u8de8\u8c03\u7528\u62fc\u63a5\u4e0d\u540c\u7f13\u5b58\u5feb\u7167"
           },
           "candidate_ids": {
             "type": "array",
@@ -545,32 +542,7 @@
             },
             "description": "\u5f53\u524d\u4efb\u52a1\u4e2d\u7684 1 \u81f3 10 \u4e2a\u5019\u9009 ID\uff0c\u9650\u5236\u5b8c\u6574\u8be6\u60c5\u54cd\u5e94\u5927\u5c0f"
           }
-        },
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "analysis_scope": {
-                  "const": "provisional"
-                }
-              },
-              "required": [
-                "analysis_scope"
-              ]
-            },
-            "then": {
-              "required": [
-                "snapshot_revision"
-              ],
-              "properties": {
-                "snapshot_revision": {
-                  "type": "integer",
-                  "minimum": 0
-                }
-              }
-            }
-          }
-        ]
+        }
       },
       "x-openapi": {
         "path": "/v1/research/candidate-details",

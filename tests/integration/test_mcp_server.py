@@ -1609,7 +1609,7 @@ async def test_non_detail_budget_wait_does_not_reopen_provisional_preview(
 
 
 @pytest.mark.asyncio
-async def test_provisional_details_require_the_list_snapshot_revision(
+async def test_candidate_details_require_current_snapshot_revision_for_both_scopes(
     mcp_context: McpContext,
 ) -> None:
     job = _new_job(mcp_context, "暂定详情快照绑定")
@@ -1640,15 +1640,26 @@ async def test_provisional_details_require_the_list_snapshot_revision(
     )
     candidate_id = str(cast(list[dict[str, object]], page["items"])[0]["candidate_id"])
 
-    missing_revision = await mcp_context.server.call_tool(
-        "xianyu_get_candidate_details",
-        {
-            "job_id": job.job_id,
-            "candidate_ids": [candidate_id],
-            "analysis_scope": "provisional",
-        },
-    )
-    assert _error_payload(missing_revision)["code"] == "invalid_tool_arguments"
+    for analysis_scope in ("final", "provisional"):
+        missing_revision = await mcp_context.server.call_tool(
+            "xianyu_get_candidate_details",
+            {
+                "job_id": job.job_id,
+                "candidate_ids": [candidate_id],
+                "analysis_scope": analysis_scope,
+            },
+        )
+        null_revision = await mcp_context.server.call_tool(
+            "xianyu_get_candidate_details",
+            {
+                "job_id": job.job_id,
+                "candidate_ids": [candidate_id],
+                "analysis_scope": analysis_scope,
+                "snapshot_revision": None,
+            },
+        )
+        assert _error_payload(missing_revision)["code"] == "invalid_tool_arguments"
+        assert _error_payload(null_revision)["code"] == "invalid_tool_arguments"
 
     mcp_context.connection.execute(
         "UPDATE research_job SET revision = revision + 1 WHERE job_id = ?",
@@ -1668,6 +1679,43 @@ async def test_provisional_details_require_the_list_snapshot_revision(
     error = _error_payload(changed)
     assert error["code"] == "candidate_snapshot_changed"
     assert error["retryable"] is True
+
+    final_job = _new_job(mcp_context, "正式详情快照绑定")
+    _seed_candidate(
+        mcp_context,
+        final_job,
+        "final-snapshot-item",
+        title="正式快照候选",
+        price_cents=230_000,
+        score=None,
+    )
+    _finish_job_for_analysis(mcp_context, final_job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(final_job.job_id, now=NOW + timedelta(hours=1))
+    final_page = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_list_candidates",
+            {"job_id": final_job.job_id, "limit": 50, "order_by": "stable"},
+        )
+    )
+    mcp_context.connection.execute(
+        "UPDATE research_job SET revision = revision + 1 WHERE job_id = ?",
+        (final_job.job_id,),
+    )
+    mcp_context.connection.commit()
+
+    changed_final = await mcp_context.server.call_tool(
+        "xianyu_get_candidate_details",
+        {
+            "job_id": final_job.job_id,
+            "candidate_ids": ["final-snapshot-item"],
+            "analysis_scope": "final",
+            "snapshot_revision": final_page["snapshot_revision"],
+        },
+    )
+
+    final_error = _error_payload(changed_final)
+    assert final_error["code"] == "candidate_snapshot_changed"
+    assert final_error["retryable"] is True
 
 
 @pytest.mark.asyncio
@@ -2718,32 +2766,97 @@ async def test_candidate_details_are_strictly_isolated_by_job(mcp_context: McpCo
         score=None,
         description="长" * 25_000,
     )
+    _seed_candidate(
+        mcp_context,
+        first_job,
+        "unranked-item",
+        title="详情成功但不进入当前排名",
+        price_cents=110_000,
+        score=None,
+    )
+    _seed_candidate(
+        mcp_context,
+        first_job,
+        "failed-item",
+        title="详情失败候选",
+        price_cents=120_000,
+        score=None,
+        with_detail=False,
+    )
+    evidence_row = mcp_context.connection.execute(
+        "SELECT selection_evidence_json FROM research_item WHERE job_id = ? AND item_id = 'unranked-item'",
+        (first_job.job_id,),
+    ).fetchone()
+    assert evidence_row is not None
+    evidence = json.loads(str(evidence_row["selection_evidence_json"]))
+    evidence.update({"selected": False, "reason": "item_defect", "priority": 100})
+    mcp_context.connection.execute(
+        """
+        UPDATE research_item
+        SET detail_selected = 0, detail_selection_reason = 'item_defect',
+            detail_priority = 100, selection_evidence_json = ?
+        WHERE job_id = ? AND item_id = 'unranked-item'
+        """,
+        (json.dumps(evidence, ensure_ascii=False, sort_keys=True), first_job.job_id),
+    )
+    mcp_context.connection.execute(
+        "UPDATE research_item SET detail_status = 'failed' WHERE job_id = ? AND item_id = 'failed-item'",
+        (first_job.job_id,),
+    )
+    mcp_context.connection.commit()
     _set_job_state(mcp_context.connection, first_job.job_id, TaskState.COLLECTING_DETAILS)
     _set_job_state(mcp_context.connection, second_job.job_id, TaskState.COLLECTING_DETAILS)
 
+    collecting_progress = _success_payload(
+        await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": first_job.job_id})
+    )
     unavailable = await mcp_context.server.call_tool(
         "xianyu_get_candidate_details",
-        {"job_id": first_job.job_id, "candidate_ids": ["shared-item"]},
+        {
+            "job_id": first_job.job_id,
+            "candidate_ids": ["shared-item"],
+            "snapshot_revision": collecting_progress["revision"],
+        },
     )
     unavailable_error = _error_payload(unavailable)
     assert unavailable_error["code"] == "analysis_not_ready"
     assert unavailable_error["retryable"] is True
 
-    _finish_job_for_analysis(mcp_context, first_job.job_id, item_count=2)
+    _finish_job_for_analysis(mcp_context, first_job.job_id, item_count=4)
     ResearchAnalyzer(mcp_context.connection).finalize(first_job.job_id, now=NOW + timedelta(hours=1))
     _finish_job_for_analysis(mcp_context, second_job.job_id, item_count=1)
     ResearchAnalyzer(mcp_context.connection).finalize(second_job.job_id, now=NOW + timedelta(hours=1))
 
+    first_progress = _success_payload(
+        await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": first_job.job_id})
+    )
+    second_progress = _success_payload(
+        await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": second_job.job_id})
+    )
     first = _success_payload(
         await mcp_context.server.call_tool(
             "xianyu_get_candidate_details",
-            {"job_id": first_job.job_id, "candidate_ids": ["shared-item", "long-item", "missing-item"]},
+            {
+                "job_id": first_job.job_id,
+                "candidate_ids": [
+                    "shared-item",
+                    "failed-item",
+                    "unranked-item",
+                    "missing-item",
+                    "long-item",
+                ],
+                "snapshot_revision": first_progress["revision"],
+            },
         )
     )
     second = _success_payload(
         await mcp_context.server.call_tool(
             "xianyu_get_candidate_details",
-            {"job_id": second_job.job_id, "candidate_ids": ["shared-item"]},
+            {
+                "job_id": second_job.job_id,
+                "candidate_ids": ["shared-item"],
+                "snapshot_revision": second_progress["revision"],
+            },
         )
     )
 
@@ -2764,7 +2877,7 @@ async def test_candidate_details_are_strictly_isolated_by_job(mcp_context: McpCo
     assert evidence["price_percentile"]["value"] == 1.0
     long_detail = cast(list[dict[str, object]], first["items"])[1]
     assert len(cast(str, long_detail["description"])) == 20_000
-    assert first["missing_candidate_ids"] == ["missing-item"]
+    assert first["missing_candidate_ids"] == ["failed-item", "unranked-item", "missing-item"]
     assert second["items"] == []
     assert second["missing_candidate_ids"] == ["shared-item"]
     assert "任务一私有详情证据" not in json.dumps(second, ensure_ascii=False)
@@ -2891,7 +3004,11 @@ async def test_candidate_scan_and_details_expose_selection_signals_comments_and_
     result = _success_payload(
         await mcp_context.server.call_tool(
             "xianyu_get_candidate_details",
-            {"job_id": job.job_id, "candidate_ids": [candidate_id]},
+            {
+                "job_id": job.job_id,
+                "candidate_ids": [candidate_id],
+                "snapshot_revision": page["snapshot_revision"],
+            },
         )
     )
     detail = cast(list[dict[str, object]], result["items"])[0]
@@ -3175,10 +3292,17 @@ async def test_candidate_details_merge_public_metrics_with_conflict_evidence_and
     _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
     ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
 
+    progress = _success_payload(
+        await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": job.job_id})
+    )
     result = _success_payload(
         await mcp_context.server.call_tool(
             "xianyu_get_candidate_details",
-            {"job_id": job.job_id, "candidate_ids": [candidate_id]},
+            {
+                "job_id": job.job_id,
+                "candidate_ids": [candidate_id],
+                "snapshot_revision": progress["revision"],
+            },
         )
     )
     detail = cast(list[dict[str, object]], result["items"])[0]
@@ -3259,7 +3383,11 @@ async def test_terminal_shortlist_details_restore_complete_summary_after_service
         details = _success_payload(
             await restarted_server.call_tool(
                 "xianyu_get_candidate_details",
-                {"job_id": job.job_id, "candidate_ids": ["resumable-item"]},
+                {
+                    "job_id": job.job_id,
+                    "candidate_ids": ["resumable-item"],
+                    "snapshot_revision": progress["revision"],
+                },
             )
         )
         report = _success_payload(
@@ -3303,9 +3431,16 @@ async def test_candidate_detail_batch_limit_keeps_maximum_text_below_registry_bu
     _finish_job_for_analysis(mcp_context, job.job_id, item_count=len(candidate_ids))
     ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
 
+    progress = _success_payload(
+        await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": job.job_id})
+    )
     result = await mcp_context.server.call_tool(
         "xianyu_get_candidate_details",
-        {"job_id": job.job_id, "candidate_ids": candidate_ids},
+        {
+            "job_id": job.job_id,
+            "candidate_ids": candidate_ids,
+            "snapshot_revision": progress["revision"],
+        },
     )
     payload = _success_payload(result)
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -3314,7 +3449,11 @@ async def test_candidate_detail_batch_limit_keeps_maximum_text_below_registry_bu
 
     rejected = await mcp_context.server.call_tool(
         "xianyu_get_candidate_details",
-        {"job_id": job.job_id, "candidate_ids": [f"candidate-{index}" for index in range(11)]},
+        {
+            "job_id": job.job_id,
+            "candidate_ids": [f"candidate-{index}" for index in range(11)],
+            "snapshot_revision": progress["revision"],
+        },
     )
     assert _error_payload(rejected)["code"] == "invalid_tool_arguments"
 
