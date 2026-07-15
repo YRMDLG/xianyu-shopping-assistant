@@ -98,7 +98,7 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 8. 将详情按 `candidate_id` 与紧凑证据对齐，核对标题、价格、完整描述、成色、卖家快照和采集时间。结合用户硬条件重新比较：明确超预算、明确瑕疵或公开信用已确认不在接受等级的项必须移除；信用缺失或冲突的项只能暂留等待卖家公开画像补证据；赠品主张必须区分 `included`、`add_on`、`separate`、`uncertain`，只有 `included` 才能明确加分。然后形成调查集合：`seller_candidate_ids` 最多 20 个；`image_candidate_ids` 最多 10 个；`availability_candidate_ids` 最多 10 个；图片和在售候选都必须是卖家集合的子集。在售集合应覆盖最终最可能推荐的候选，图片集合只覆盖需要外观核实的前列候选。
 
    若没有任何合格或待补证据候选，仍只调用一次 `xianyu_enrich_candidates`，显式传 `seller_candidate_ids=[]`、`image_candidate_ids=[]`、`availability_candidate_ids=[]` 绑定空短名单，使任务零平台导航终结并最终推荐 0 个。非空卖家集合没有图片或在售候选时，相应字段可传 `null` 或空数组；不得为了满足数量下限塞入不合格项。
-9. 再次调用 `xianyu_get_research_progress`。只有任务仍为 `awaiting_shortlist`、持久 `shortlist` 仍为空，并且 `candidate_scan` 仍绑定同一 `snapshot_revision`、`expected_total`、`processed_unique` 且 `complete=true` 时，才能只调用一次 `xianyu_enrich_candidates`。若返回 `candidate_scan_incomplete`，不换候选绕过；重新核对持久证明，证明未完成时停止。
+9. 再次调用 `xianyu_get_research_progress`。只有任务仍为 `awaiting_shortlist`、持久 `shortlist` 仍为空，并且 `candidate_scan` 仍绑定同一 `snapshot_revision`、`expected_total`、`processed_unique` 且 `complete=true` 时，才能只调用一次 `xianyu_enrich_candidates`。常规首次提交省略 `retry_failed`、`confirm_retry` 或显式把两者都设为 `false`；不得在首次流程中请求终态修复。若返回 `candidate_scan_incomplete`，不换候选绕过；重新核对持久证明，证明未完成时停止。
 10. 调用返回后核对进度 `shortlist` 的 `candidate_id`、`rank`、`seller_requested`、`image_requested`、`availability_requested` 及三类状态与刚提交集合完全一致，并确认 `candidate_scan.shortlist_bound_at` 非空；空集合必须回显空 `shortlist`。随后以该持久集合为准调用 `xianyu_get_research_progress` 继续状态机；不重复提交短名单，只有卖家、图片、在售刷新全部终结并进入 `completed` 或 `partial` 后才调用 `xianyu_get_research_report`。
 
 若任一候选页返回 `candidate_snapshot_changed`，或页间 `snapshot_revision` 不一致，立即清空本轮所有游标、候选 ID、分类计数、滚动短名单和详情状态，用完全相同的固定第一页参数从头重启；最多重启一次。第二次变化时停止并报告快照不稳定。游标缺失、重复、总数变化、ID 重复或终页闭包失败不是可拼接的页面，立即停止，不猜测后续数据。
@@ -109,10 +109,10 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
 
 只有任务到达 `completed` 或 `partial` 后才调用 `xianyu_get_research_report`。先实际取得报告；`report_not_ready` 时按本节末尾的降级路径停止，不得先假设报告字段存在。
 
-1. 调用 `xianyu_get_research_report`，核对 `state`、`collected_from`、`collected_to`、`cache_reused`、`coverage_conclusion`、`research_request`、`selection_profile`、`queries`、`counts`、`candidate_scan`、`detail_success_rate`、`seller_success_rate`、`image_success_rate`、价格统计和 `warnings`。存在持久短名单或已绑定空短名单时，`candidate_scan.complete` 必须为 true、`processed_unique=expected_total` 且 `shortlist_bound_at` 非空。
-2. 从最新进度的持久 `shortlist` 中按 `rank` 取 `seller_requested=true` 的同一组 `candidate_id`，用 `xianyu_get_candidate_details(analysis_scope="final", ...)` 分批读取调查短名单详情；显式传最新一次 `xianyu_get_research_progress` 原样返回的 `revision` 作为 `snapshot_revision`，参数 `candidate_ids` 每批最多 10 个，并要求 `CandidateDetailsResult.analysis_scope=final` 且响应 `snapshot_revision` 同值。记录 `missing_candidate_ids` 并移除缺失项，不得为缺失项补写内容，也不得把缺失解释为已售出或下架。若返回 `candidate_snapshot_changed` 或 revision 不一致，丢弃本批及此前同 revision 的详情，重新读取最新进度后再决定是否可继续，不能拼接不同快照。
+1. 调用 `xianyu_get_research_report`，核对 `state`、`collected_from`、`collected_to`、`cache_reused`、`coverage_conclusion`、`research_request`、`selection_profile`、`queries`、`counts`、`candidate_scan`、`detail_success_rate`、`seller_success_rate`、`image_success_rate`、价格统计和 `warnings`。存在持久短名单或已绑定空短名单时，`candidate_scan.complete` 必须为 true、`processed_unique=expected_total` 且 `shortlist_bound_at` 非空。若返回 `report_snapshot_changed`，丢弃该次报告和已经读取的同 revision 终态详情，重新读取一次最新进度后再从本步骤读取整套终态证据；连续第二次变化时停止并报告快照不稳定。
+2. 从最新进度的持久 `shortlist` 中按 `rank` 取 `seller_requested=true` 的同一组 `candidate_id`，用 `xianyu_get_candidate_details(analysis_scope="final", ...)` 分批读取调查短名单详情；显式传最新一次 `xianyu_get_research_progress` 原样返回的 `revision` 作为 `snapshot_revision`，参数 `candidate_ids` 每批最多 10 个，并要求 `CandidateDetailsResult.analysis_scope=final` 且响应 `snapshot_revision` 同值。记录 `missing_candidate_ids` 并移除缺失项，不得为缺失项补写内容，也不得把缺失解释为已售出或下架。若返回 `candidate_snapshot_changed` 或 revision 不一致，丢弃该次报告、本批及此前同 revision 的全部终态详情，重新读取最新进度后从第 1 步重取整套终态证据，不能拼接不同快照；整套终态读取共享一次重试上限。
 
-   先核对详情标题、价格、描述和卖家快照；卖家信用只信任 `public_metric_evidence.public_credit_level` 这一规范字段，并同时要求其 `effective_value` 属于筛选档案接受集合且 `conflict=false`。`seller_credit_level`、`zhima_level` 等只能作为该规范字段 `sources[].source_key` 中的原始来源，`buyer_credit_level` 等买家信用或其他相似字段绝不参与卖家信用资格判断。信用规范字段缺失、`effective_value=null` 或 `conflict=true` 均不能视为达到接受等级。
+   先核对详情标题、价格、描述和卖家快照。顶层 `title`、`price` 和 `summary` 是服务端从最新 `status=succeeded` 的在售刷新与初次详情之间确定的生效值；刷新价格 `0` 仍是有效值，失败或暂停的刷新不能覆盖更早的成功刷新。终态相关性、瑕疵和赠品信号也按该生效标题重算。用 `availability.initial_title`、`initial_price` 与 `refreshed_title`、`refreshed_price` 审计变化，不得自行改回较便宜或更完整的旧值。卖家信用只信任 `public_metric_evidence.public_credit_level` 这一规范字段，并同时要求其 `effective_value` 属于筛选档案接受集合且 `conflict=false`。`seller_credit_level`、`zhima_level` 等只能作为该规范字段 `sources[].source_key` 中的原始来源，`buyer_credit_level` 等买家信用或其他相似字段绝不参与卖家信用资格判断。信用规范字段缺失、`effective_value=null` 或 `conflict=true` 均不能视为达到接受等级。
 
    再核对缺失 ID、详情采集时间和证据来源。
 
@@ -121,18 +121,28 @@ description: 在 Codex 中按需搜索、比较并推荐闲鱼二手商品。用
    完成详情核对后，再决定图片证据如何影响人工核实问题。
 
 3. 只对同一持久 `shortlist` 中 `image_requested=true` 的 `candidate_id` 调用 `xianyu_get_candidate_images`；参数合同上限最多 10 个，但为遵守 25 MiB 总附件上限，每次只传 1 个候选，累计不超过 10 个候选，并显式设置 `max_images_per_candidate=5`。没有非空图片候选时跳过本工具。若返回 `image_response_too_large`（其 `retryable=false`），这是唯一允许修改参数后发起新请求的例外：减少 `max_images_per_candidate` 后只对当前候选再发起一次新请求；不得原样重试，也不得再次缩小后循环重试。只分析工具实际返回的净化图片；没有图片时不得声称看到了外观或瑕疵。
-4. 将报告、完整扫描形成的滚动短名单、持久短名单、调查详情、卖家公开指标、图片证据和一次性在售刷新按 `candidate_id` 对齐，并结合 `seller_status`、`image_status`、`availability_status` 判断证据是否完成。重新核对 `detail_signals.defect_flags`、`accessory_defect_flags` 和 `uncertain_defect_flags`：明确本体瑕疵必须淘汰；附件瑕疵只影响附件/赠品评价；不确定归属的瑕疵只能降级为人工确认后的条件备选。对请求在售刷新的项核对 `availability.initial_status`、`initial_checked_at`、`refresh_status`、最终 `status` 和 `checked_at`：`status=unavailable` 的项必须从推荐集合移除；`status=unknown` 或刷新失败时不得声称仍在售，只能降级为待人工确认的条件备选；优先推荐 `status=available` 且 `checked_at <= finished_at` 的项。出现价格、信用、成色或状态冲突时保留冲突并降级结论，不自行选择“更好看”的字段。
+4. 将报告、完整扫描形成的滚动短名单、持久短名单、调查详情、卖家公开指标、图片证据和一次性在售刷新按 `candidate_id` 对齐，并结合 `seller_status`、`image_status`、`availability_status` 判断证据是否完成。重新核对 `detail_signals.defect_flags`、`accessory_defect_flags` 和 `uncertain_defect_flags`：明确本体瑕疵必须淘汰；附件瑕疵只影响附件/赠品评价；不确定归属的瑕疵只能降级为人工确认后的条件备选。对请求在售刷新的项核对 `availability.initial_status`、`initial_checked_at`、`refresh_status`、最终 `status` 和 `checked_at`：`status=unavailable` 的项必须从推荐集合移除；`status=unknown` 或刷新失败时不得声称仍在售，只能降级为待人工确认的条件备选；优先推荐 `status=available` 且 `checked_at <= finished_at` 的项。出现价格、信用、成色或状态冲突时保留冲突并降级结论，不自行选择“更好看”的字段。完成报告与全部详情读取后，再读取一次进度；其 `revision` 必须仍等于本轮详情的 `snapshot_revision`。若不同，丢弃整套终态证据并按第 1 步有限重试一次；第二次变化时停止并报告快照不稳定。
 
 若 `partial` 任务返回 `report_not_ready`，只使用进度和已缓存证据说明覆盖不足，不重复读取报告，也不输出购买推荐。
 
 跨 Codex 新任务恢复时，先调用 `xianyu_get_research_progress` 读取持久状态。若 `shortlist` 非空，必须按 `rank` 恢复原提交顺序，并从 `seller_requested`、`image_requested`、`availability_requested` 恢复原 20/10/10 集合。恢复到 `enriching` 时只继续轮询，不读取详情；到 `completed` 或 `partial` 且当前分析快照可读后，读取详情和图片时只能使用这个同一集合，不调用 `xianyu_list_candidates` 重新扫描候选，也不重复提交短名单。终态调用 `xianyu_get_candidate_details` 时必须显式传最新进度原样返回的 `revision` 作为 `snapshot_revision`，并核对响应同值；按 `missing_candidate_ids` 移除历史短名单中已无当前排名摘要或缺少详情的项，不得改从报告摘要猜测候选 ID。随后必须从每个 `items[].summary` 恢复 `item_url`、`price_percentile`、`score_components`、`risk_labels`、`evidence`、`detail_signals` 和 `availability`，并与完整详情共同形成推荐证据；不得用报告摘要或记忆补齐。任何候选缺少 `summary` 都必须从推荐集合移除并报告证据不完整，不得推荐。`enriching` 状态返回空 `shortlist` 只有在 `candidate_scan.shortlist_bound_at` 非空且完整扫描已绑定空集合时才合法，继续轮询到终态；否则停止并报告本地状态不一致。终态为空时只按报告说明无可用调查短名单并推荐 0 个，不猜测 ID。若恢复时仍为 `awaiting_shortlist` 且短名单为空，按第 4 节从第一页重建完整滚动比较。
+
+### 终态旧证据修复
+
+把终态修复视为旧数据兼容维护，不作为常规推荐步骤。默认省略 `retry_failed`、`confirm_retry` 或把两者都设为 `false`；未传新字段的旧调用必须保持零重试。不得只传一个 `true`，也不得把普通失败、证据不足或想刷新行情解释为修复理由。
+
+只有最新状态为 `completed` 或 `partial`、`xianyu_get_status` 确认风险与登录闸门正常，且处在明确的旧版本兼容维护上下文时，才考虑一次修复。服务端持久证据白名单要求：在售 attempt 与 snapshot 都是 `network_response`、都保存为 `unknown` 且含 `availability_status_invalid`，attempt #1 成功、无错误码并绑定一次已完成的真实详情导航；或来源可安全升级到固定 HTTPS 阿里 CDN、旧拒绝原因精确为 `image_policy_rejected` 的 legacy HTTP 图片。公开 MCP 结果不暴露这些内部审计字段，因此不得仅凭 `unknown` 自行推断资格；资格始终由服务端裁决，返回 `shortlist_rejected` 后立即停止。历史脱敏快照没有保存原始 `itemStatus` 值，前一组条件只证明旧 parse-invalid 证据适合一次重核验，不能证明具体上游字段形态。不得重试卖家画像、明确 `unavailable`、403/429、风险失败、当前具体图片策略拒绝或其他失败。
+
+从最新进度的持久 `shortlist` 按 `rank` 原样恢复 `seller_requested`、`image_requested`、`availability_requested` 三个集合。只有三组集合与原持久短名单完全一致时，才调用一次 `xianyu_enrich_candidates`，同时传 `retry_failed=true` 和 `confirm_retry=true`；不得增删、替换或重排候选来扩大修复范围。调用后回到进度状态机，等待同一集合收敛；同一内部修复键只能执行一次，失败、被拒绝或已经执行时不得换参数、换集合或再次调用。
+
+若调用前后任何时刻出现 `paused_risk`、403、429、挑战或业务风控，立即停止全部修复与推荐，不得借双确认重试、登录、换词或解除暂停。修复完成后仍以最新详情、报告和覆盖结论为准；没有明确 `available` 或净化图片时，继续按未知或缺失证据降级，不得把“已尝试修复”写成正向证据。
 
 `xianyu_export_dataset` 只在用户明确要求导出完整数据时调用；格式只能是 `jsonl` 或 `csv`，不得传入路径。常规推荐必须按第 4 节使用 `projection="scan"` 逐页比较；只有用户明确要求逐页审计完整评分明细时，才使用 `projection="summary"`，不得把完整描述批量装入上下文。
 
 ## 6. 处理工具错误
 
 - 错误统一读取 `code`、中文 `message`、`retryable` 和 `details`，不得把内部错误扩写成平台事实。
-- 除 `image_response_too_large` 按第 5 节将缩小参数后的调用视为一次新请求外，只有 `retryable=true` 且不涉及风险时，才可按本节规定有限处理；`candidate_snapshot_changed` 必须按当前阶段处理且不能拼接不同快照：provisional 丢弃本次暂定页与详情后回到进度轮询；`awaiting_shortlist` 按第 4 节清空全部累计状态并最多从固定第一页重启一次；`completed` 或 `partial` 丢弃同 revision 的详情批次，只重新读取一次最新进度，并在状态仍可读时用新 `revision` 重试详情一次，第二次变化就停止并报告快照不稳定。终态禁止重新调用 `xianyu_list_candidates` 扫描候选。
+- 除 `image_response_too_large` 按第 5 节将缩小参数后的调用视为一次新请求外，只有 `retryable=true` 且不涉及风险时，才可按本节规定有限处理；`candidate_snapshot_changed` 必须按当前阶段处理且不能拼接不同快照：provisional 丢弃本次暂定页与详情后回到进度轮询；`awaiting_shortlist` 按第 4 节清空全部累计状态并最多从固定第一页重启一次；`completed` 或 `partial` 丢弃报告及同 revision 的全部详情，只重新读取一次最新进度，并在状态仍可读时以新 `revision` 从报告开始重取整套终态证据、最多重试详情一次，第二次变化就停止并报告快照不稳定。`report_snapshot_changed` 和终态读取后的 revision 复核失败使用同一整套终态读取重试预算，不得分别各重试一次。终态禁止重新调用 `xianyu_list_candidates` 扫描候选。
 - `analysis_not_ready` 表示当前 revision 尚无有效完整候选分析快照；回到 `xianyu_get_research_progress` 的状态机有界等待，不得把伪空页当作没有候选，也不得提前提交短名单。
 - `candidate_scan_incomplete` 表示服务端没有验证全部 stable/all 页面闭包；重新读取进度核对证明，未完成时不得提交或换一批候选绕过。
 - `shortlist_rejected` 时停止并检查资格、扫描绑定与参数，不换一批候选绕过；`report_not_ready` 回到进度分支；登录和风险错误严格服从第 3 节。

@@ -198,6 +198,50 @@ _DETAIL_DOM_SCRIPT: Final = r"""
   const sellerLink = root.querySelector('a[href*="/personal?userId="]');
   let sellerId = '';
   try { sellerId = new URL(sellerLink?.href || '', document.baseURI).searchParams.get('userId') || ''; } catch (_) {}
+  const availabilityStatus = (() => {
+    const availableStatusTexts = new Set(['在售', '售卖中']);
+    const unavailableStatusTexts = new Set(['已售出', '已下架', '交易成功', '已删除']);
+    const secondaryContentSelector = (
+      '[class*="recommend"], [class*="related"], [class*="guess"], [data-testid="recommendation"]'
+    );
+    const statusSelectors = [
+      '[data-testid="item-status"]',
+      '[data-testid="sale-status"]',
+      '[data-item-status]',
+      '[class*="item-status"]',
+      '[class*="sale-status"]',
+    ];
+    const statusTexts = new Set(statusSelectors
+      .flatMap((selector) => Array.from(root.querySelectorAll(selector)))
+      .filter((node) => !node.closest(secondaryContentSelector))
+      .map((node) => clean(node.textContent))
+      .filter(Boolean));
+    const hasAvailableStatus = Array.from(statusTexts).some((text) => availableStatusTexts.has(text));
+    const hasUnavailableStatus = Array.from(statusTexts).some((text) => unavailableStatusTexts.has(text));
+    if (hasAvailableStatus && hasUnavailableStatus) return 'unknown';
+    if (hasUnavailableStatus) return 'unavailable';
+    if (hasAvailableStatus) return 'available';
+
+    const exactCtaTexts = new Set(['我想要', '立即购买']);
+    const isDisabledAction = (node) => Boolean(
+      ('disabled' in node && node.disabled)
+      || node.matches(':disabled, [disabled], [aria-disabled="true"], [data-disabled="true"]')
+      || node.closest('fieldset:disabled, [aria-disabled="true"], [data-disabled="true"]')
+    );
+    const isVisibleAction = (node) => {
+      if (!node.isConnected || node.hidden || node.getClientRects().length === 0) return false;
+      const style = window.getComputedStyle(node);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    const actionNodes = Array.from(root.querySelectorAll('button, a[href], [role="button"]')).slice(0, 100);
+    const hasEnabledExactCta = actionNodes.some((node) => (
+      exactCtaTexts.has(clean(node.textContent))
+      && !node.closest(secondaryContentSelector)
+      && !isDisabledAction(node)
+      && isVisibleAction(node)
+    ));
+    return hasEnabledExactCta ? 'available' : 'unknown';
+  })();
   const gallerySelectors = [
     '[data-testid="item-gallery"]',
     '[data-testid="image-gallery"]',
@@ -239,6 +283,7 @@ _DETAIL_DOM_SCRIPT: Final = r"""
     original_price_cents: cents(root.querySelector('[class*="original-price"]')?.textContent),
     condition_text: clean(root.querySelector('[class*="condition"]')?.textContent) || null,
     published_at: clean(root.querySelector('time, [class*="publish-time"]')?.textContent) || null,
+    availability_status: availabilityStatus,
     interaction_metrics: {},
     image_urls: imageUrls,
     seller: sellerId ? {

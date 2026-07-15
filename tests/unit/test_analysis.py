@@ -203,7 +203,7 @@ def test_finalize_computes_market_quartiles_and_persists_stable_ranking(
     assert report.collected_from == COLLECTED_FROM
     assert report.collected_to == COLLECTED_TO
     assert report.cache_reused is False
-    assert report.analysis_version == CURRENT_ANALYSIS_VERSION == 5
+    assert report.analysis_version == CURRENT_ANALYSIS_VERSION == 6
     assert report.price_statistics.sample_size == 9
     _assert_close(report.price_statistics.minimum, 100.0)
     _assert_close(report.price_statistics.q1, 1_000.0)
@@ -280,6 +280,68 @@ def test_hard_budget_filters_ranking_but_not_complete_market_price_baseline(tmp_
         assert balanced.evidence["price_sample_size"].value == 9
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize(
+    (
+        "initial_status",
+        "refreshed_status",
+        "attempt_status",
+        "expected_in_report",
+        "expected_unknown_risk",
+    ),
+    [
+        ("unknown", "available", "succeeded", True, False),
+        ("available", "unavailable", "succeeded", False, False),
+        ("unknown", "available", "transient_failure", True, True),
+    ],
+    ids=("refresh-available", "refresh-unavailable", "failed-refresh-falls-back"),
+)
+def test_final_ranking_uses_only_latest_succeeded_availability_refresh(
+    analysis_context: AnalysisContext,
+    initial_status: str,
+    refreshed_status: str,
+    attempt_status: str,
+    expected_in_report: bool,
+    expected_unknown_risk: bool,
+) -> None:
+    context = analysis_context
+    context.connection.execute(
+        """
+        UPDATE item_detail SET availability_status = ?
+        WHERE job_id = ? AND item_id = 'item-balanced'
+        """,
+        (initial_status, context.job_id),
+    )
+    _insert_refresh_evidence(
+        context.connection,
+        job_id=context.job_id,
+        item_id="item-balanced",
+        checked_at=NOW - timedelta(minutes=5),
+        availability_status=refreshed_status,
+        attempt_status=attempt_status,
+    )
+    context.connection.commit()
+
+    report = _finalize(context.connection, context.analyzer, context.job_id, now=NOW)
+
+    candidate = next(
+        (candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced"),
+        None,
+    )
+    assert (candidate is not None) is expected_in_report
+    if candidate is not None:
+        assert ("availability_unknown" in candidate.risk_labels) is expected_unknown_risk
+    persisted = context.connection.execute(
+        """
+        SELECT score, rank_position FROM research_item
+        WHERE job_id = ? AND item_id = 'item-balanced'
+        """,
+        (context.job_id,),
+    ).fetchone()
+    assert persisted is not None
+    assert (persisted["score"] is not None) is expected_in_report
+    assert (persisted["rank_position"] is not None) is expected_in_report
 
 
 @pytest.mark.parametrize(
@@ -1594,6 +1656,433 @@ async def test_refresh_checked_at_extends_collection_window_and_finished_at(tmp_
         connection.close()
 
 
+def test_successful_refresh_price_above_budget_is_unranked_but_remains_in_market_statistics(
+    tmp_path: Path,
+) -> None:
+    connection = initialize_database(tmp_path / "refresh-price-above-budget.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(
+        connection,
+        repository,
+        selection_profile=SelectionProfile.from_explicit(max_price_cents=250_000),
+    )
+    try:
+        connection.execute(
+            """
+            UPDATE item_detail SET title = '初次详情标题', price_cents = 240000
+            WHERE job_id = ? AND item_id = 'item-balanced'
+            """,
+            (job_id,),
+        )
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title="涨价后标题",
+            price_cents=300_000,
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+
+        assert report.price_statistics.maximum == 3000
+        assert "item-balanced" not in {candidate.item_id for candidate in report.top_candidates}
+        assert report.counts.scored_items == int(
+            connection.execute(
+                """
+                SELECT count(*) FROM research_item
+                WHERE job_id = ? AND score IS NOT NULL AND rank_position IS NOT NULL
+                """,
+                (job_id,),
+            ).fetchone()[0]
+        )
+        persisted = connection.execute(
+            "SELECT score, rank_position FROM research_item WHERE job_id = ? AND item_id = 'item-balanced'",
+            (job_id,),
+        ).fetchone()
+        assert persisted is not None and tuple(persisted) == (None, None)
+        exported_candidate = next(
+            candidate
+            for candidate in repository.list_candidates(job_id, order_by="stable").items
+            if candidate.item_id == "item-balanced"
+        )
+        assert exported_candidate.title == "涨价后标题"
+        assert exported_candidate.price_cents == 300_000
+    finally:
+        connection.close()
+
+
+def test_successful_refresh_accessory_title_recomputes_selection_before_final_ranking(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "refresh-accessory-reclassification.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(connection, repository)
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title="小米 7S Pro 键盘保护套配件单出，不含平板",
+        )
+        connection.commit()
+        before = repository.get_job(job_id)
+        assert before is not None
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+
+        assert "item-balanced" not in {candidate.item_id for candidate in report.top_candidates}
+        persisted = connection.execute(
+            """
+            SELECT relevance, exclusion_reason, detail_selected, score, rank_position
+            FROM research_item WHERE job_id = ? AND item_id = 'item-balanced'
+            """,
+            (job_id,),
+        ).fetchone()
+        assert persisted is not None
+        assert persisted["relevance"] == "excluded"
+        assert persisted["exclusion_reason"] == "detail_user_exclude_term"
+        assert persisted["detail_selected"] == 0
+        assert persisted["score"] is None and persisted["rank_position"] is None
+        finalized = repository.get_job(job_id)
+        assert finalized is not None and finalized.revision == before.revision + 1
+        ResearchAnalyzer(connection).finalize(job_id, now=NOW + timedelta(minutes=1))
+        assert repository.get_job(job_id) == finalized
+    finally:
+        connection.close()
+
+
+def test_successful_refresh_defect_title_recomputes_hard_eligibility_and_signals(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "refresh-defect-signals.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(
+        connection,
+        repository,
+        selection_profile=SelectionProfile.from_explicit(defect_terms=("磕碰",)),
+    )
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title="小米 7S Pro 12+256 边框有磕碰",
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+
+        assert "item-balanced" not in {candidate.item_id for candidate in report.top_candidates}
+        persisted = connection.execute(
+            """
+            SELECT detail_selected, detail_selection_reason, detail_signals_json, score, rank_position
+            FROM research_item WHERE job_id = ? AND item_id = 'item-balanced'
+            """,
+            (job_id,),
+        ).fetchone()
+        assert persisted is not None
+        signals = json.loads(str(persisted["detail_signals_json"]))
+        assert {flag["term"] for flag in signals["defect_flags"]} == {"磕碰"}
+        assert persisted["detail_selected"] == 0
+        assert persisted["detail_selection_reason"] == "explicit_defect"
+        assert persisted["score"] is None and persisted["rank_position"] is None
+    finally:
+        connection.close()
+
+
+def test_successful_refresh_gift_title_recomputes_included_gift_score(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "refresh-gift-signals.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(
+        connection,
+        repository,
+        selection_profile=SelectionProfile.from_explicit(gift_terms=("键盘",)),
+    )
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title="小米 7S Pro 12+256 送键盘",
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+        gift_component = next(
+            component for component in candidate.score_components if component.name == "included_gifts"
+        )
+        signals = json.loads(
+            str(
+                connection.execute(
+                    "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = 'item-balanced'",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+        )
+
+        assert candidate.evidence["selection_profile_included_gift_terms"].value == ["键盘"]
+        assert gift_component.raw_value == 1.5
+        assert [(claim["term"], claim["disposition"]) for claim in signals["gift_claims"]] == [("键盘", "included")]
+    finally:
+        connection.close()
+
+
+def test_successful_refresh_zero_price_is_effective_instead_of_falling_back(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "refresh-zero-price.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(connection, repository)
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title="刷新后零元标题",
+            price_cents=0,
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+        listed = next(
+            item
+            for item in repository.list_candidates(job_id, order_by="price_asc").items
+            if item.item_id == "item-balanced"
+        )
+
+        assert candidate.title == "刷新后零元标题"
+        assert candidate.price_cents == 0
+        assert candidate.price_percentile is None
+        assert candidate.evidence["initial_detail_price_cents"].value == 100_000
+        assert candidate.evidence["refresh_price_applied"].value is True
+        assert listed.price_cents == 0
+    finally:
+        connection.close()
+
+
+def test_latest_successful_refresh_drives_ranking_and_newer_failed_snapshot_cannot_override(
+    tmp_path: Path,
+) -> None:
+    connection = initialize_database(tmp_path / "latest-successful-refresh.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(
+        connection,
+        repository,
+        selection_profile=SelectionProfile.from_explicit(
+            max_price_cents=250_000,
+            defect_terms=("磕碰",),
+        ),
+    )
+    try:
+        connection.execute(
+            """
+            UPDATE item_detail SET title = '初次 2600 标题', price_cents = 260000
+            WHERE job_id = ? AND item_id = 'item-balanced'
+            """,
+            (job_id,),
+        )
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title="成功降价标题，无磕碰",
+            price_cents=230_000,
+        )
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=6),
+            attempt_status="permanent_failure",
+            attempt_number=2,
+            title="失败快照边框有磕碰，不得生效",
+            price_cents=900_000,
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+
+        assert candidate.title == "成功降价标题，无磕碰"
+        assert candidate.price_cents == 230_000
+        assert candidate.evidence["initial_detail_title"].value == "初次 2600 标题"
+        assert candidate.evidence["initial_detail_price_cents"].value == 260_000
+        assert candidate.evidence["refresh_title_applied"].value is True
+        assert candidate.evidence["refresh_price_applied"].value is True
+        assert candidate.price_percentile is not None
+        assert candidate.preference_match_ratio is None
+        persisted_signals = json.loads(
+            str(
+                connection.execute(
+                    "SELECT detail_signals_json FROM research_item WHERE job_id = ? AND item_id = 'item-balanced'",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+        )
+        assert persisted_signals["defect_flags"] == []
+        persisted = connection.execute(
+            "SELECT score, rank_position FROM research_item WHERE job_id = ? AND item_id = 'item-balanced'",
+            (job_id,),
+        ).fetchone()
+        assert persisted is not None and persisted["score"] is not None and persisted["rank_position"] is not None
+    finally:
+        connection.close()
+
+
+def test_failed_refresh_snapshot_without_success_falls_back_to_initial_detail_values(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "failed-refresh-fallback.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(connection, repository)
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            attempt_status="permanent_failure",
+            title="失败快照不得生效",
+            price_cents=900_000,
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+
+        assert candidate.title == "小米 7S Pro 12+256 自用平板"
+        assert candidate.price_cents == 100_000
+        assert candidate.evidence["refresh_title_applied"].value is False
+        assert candidate.evidence["refresh_price_applied"].value is False
+    finally:
+        connection.close()
+
+
+def test_successful_refresh_with_null_title_and_price_keeps_initial_display_values(tmp_path: Path) -> None:
+    connection = initialize_database(tmp_path / "null-refresh-values.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(connection, repository)
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=NOW + timedelta(minutes=5),
+            title=None,
+            price_cents=None,
+        )
+        connection.commit()
+
+        report = _finalize(connection, ResearchAnalyzer(connection), job_id, now=NOW)
+        candidate = next(candidate for candidate in report.top_candidates if candidate.item_id == "item-balanced")
+
+        assert candidate.title == "小米 7S Pro 12+256 自用平板"
+        assert candidate.price_cents == 100_000
+        assert candidate.evidence["refresh_title_applied"].value is False
+        assert candidate.evidence["refresh_price_applied"].value is False
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("source_state", "source_coverage_state", "source_conclusion", "include_detail_failure"),
+    [
+        (TaskState.COMPLETED, "complete", "修复前列表与详情覆盖完整。", False),
+        (TaskState.PARTIAL, "partial", "修复前仍有一个详情缺口，保持部分覆盖。", True),
+    ],
+)
+def test_terminal_enrichment_repair_restores_source_terminal_metadata_and_closes_ledger(
+    tmp_path: Path,
+    source_state: TaskState,
+    source_coverage_state: str,
+    source_conclusion: str,
+    include_detail_failure: bool,
+) -> None:
+    connection = initialize_database(tmp_path / f"repair-finalize-{source_state.value}.sqlite3")
+    repository = ResearchRepository(connection)
+    job_id = _seed_market(
+        connection,
+        repository,
+        include_detail_failure=include_detail_failure,
+    )
+    repair_key = "terminal-evidence-parse-invalid-legacy-http-v1"
+    source_finished_at = COLLECTED_TO
+    checked_at = NOW + timedelta(minutes=5)
+    try:
+        _insert_refresh_evidence(
+            connection,
+            job_id=job_id,
+            item_id="item-balanced",
+            checked_at=checked_at,
+        )
+        current = repository.get_job(job_id)
+        assert current is not None and current.state is TaskState.ENRICHING
+        connection.execute(
+            """
+            INSERT INTO terminal_enrichment_repair(
+                job_id, repair_key, source_state, source_finished_at,
+                source_coverage_state, source_coverage_conclusion,
+                source_revision, source_analysis_version, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                repair_key,
+                source_state.value,
+                _format_time(source_finished_at),
+                source_coverage_state,
+                source_conclusion,
+                max(0, current.revision - 1),
+                CURRENT_ANALYSIS_VERSION,
+                _format_time(NOW - timedelta(minutes=1)),
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO terminal_enrichment_repair_target(
+                job_id, repair_key, kind, item_id, image_id,
+                original_status, original_reason_code, source_url_sha256
+            ) VALUES (?, ?, 'availability', 'item-balanced', NULL,
+                      'unknown', 'availability_status_invalid', NULL)
+            """,
+            (job_id, repair_key),
+        )
+        connection.commit()
+
+        report = _finalize(
+            connection,
+            ResearchAnalyzer(connection),
+            job_id,
+            now=NOW,
+        )
+
+        terminal = repository.get_job(job_id)
+        repair = connection.execute(
+            """
+            SELECT outcome, closed_at FROM terminal_enrichment_repair
+            WHERE job_id = ? AND repair_key = ?
+            """,
+            (job_id, repair_key),
+        ).fetchone()
+        assert terminal is not None and repair is not None
+        assert terminal.state is source_state
+        assert terminal.coverage_state == source_coverage_state
+        assert terminal.coverage_conclusion == source_conclusion
+        assert terminal.finished_at is not None
+        assert terminal.finished_at >= checked_at
+        assert terminal.finished_at > source_finished_at
+        assert terminal.analysis_version == CURRENT_ANALYSIS_VERSION
+        assert terminal.analysis_revision == terminal.revision
+        assert str(repair["outcome"]) == "completed"
+        assert datetime.fromisoformat(str(repair["closed_at"]).replace("Z", "+00:00")) == terminal.finished_at
+        assert report.state is source_state
+        assert report.coverage_conclusion == source_conclusion
+        assert report.collected_to >= checked_at
+    finally:
+        connection.close()
+
+
 @pytest.mark.asyncio
 async def test_awaiting_shortlist_is_scored_before_selection_and_then_stays_idle(
     tmp_path: Path,
@@ -2449,21 +2938,27 @@ def _insert_refresh_evidence(
     job_id: str,
     item_id: str,
     checked_at: datetime,
+    availability_status: str = "available",
+    attempt_status: str = "succeeded",
+    attempt_number: int = 1,
+    title: str | None = "刷新后的在售状态",
+    price_cents: int | None = 100_000,
 ) -> None:
+    enrichment_status = "succeeded" if attempt_status == "succeeded" else "failed"
     connection.execute(
         """
         UPDATE candidate_enrichment
-        SET availability_requested = 1, availability_status = 'succeeded', updated_at = ?
+        SET availability_requested = 1, availability_status = ?, updated_at = ?
         WHERE job_id = ? AND item_id = ?
         """,
-        (_format_time(checked_at), job_id, item_id),
+        (enrichment_status, _format_time(checked_at), job_id, item_id),
     )
     budget_event_id = _insert_budget_event(
         connection,
         job_id=job_id,
-        reservation_id=f"refresh-{item_id}",
+        reservation_id=f"refresh-{item_id}-{attempt_number}",
         kind="detail",
-        outcome="completed",
+        outcome="completed" if attempt_status == "succeeded" else "failed",
         occurred_at=checked_at,
     )
     attempt = connection.execute(
@@ -2471,12 +2966,14 @@ def _insert_refresh_evidence(
         INSERT INTO shortlist_refresh_attempt(
             job_id, item_id, budget_event_id, attempt_number, status,
             reserved_at, started_at, finished_at
-        ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             job_id,
             item_id,
             budget_event_id,
+            attempt_number,
+            attempt_status,
             _format_time(checked_at),
             _format_time(checked_at),
             _format_time(checked_at),
@@ -2488,10 +2985,18 @@ def _insert_refresh_evidence(
         INSERT INTO shortlist_refresh_snapshot(
             refresh_attempt_id, job_id, item_id, availability_status,
             checked_at, title, price_cents, source, refresh_snapshot_json
-        ) VALUES (?, ?, ?, 'available', ?, '刷新后仍在售', 100000,
-                  'network_response', '{"availability_status":"available"}')
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'network_response', ?)
         """,
-        (int(attempt.lastrowid), job_id, item_id, _format_time(checked_at)),
+        (
+            int(attempt.lastrowid),
+            job_id,
+            item_id,
+            availability_status,
+            _format_time(checked_at),
+            title,
+            price_cents,
+            json.dumps({"availability_status": availability_status}, separators=(",", ":")),
+        ),
     )
 
 

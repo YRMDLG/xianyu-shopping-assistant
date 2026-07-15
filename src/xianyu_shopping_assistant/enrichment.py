@@ -41,6 +41,7 @@ from xianyu_shopping_assistant.safety import (
     PlatformCallBusyError,
     PlatformNavigationError,
     PlatformRecoveryWaitingError,
+    ProcessSafetyLatch,
     ReservationUsedError,
     RiskKind,
     RiskPausedError,
@@ -71,11 +72,32 @@ _POST_SHORTLIST_STATES: Final = frozenset(
     }
 )
 _TERMINAL_EVIDENCE_STATES: Final = frozenset({"not_requested", "succeeded", "failed", "skipped"})
+_TERMINAL_REPAIR_KEY: Final = "terminal-evidence-parse-invalid-legacy-http-v1"
+_LEGACY_IMAGE_REJECTION_CODE: Final = "image_policy_rejected"
 _IMAGE_MIME_TO_FORMAT: Final = {
     "image/jpeg": "JPEG",
     "image/png": "PNG",
     "image/webp": "WEBP",
 }
+_IMAGE_REJECTION_REASON_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "image_actual_size_rejected",
+        "image_body_rejected",
+        "image_decode_failed",
+        "image_declared_size_rejected",
+        "image_dimensions_rejected",
+        "image_encode_failed",
+        "image_encoded_size_rejected",
+        "image_encoding_rejected",
+        "image_final_url_mismatch",
+        "image_format_mismatch",
+        "image_mime_rejected",
+        "image_multiframe_rejected",
+        "image_redirect_rejected",
+        "image_status_rejected",
+        "image_url_rejected",
+    }
+)
 _PROFILE_ID_KEYS: Final = ("sellerId", "seller_id", "userId", "user_id")
 _PROFILE_NAME_KEYS: Final = ("nick", "displayName", "display_name", "uniqueName")
 _PROFILE_SIGNAL_KEYS: Final = frozenset(
@@ -158,6 +180,12 @@ class EnrichmentRunBusyError(EnrichmentError):
 
 class ImageRejectedError(EnrichmentInputError):
     """表示图片来源或内容违反固定安全策略。"""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        if reason_code not in _IMAGE_REJECTION_REASON_CODES:
+            raise EnrichmentInputError("图片拒绝原因码不在固定白名单中。")
+        super().__init__(message)
+        self.reason_code = reason_code
 
 
 class ImageFetchError(EnrichmentError):
@@ -307,26 +335,26 @@ class HttpxImageFetcher:
                 if response.status_code in {403, 429}:
                     raise ImageRiskError(response.status_code)
                 if redirect_url is not None or 300 <= response.status_code <= 399:
-                    raise ImageRejectedError("图片响应发生重定向，已拒绝。")
+                    raise ImageRejectedError("image_redirect_rejected", "图片响应发生重定向，已拒绝。")
                 if response.status_code != 200:
-                    raise ImageRejectedError("图片响应状态不是 200，已拒绝。")
+                    raise ImageRejectedError("image_status_rejected", "图片响应状态不是 200，已拒绝。")
                 if final_url != source_url:
-                    raise ImageRejectedError("图片最终地址与已缓存来源不一致。")
+                    raise ImageRejectedError("image_final_url_mismatch", "图片最终地址与已缓存来源不一致。")
                 content_type = response.headers.get("content-type")
                 if _normalize_content_type(content_type) not in _IMAGE_MIME_TO_FORMAT:
-                    raise ImageRejectedError("图片 MIME 不在 JPEG、PNG、WebP 白名单中。")
+                    raise ImageRejectedError("image_mime_rejected", "图片 MIME 不在 JPEG、PNG、WebP 白名单中。")
                 content_encoding = (response.headers.get("content-encoding") or "").strip().lower()
                 if content_encoding not in {"", "identity"}:
-                    raise ImageRejectedError("图片响应使用了不允许的 HTTP 内容编码。")
+                    raise ImageRejectedError("image_encoding_rejected", "图片响应使用了不允许的 HTTP 内容编码。")
                 content_length = _parse_content_length(response.headers.get("content-length"))
                 if content_length is not None and content_length > self._max_bytes:
-                    raise ImageRejectedError("图片声明大小超过 5 MiB 上限。")
+                    raise ImageRejectedError("image_declared_size_rejected", "图片声明大小超过 5 MiB 上限。")
                 chunks: list[bytes] = []
                 received = 0
                 async for chunk in response.aiter_raw():
                     received += len(chunk)
                     if received > self._max_bytes:
-                        raise ImageRejectedError("图片实际大小超过 5 MiB 上限。")
+                        raise ImageRejectedError("image_actual_size_rejected", "图片实际大小超过 5 MiB 上限。")
                     chunks.append(chunk)
                 return ImageFetchCapture(
                     status_code=response.status_code,
@@ -422,24 +450,24 @@ def sanitize_image_capture(
     _validate_image_url(source_url)
     _validate_image_url(capture.final_url)
     if capture.redirect_url is not None or 300 <= capture.status_code <= 399:
-        raise ImageRejectedError("图片响应发生重定向，已拒绝。")
+        raise ImageRejectedError("image_redirect_rejected", "图片响应发生重定向，已拒绝。")
     if capture.status_code != 200:
-        raise ImageRejectedError("图片响应状态不是 200，已拒绝。")
+        raise ImageRejectedError("image_status_rejected", "图片响应状态不是 200，已拒绝。")
     if capture.final_url != source_url:
-        raise ImageRejectedError("图片最终地址与已缓存来源不一致。")
+        raise ImageRejectedError("image_final_url_mismatch", "图片最终地址与已缓存来源不一致。")
     if capture.content_length is not None:
         if type(capture.content_length) is not int or capture.content_length < 0:
-            raise ImageRejectedError("图片 Content-Length 无效。")
+            raise ImageRejectedError("image_declared_size_rejected", "图片 Content-Length 无效。")
         if capture.content_length > DEFAULT_SAFETY_POLICY.max_image_bytes:
-            raise ImageRejectedError("图片声明大小超过 5 MiB 上限。")
+            raise ImageRejectedError("image_declared_size_rejected", "图片声明大小超过 5 MiB 上限。")
     body = _require_image_body(capture.body)
     if len(body) > DEFAULT_SAFETY_POLICY.max_image_bytes:
-        raise ImageRejectedError("图片实际大小超过 5 MiB 上限。")
+        raise ImageRejectedError("image_actual_size_rejected", "图片实际大小超过 5 MiB 上限。")
 
     mime_type = _normalize_content_type(capture.content_type)
     expected_format = _IMAGE_MIME_TO_FORMAT.get(mime_type)
     if expected_format is None:
-        raise ImageRejectedError("图片 MIME 不在 JPEG、PNG、WebP 白名单中。")
+        raise ImageRejectedError("image_mime_rejected", "图片 MIME 不在 JPEG、PNG、WebP 白名单中。")
 
     try:
         with warnings.catch_warnings():
@@ -450,16 +478,16 @@ def sanitize_image_capture(
                 animated = bool(getattr(probe, "is_animated", False))
                 width, height = probe.size
                 if actual_format != expected_format:
-                    raise ImageRejectedError("图片 MIME 与实际格式不一致。")
+                    raise ImageRejectedError("image_format_mismatch", "图片 MIME 与实际格式不一致。")
                 if frame_count != 1 or animated:
-                    raise ImageRejectedError("动画或多帧图片不进入 AI 会话。")
+                    raise ImageRejectedError("image_multiframe_rejected", "动画或多帧图片不进入 AI 会话。")
                 if width < 1 or height < 1 or width * height > _MAX_SOURCE_IMAGE_PIXELS:
-                    raise ImageRejectedError("图片像素规模超过安全上限。")
+                    raise ImageRejectedError("image_dimensions_rejected", "图片像素规模超过安全上限。")
                 probe.verify()
 
             with Image.open(io.BytesIO(body)) as decoded:
                 if int(getattr(decoded, "n_frames", 1)) != 1:
-                    raise ImageRejectedError("动画或多帧图片不进入 AI 会话。")
+                    raise ImageRejectedError("image_multiframe_rejected", "动画或多帧图片不进入 AI 会话。")
                 oriented = ImageOps.exif_transpose(decoded)
                 flattened = _flatten_to_rgb(oriented)
                 flattened.thumbnail(
@@ -473,17 +501,19 @@ def sanitize_image_capture(
                 cleaned.paste(flattened)
     except ImageRejectedError:
         raise
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning, UnidentifiedImageError, OSError, ValueError):
-        raise ImageRejectedError("图片无法安全解码。") from None
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ImageRejectedError("image_dimensions_rejected", "图片像素规模超过安全上限。") from None
+    except (UnidentifiedImageError, OSError, ValueError):
+        raise ImageRejectedError("image_decode_failed", "图片无法安全解码。") from None
 
     output = io.BytesIO()
     try:
         cleaned.save(output, format="JPEG", quality=90, optimize=True)
     except OSError:
-        raise ImageRejectedError("图片无法安全重编码。") from None
+        raise ImageRejectedError("image_encode_failed", "图片无法安全重编码。") from None
     body = output.getvalue()
     if not body or len(body) > DEFAULT_SAFETY_POLICY.max_image_bytes:
-        raise ImageRejectedError("净化后的图片超过 5 MiB 上限。")
+        raise ImageRejectedError("image_encoded_size_rejected", "净化后的图片超过 5 MiB 上限。")
     return SanitizedImage(
         mime_type="image/jpeg",
         body=body,
@@ -506,6 +536,7 @@ class ResearchEnricher:
         detail_platform: ItemRefreshPlatform | None = None,
         clock: Callable[[], datetime] | None = None,
         login_available: Callable[[], bool] | None = None,
+        process_latch: ProcessSafetyLatch | None = None,
     ) -> None:
         if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
             raise EnrichmentStateError("数据库连接必须启用外键约束。")
@@ -518,7 +549,7 @@ class ResearchEnricher:
         self._login_available = login_available if login_available is not None else (lambda: False)
         self._jobs = ResearchRepository(connection)
         self._leases = WorkerLeaseRepository(connection)
-        self._safety = SafetyRepository(connection)
+        self._safety = SafetyRepository(connection, process_latch=process_latch)
         self._run_lock = asyncio.Lock()
 
     def submit_shortlist(
@@ -528,6 +559,8 @@ class ResearchEnricher:
         seller_candidate_ids: Sequence[str],
         image_candidate_ids: Sequence[str] = (),
         availability_candidate_ids: Sequence[str] = (),
+        retry_failed: bool = False,
+        confirm_retry: bool = False,
         now: datetime | None = None,
     ) -> JobRecord:
         """原子校验短名单，按调用顺序建立补证据队列。"""
@@ -554,12 +587,15 @@ class ResearchEnricher:
             raise EnrichmentInputError("图片候选必须是卖家候选的子集。")
         if not set(availability).issubset(sellers):
             raise EnrichmentInputError("在售刷新候选必须是卖家候选的子集。")
+        if retry_failed != confirm_retry:
+            raise EnrichmentInputError("终态修复必须同时明确请求并确认。")
 
         timestamp = _format_time(_ensure_utc(now))
         with self._transaction():
             job = self._connection.execute(
                 """
-                SELECT state, revision, cancel_requested, analysis_version, analysis_revision
+                SELECT state, revision, cancel_requested, analysis_version, analysis_revision,
+                       finished_at, coverage_state, coverage_conclusion
                 FROM research_job WHERE job_id = ?
                 """,
                 (normalized_job_id,),
@@ -622,7 +658,19 @@ class ResearchEnricher:
                     or not _shortlist_matches(existing, sellers, images, availability)
                 ):
                     raise EnrichmentInputError("该任务已经提交过不同的短名单。")
+                if retry_failed:
+                    self._reopen_terminal_repair(
+                        normalized_job_id,
+                        job=job,
+                        state=state,
+                        sellers=sellers,
+                        images=images,
+                        availability=availability,
+                        timestamp=timestamp,
+                    )
             else:
+                if retry_failed:
+                    raise EnrichmentStateError("终态修复只能用于已经完成补证据的原短名单。")
                 if state is not TaskState.AWAITING_SHORTLIST or bool(job["cancel_requested"]):
                     raise EnrichmentStateError("当前任务不在等待短名单阶段。")
                 if (
@@ -694,6 +742,177 @@ class ResearchEnricher:
         if result is None:
             raise EnrichmentPersistenceError("短名单提交后无法读取研究任务。")
         return result
+
+    def _reopen_terminal_repair(
+        self,
+        job_id: str,
+        *,
+        job: sqlite3.Row,
+        state: TaskState,
+        sellers: tuple[str, ...],
+        images: tuple[str, ...],
+        availability: tuple[str, ...],
+        timestamp: str,
+    ) -> None:
+        if state not in {TaskState.COMPLETED, TaskState.PARTIAL}:
+            raise EnrichmentStateError("只有 completed 或 partial 任务可以执行终态证据修复。")
+        if bool(job["cancel_requested"]) or job["finished_at"] is None:
+            raise EnrichmentStateError("任务尚未形成可修复的终态快照。")
+        if (
+            int(job["analysis_version"]) != CURRENT_ANALYSIS_VERSION
+            or int(job["analysis_revision"]) != int(job["revision"])
+            or not is_analysis_snapshot_current(self._connection, job_id)
+        ):
+            raise EnrichmentStateError("终态分析快照已过期，禁止基于旧短名单重试。")
+        coverage_state = str(job["coverage_state"])
+        coverage_conclusion = job["coverage_conclusion"]
+        if (
+            coverage_state not in {"complete", "partial"}
+            or not isinstance(coverage_conclusion, str)
+            or not coverage_conclusion.strip()
+        ):
+            raise EnrichmentStateError("终态覆盖结论不完整，禁止修复。")
+
+        pause = self._safety.get_pause_snapshot()
+        if pause.risk_paused or pause.login_paused or pause.process_failed_closed:
+            raise EnrichmentStateError("安全闸门或登录闸门已暂停，禁止终态重试。")
+        gate = self._connection.execute(
+            "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+        ).fetchone()
+        if gate is None or gate["active_operation_id"] is not None:
+            raise EnrichmentStateError("当前存在平台操作或安全闸门缺失，禁止终态重试。")
+        try:
+            login_available = self._login_available()
+        except Exception:
+            login_available = False
+        if not login_available:
+            raise EnrichmentStateError("当前没有可用的专用登录态，禁止终态重试。")
+        previous = self._connection.execute(
+            "SELECT 1 FROM terminal_enrichment_repair WHERE job_id = ? AND repair_key = ?",
+            (job_id, _TERMINAL_REPAIR_KEY),
+        ).fetchone()
+        if previous is not None:
+            raise EnrichmentStateError("该终态证据修复已经执行过，禁止再次重试。")
+
+        availability_targets = _legacy_availability_repair_targets(
+            self._connection,
+            job_id,
+            availability,
+        )
+        image_targets = _legacy_image_repair_targets(
+            self._connection,
+            job_id,
+            images,
+        )
+        if not availability_targets and not image_targets:
+            raise EnrichmentStateError("原短名单中没有命中固定白名单的旧失败证据。")
+
+        self._connection.execute(
+            """
+            INSERT INTO terminal_enrichment_repair(
+                job_id, repair_key, source_state, source_finished_at,
+                source_coverage_state, source_coverage_conclusion, source_revision,
+                source_analysis_version, started_at, outcome
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+            """,
+            (
+                job_id,
+                _TERMINAL_REPAIR_KEY,
+                state.value,
+                str(job["finished_at"]),
+                coverage_state,
+                coverage_conclusion,
+                int(job["revision"]),
+                int(job["analysis_version"]),
+                timestamp,
+            ),
+        )
+        for item_id in availability_targets:
+            self._connection.execute(
+                """
+                INSERT INTO terminal_enrichment_repair_target(
+                    job_id, repair_key, kind, item_id, image_id, original_status,
+                    original_reason_code, source_url_sha256
+                ) VALUES (?, ?, 'availability', ?, NULL, 'unknown',
+                          'availability_status_invalid', NULL)
+                """,
+                (job_id, _TERMINAL_REPAIR_KEY, item_id),
+            )
+            cursor = self._connection.execute(
+                """
+                UPDATE candidate_enrichment
+                SET availability_status = 'pending', updated_at = ?
+                WHERE job_id = ? AND item_id = ? AND availability_requested = 1
+                  AND availability_status = 'succeeded'
+                """,
+                (timestamp, job_id, item_id),
+            )
+            if cursor.rowcount != 1:
+                raise EnrichmentPersistenceError("在售修复目标状态已经变化，全部变更已回滚。")
+
+        image_items: set[str] = set()
+        for image_id, item_id, source_url, normalized_url in image_targets:
+            self._connection.execute(
+                """
+                INSERT INTO terminal_enrichment_repair_target(
+                    job_id, repair_key, kind, item_id, image_id, original_status,
+                    original_reason_code, source_url_sha256
+                ) VALUES (?, ?, 'image', ?, ?, 'rejected', ?, ?)
+                """,
+                (
+                    job_id,
+                    _TERMINAL_REPAIR_KEY,
+                    item_id,
+                    image_id,
+                    _LEGACY_IMAGE_REJECTION_CODE,
+                    sha256(source_url.encode("utf-8")).hexdigest(),
+                ),
+            )
+            cursor = self._connection.execute(
+                """
+                UPDATE item_image
+                SET source_url = ?, status = 'metadata_only', mime_type = NULL,
+                    byte_size = NULL, width = NULL, height = NULL, sha256 = NULL,
+                    cached_name = NULL, rejection_reason = NULL, collected_at = NULL
+                WHERE image_id = ? AND job_id = ? AND item_id = ?
+                  AND status = 'rejected' AND rejection_reason = ?
+                """,
+                (
+                    normalized_url,
+                    image_id,
+                    job_id,
+                    item_id,
+                    _LEGACY_IMAGE_REJECTION_CODE,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise EnrichmentPersistenceError("图片修复目标状态已经变化，全部变更已回滚。")
+            image_items.add(item_id)
+        for item_id in image_items:
+            cursor = self._connection.execute(
+                """
+                UPDATE candidate_enrichment
+                SET image_status = 'pending', updated_at = ?
+                WHERE job_id = ? AND item_id = ? AND image_requested = 1
+                  AND image_status = 'failed'
+                """,
+                (timestamp, job_id, item_id),
+            )
+            if cursor.rowcount != 1:
+                raise EnrichmentPersistenceError("图片候选修复状态已经变化，全部变更已回滚。")
+
+        cursor = self._connection.execute(
+            """
+            UPDATE research_job
+            SET state = 'enriching', finished_at = NULL, resume_at = NULL,
+                pause_reason = NULL, blocked_from_state = NULL, updated_at = ?,
+                analysis_version = 0, analysis_revision = 0, revision = revision + 1
+            WHERE job_id = ? AND state = ? AND revision = ? AND cancel_requested = 0
+            """,
+            (timestamp, job_id, state.value, int(job["revision"])),
+        )
+        if cursor.rowcount != 1:
+            raise EnrichmentPersistenceError("终态修复重开时任务状态已经变化，全部变更已回滚。")
 
     async def run_step(
         self,
@@ -987,9 +1206,9 @@ class ResearchEnricher:
             return
         except SafetyError:
             raise
-        except ImageRejectedError:
+        except ImageRejectedError as error:
             status = "rejected"
-            reason = "image_policy_rejected"
+            reason = error.reason_code
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1123,12 +1342,15 @@ class ResearchEnricher:
         now: datetime,
     ) -> bool:
         snapshot = self._connection.execute(
-            "SELECT 1 FROM shortlist_refresh_snapshot WHERE job_id = ? AND item_id = ?",
+            """
+            SELECT refresh_attempt_id FROM latest_shortlist_refresh_snapshot
+            WHERE job_id = ? AND item_id = ?
+            """,
             (job.job_id, item_id),
         ).fetchone()
         called_attempt = self._connection.execute(
             """
-            SELECT attempt.status
+            SELECT attempt.refresh_attempt_id, attempt.attempt_number, attempt.status
             FROM shortlist_refresh_attempt attempt
             JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
             WHERE attempt.job_id = ? AND attempt.item_id = ?
@@ -1137,10 +1359,24 @@ class ResearchEnricher:
             """,
             (job.job_id, item_id),
         ).fetchone()
-        if snapshot is None and called_attempt is None:
+        repair_target = _active_terminal_repair_target(
+            self._connection,
+            job_id=job.job_id,
+            item_id=item_id,
+            kind="availability",
+        )
+        if repair_target and (called_attempt is None or int(called_attempt["attempt_number"]) == 1):
             return False
-        target_status = "succeeded" if snapshot is not None else "failed"
-        if snapshot is None and str(called_attempt["status"]) in {"reserved", "started"}:
+        if called_attempt is None:
+            if snapshot is None:
+                return False
+            raise EnrichmentStateError("在售刷新快照缺少对应的平台调用记录。")
+        settled_attempt = cast(sqlite3.Row, called_attempt)
+        snapshot_matches_latest_attempt = bool(
+            snapshot is not None and int(snapshot["refresh_attempt_id"]) == int(settled_attempt["refresh_attempt_id"])
+        )
+        target_status = "succeeded" if snapshot_matches_latest_attempt else "failed"
+        if not snapshot_matches_latest_attempt and str(settled_attempt["status"]) in {"reserved", "started"}:
             raise EnrichmentStateError("在售刷新结果未知，必须先由 worker 崩溃恢复收敛。")
         with self._leases.fenced_transaction(worker_fence, now=now):
             if not _enrichment_job_is_current(self._connection, job):
@@ -1669,16 +1905,60 @@ def _prepare_refresh_attempt(
         """,
         (job_id, item_id),
     ).fetchone()
-    called = connection.execute(
-        """
-        SELECT 1 FROM shortlist_refresh_attempt attempt
+    attempt_history = tuple(
+        connection.execute(
+            """
+        SELECT attempt.attempt_number, attempt.status, attempt.error_code,
+               old_event.navigation_kind, old_event.outcome, old_event.platform_called_at,
+               snapshot.refresh_snapshot_id,
+               snapshot.availability_status AS snapshot_status
+        FROM shortlist_refresh_attempt attempt
         JOIN budget_event old_event ON old_event.budget_event_id = attempt.budget_event_id
+        LEFT JOIN shortlist_refresh_snapshot snapshot
+          ON snapshot.refresh_attempt_id = attempt.refresh_attempt_id
         WHERE attempt.job_id = ? AND attempt.item_id = ?
-          AND old_event.platform_called_at IS NOT NULL
-        LIMIT 1
+        ORDER BY attempt.attempt_number
         """,
-        (job_id, item_id),
-    ).fetchone()
+            (job_id, item_id),
+        )
+    )
+    repair_target = _active_terminal_repair_target(
+        connection,
+        job_id=job_id,
+        item_id=item_id,
+        kind="availability",
+    )
+    numbered_history_valid = all(
+        int(row["attempt_number"]) == position for position, row in enumerate(attempt_history, start=1)
+    )
+    repair_base_valid = bool(
+        repair_target
+        and attempt_history
+        and int(attempt_history[0]["attempt_number"]) == 1
+        and str(attempt_history[0]["status"]) == "succeeded"
+        and attempt_history[0]["error_code"] is None
+        and str(attempt_history[0]["navigation_kind"]) == NavigationKind.DETAIL.value
+        and str(attempt_history[0]["outcome"]) == "completed"
+        and attempt_history[0]["platform_called_at"] is not None
+        and attempt_history[0]["refresh_snapshot_id"] is not None
+        and str(attempt_history[0]["snapshot_status"]) == "unknown"
+    )
+    retry_history = attempt_history[1:] if repair_target else attempt_history
+    cancelled_before_call_history_valid = all(
+        str(row["status"]) == "cancelled"
+        and str(row["error_code"]) == "worker_crash_before_platform_call"
+        and str(row["navigation_kind"]) == NavigationKind.DETAIL.value
+        and str(row["outcome"]) == "cancelled_without_call"
+        and row["platform_called_at"] is None
+        and row["refresh_snapshot_id"] is None
+        and row["snapshot_status"] is None
+        for row in retry_history
+    )
+    refresh_history_valid = bool(
+        numbered_history_valid
+        and cancelled_before_call_history_valid
+        and (repair_base_valid if repair_target else True)
+    )
     if (
         event is None
         or str(event["job_id"]) != job_id
@@ -1687,18 +1967,10 @@ def _prepare_refresh_attempt(
         or candidate is None
         or not bool(candidate["availability_requested"])
         or str(candidate["availability_status"]) != "pending"
-        or called is not None
+        or not refresh_history_valid
     ):
         raise EnrichmentStateError("在售刷新预算预留与短名单检查点不一致。")
-    attempt_number = int(
-        connection.execute(
-            """
-            SELECT COALESCE(max(attempt_number), 0) + 1
-            FROM shortlist_refresh_attempt WHERE job_id = ? AND item_id = ?
-            """,
-            (job_id, item_id),
-        ).fetchone()[0]
-    )
+    attempt_number = len(attempt_history) + 1
     connection.execute(
         """
         INSERT INTO shortlist_refresh_attempt(
@@ -2513,6 +2785,165 @@ def _shortlist_matches(
     )
 
 
+def _legacy_availability_repair_targets(
+    connection: sqlite3.Connection,
+    job_id: str,
+    item_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    if not item_ids:
+        return ()
+    placeholders = ",".join("?" for _ in item_ids)
+    rows = tuple(
+        connection.execute(
+            f"""
+            SELECT enrichment.item_id,
+                   enrichment.availability_status AS enrichment_status,
+                   snapshot.availability_status AS snapshot_status,
+                   snapshot.source, snapshot.refresh_snapshot_json,
+                   attempt.attempt_number, attempt.status AS attempt_status,
+                   attempt.error_code, attempt.safe_details_json,
+                   event.navigation_kind, event.platform_called_at, event.outcome
+            FROM candidate_enrichment enrichment
+            LEFT JOIN latest_shortlist_refresh_snapshot snapshot
+              ON snapshot.job_id = enrichment.job_id AND snapshot.item_id = enrichment.item_id
+            LEFT JOIN shortlist_refresh_attempt attempt
+              ON attempt.refresh_attempt_id = snapshot.refresh_attempt_id
+            LEFT JOIN budget_event event
+              ON event.budget_event_id = attempt.budget_event_id
+            WHERE enrichment.job_id = ?
+              AND enrichment.item_id IN ({placeholders})
+              AND enrichment.availability_requested = 1
+            """,
+            (job_id, *item_ids),
+        )
+    )
+    by_item = {str(row["item_id"]): row for row in rows}
+    targets: list[str] = []
+    for item_id in item_ids:
+        row = by_item.get(item_id)
+        if row is None:
+            continue
+        if (
+            str(row["enrichment_status"]) != "succeeded"
+            or str(row["snapshot_status"]) != "unknown"
+            or str(row["source"]) != "network_response"
+            or int(row["attempt_number"] or 0) != 1
+            or str(row["attempt_status"]) != "succeeded"
+            or row["error_code"] is not None
+            or str(row["navigation_kind"]) != NavigationKind.DETAIL.value
+            or row["platform_called_at"] is None
+            or str(row["outcome"]) != "completed"
+            or not _legacy_invalid_availability_evidence(row["safe_details_json"])
+            or not _legacy_invalid_availability_evidence(row["refresh_snapshot_json"])
+        ):
+            continue
+        targets.append(item_id)
+    return tuple(targets)
+
+
+def _legacy_image_repair_targets(
+    connection: sqlite3.Connection,
+    job_id: str,
+    item_ids: tuple[str, ...],
+) -> tuple[tuple[int, str, str, str], ...]:
+    if not item_ids:
+        return ()
+    placeholders = ",".join("?" for _ in item_ids)
+    rows = tuple(
+        connection.execute(
+            f"""
+            SELECT image.image_id, image.item_id, image.source_url, image.source_host,
+                   image.status, image.rejection_reason, image.mime_type, image.byte_size,
+                   image.width, image.height, image.sha256, image.cached_name,
+                   enrichment.image_status,
+                   refresh.availability_status AS refreshed_availability_status
+            FROM item_image image
+            JOIN candidate_enrichment enrichment
+              ON enrichment.job_id = image.job_id AND enrichment.item_id = image.item_id
+            LEFT JOIN latest_shortlist_refresh_snapshot refresh
+              ON refresh.job_id = image.job_id AND refresh.item_id = image.item_id
+            WHERE image.job_id = ? AND image.item_id IN ({placeholders})
+              AND image.position <= ? AND enrichment.image_requested = 1
+            ORDER BY enrichment.shortlist_rank, image.position
+            """,
+            (job_id, *item_ids, DEFAULT_SAFETY_POLICY.max_images_per_candidate),
+        )
+    )
+    targets: list[tuple[int, str, str, str]] = []
+    for row in rows:
+        if (
+            str(row["image_status"]) != "failed"
+            or str(row["status"]) != "rejected"
+            or str(row["rejection_reason"]) != _LEGACY_IMAGE_REJECTION_CODE
+            or str(row["refreshed_availability_status"] or "") == "unavailable"
+            or any(
+                row[column] is not None
+                for column in ("mime_type", "byte_size", "width", "height", "sha256", "cached_name")
+            )
+        ):
+            continue
+        source_url = str(row["source_url"])
+        normalized_url = normalize_allowed_image_url(source_url)
+        if normalized_url is None or normalized_url == source_url:
+            continue
+        try:
+            source = urlsplit(source_url)
+            normalized = urlsplit(normalized_url)
+        except ValueError:
+            continue
+        source_host = (source.hostname or "").casefold()
+        if (
+            source.scheme.casefold() != "http"
+            or source_host != str(row["source_host"]).casefold()
+            or normalized.scheme != "https"
+            or normalized.hostname != source_host
+        ):
+            continue
+        targets.append((int(row["image_id"]), str(row["item_id"]), source_url, normalized_url))
+    return tuple(targets)
+
+
+def _legacy_invalid_availability_evidence(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed: object = json.loads(value)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    mapping = cast(dict[object, object], parsed)
+    if mapping.get("source") != "network_response" or mapping.get("availability_status") != "unknown":
+        return False
+    issues = mapping.get("issues")
+    if not isinstance(issues, list):
+        return False
+    issue_values = cast(list[object], issues)
+    return "availability_status_invalid" in issue_values and all(isinstance(issue, str) for issue in issue_values)
+
+
+def _active_terminal_repair_target(
+    connection: sqlite3.Connection,
+    *,
+    job_id: str,
+    item_id: str,
+    kind: str,
+) -> bool:
+    row = connection.execute(
+        """
+        SELECT 1
+        FROM terminal_enrichment_repair_target target
+        JOIN terminal_enrichment_repair repair
+          ON repair.job_id = target.job_id AND repair.repair_key = target.repair_key
+        WHERE target.job_id = ? AND target.item_id = ? AND target.kind = ?
+          AND repair.outcome = 'active'
+        LIMIT 1
+        """,
+        (job_id, item_id, kind),
+    ).fetchone()
+    return row is not None
+
+
 def _validate_candidate_ids(
     values: Sequence[str],
     *,
@@ -2556,12 +2987,12 @@ def _validate_seller_final_url(url: object, expected_seller_id: str) -> None:
 
 def _validate_image_url(url: object) -> None:
     if not isinstance(url, str) or not url or len(url) > 4096:
-        raise ImageRejectedError("图片地址无效。")
+        raise ImageRejectedError("image_url_rejected", "图片地址无效。")
     try:
         parsed = urlsplit(url)
         port = parsed.port
     except ValueError:
-        raise ImageRejectedError("图片地址无法安全解析。") from None
+        raise ImageRejectedError("image_url_rejected", "图片地址无法安全解析。") from None
     if (
         parsed.scheme.lower() != "https"
         or (parsed.hostname or "").lower() not in ALLOWED_IMAGE_HOSTS
@@ -2571,7 +3002,7 @@ def _validate_image_url(url: object) -> None:
         or not parsed.path
         or parsed.fragment
     ):
-        raise ImageRejectedError("图片地址未通过 HTTPS、域名或端口白名单。")
+        raise ImageRejectedError("image_url_rejected", "图片地址未通过 HTTPS、域名或端口白名单。")
 
 
 def _parse_content_length(value: str | None) -> int | None:
@@ -2579,7 +3010,7 @@ def _parse_content_length(value: str | None) -> int | None:
         return None
     stripped = value.strip()
     if not stripped.isascii() or not stripped.isdigit():
-        raise ImageRejectedError("图片 Content-Length 无效。")
+        raise ImageRejectedError("image_declared_size_rejected", "图片 Content-Length 无效。")
     return int(stripped)
 
 
@@ -2591,7 +3022,7 @@ def _normalize_content_type(value: str | None) -> str:
 
 def _require_image_body(value: object) -> bytes:
     if not isinstance(value, bytes) or not value:
-        raise ImageRejectedError("图片正文为空或类型无效。")
+        raise ImageRejectedError("image_body_rejected", "图片正文为空或类型无效。")
     return value
 
 

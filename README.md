@@ -74,6 +74,14 @@ codex plugin list --json
 
 最终答复应包含采集时间、关键词分别对应的页数和停止原因、原始数和去重数、相关性分类、详情/卖家/图片成功率、筛选档案 hash/revision、缓存状态、请求指纹、平台导航计数、覆盖结论，以及 0 至 3 个有真实证据的建议。公开信用缺失或来源冲突不能当作合格；一次性刷新明确不可用的商品不得推荐，状态未知只能作为待人工确认的条件备选。跨新任务恢复终态短名单时，每个推荐都必须从缓存详情自带的候选摘要恢复商品链接、价格百分位、评分组成、风险标签、详情信号和在售证据；缺少该摘要的候选不能推荐。证据不足时，合理结果可能是少于 3 个、本轮推荐 0 个或明确不建议购买。
 
+短名单刷新后的标题、价格和在售状态按同一规则生效：只在所有 `status=succeeded` 的刷新 attempt 中选择编号最新的一次；非空刷新标题覆盖初次详情标题，刷新价格包括 `0` 在内都会覆盖初次详情价格。后续失败或暂停的 attempt 即使留下异常快照也不会覆盖较早的成功刷新。终态会用生效标题重新计算相关性、瑕疵和赠品信号；最终硬筛、市场统计、评分、候选分页与排序、详情、报告和导出统一使用这些生效值，初次详情值与刷新值仍分别保留为审计证据。
+
+`xianyu_enrich_candidates` 的 `retry_failed` 和 `confirm_retry` 均默认为 `false`。普通研究以及未传这两个字段的旧调用不会重试已经终结的补证据步骤。只有两者同时为 `true`、任务已经是 `completed` 或 `partial`，并且提交的卖家、图片和在售候选集合与原持久短名单完全一致时，服务端才允许同一内部修复键执行一次兼容修复。
+
+该修复只处理两类旧记录。旧在售记录必须同时具有 `network_response` 来源的 attempt 与 snapshot，二者都保存为 `unknown` 且包含 `availability_status_invalid`；首次 attempt 还必须成功完成真实详情导航且没有错误码。历史脱敏快照没有保存原始 `itemStatus` 值，因此这些条件只能证明旧 parse-invalid 证据适合一次重核验，不能证明当时的具体上游字段形态。另一类是来源可安全升级到固定 HTTPS 阿里 CDN 的 legacy HTTP 图片，且旧拒绝原因精确为 `image_policy_rejected`。修复不重新选择候选，不重试卖家画像、明确 `unavailable`、403/429、当前具体图片策略拒绝或其他失败。全局风险闸门一旦暂停，双确认也绝不产生重试；应按“诊断与风险恢复”处理，而不是重复调用工具。
+
+研究报告在同一个 SQLite 只读快照中组装。若多个 MCP companion 同时活动并在读取前后改变任务 revision，`xianyu_get_research_report` 返回可重试的 `report_snapshot_changed`，不会在单次报告内混合 revision。Codex 必须丢弃该次报告和同 revision 的终态详情，重新读取一次最新进度后再读取整套终态证据，并在完成后复核 progress revision；连续第二次变化时停止并报告快照不稳定。
+
 ## 任务状态
 
 | 状态 | 含义与操作 |
@@ -151,7 +159,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -PurgeData -
 
 ## 导出数据
 
-只有明确要求时，Codex 才会调用导出工具。格式仅支持 UTF-8 `jsonl` 或带公式注入防护的 `csv`，文件只能写入 `%LOCALAPPDATA%\XianyuShoppingAssistant\exports`。当前导出 schema 为 v4，首条 metadata 记录的 `schema_version` 可用于识别格式；全部候选（包括列表硬筛跳过项）及其每次历史列表快照都会保留白名单清洗、最多 300 字的 `list_excerpt`。v4 仅导出通过 HTTPS、精确阿里图片域名、userinfo、端口和路径校验的公开列表 `thumbnail_url`；不导出详情图片 `source_url`、原始页面对象、本地缓存名或路径、Cookie 和其他凭据。工具会返回记录数和 SHA-256；导出文件不是加密文件，应按包含公开商品与卖家数据的普通数据集保管。
+只有明确要求时，Codex 才会调用导出工具。格式仅支持 UTF-8 `jsonl` 或带公式注入防护的 `csv`，文件只能写入 `%LOCALAPPDATA%\XianyuShoppingAssistant\exports`。当前导出 schema 为 v5，首条 metadata 记录的 `schema_version` 可用于识别格式；顶层 `title`、`price_cents` 使用最新成功刷新的生效值，`initial_title`、`initial_price_cents` 保留初次详情审计值。全部候选（包括列表硬筛跳过项）及其每次历史列表快照都会保留白名单清洗、最多 300 字的 `list_excerpt`。v5 仅导出通过 HTTPS、精确阿里图片域名、userinfo、端口和路径校验的公开列表 `thumbnail_url`；不导出详情图片 `source_url`、原始页面对象、本地缓存名或路径、Cookie 和其他凭据。工具会返回记录数和 SHA-256；导出文件不是加密文件，应按包含公开商品与卖家数据的普通数据集保管。
 
 ## 开发与验证
 

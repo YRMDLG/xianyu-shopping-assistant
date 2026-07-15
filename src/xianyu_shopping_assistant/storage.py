@@ -14,7 +14,7 @@ from typing import Final, TypedDict, cast
 
 from xianyu_shopping_assistant.snapshot_evidence import LATEST_ITEM_SNAPSHOT_EVIDENCE_VIEW_SQL
 
-LATEST_SCHEMA_VERSION: Final = 10
+LATEST_SCHEMA_VERSION: Final = 11
 
 
 class StorageError(RuntimeError):
@@ -1669,6 +1669,154 @@ _MIGRATIONS: Final = (
         data_step="backfill_selection_profiles_v1",
         data_step_version=1,
         data_step_material=_BACKFILL_SELECTION_PROFILES_V1_MATERIAL,
+    ),
+    Migration(
+        version=11,
+        name="add_terminal_enrichment_repair_ledger",
+        statements=(
+            """
+            CREATE TABLE shortlist_refresh_snapshot_v11 (
+                refresh_snapshot_id INTEGER PRIMARY KEY,
+                refresh_attempt_id INTEGER NOT NULL UNIQUE,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                availability_status TEXT NOT NULL CHECK (
+                    availability_status IN ('available', 'unavailable', 'unknown')
+                ),
+                checked_at TEXT NOT NULL,
+                title TEXT,
+                price_cents INTEGER CHECK (price_cents IS NULL OR price_cents >= 0),
+                source TEXT NOT NULL CHECK (source IN ('network_response', 'dom_fallback')),
+                refresh_snapshot_json TEXT NOT NULL CHECK (
+                    json_valid(refresh_snapshot_json)
+                    AND json_type(refresh_snapshot_json) = 'object'
+                ),
+                FOREIGN KEY (refresh_attempt_id, job_id, item_id)
+                    REFERENCES shortlist_refresh_attempt(
+                        refresh_attempt_id, job_id, item_id
+                    ) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            INSERT INTO shortlist_refresh_snapshot_v11(
+                refresh_snapshot_id, refresh_attempt_id, job_id, item_id,
+                availability_status, checked_at, title, price_cents, source,
+                refresh_snapshot_json
+            )
+            SELECT refresh_snapshot_id, refresh_attempt_id, job_id, item_id,
+                   availability_status, checked_at, title, price_cents, source,
+                   refresh_snapshot_json
+            FROM shortlist_refresh_snapshot
+            """,
+            """
+            DROP TABLE shortlist_refresh_snapshot
+            """,
+            """
+            ALTER TABLE shortlist_refresh_snapshot_v11 RENAME TO shortlist_refresh_snapshot
+            """,
+            """
+            CREATE INDEX shortlist_refresh_snapshot_job_time
+            ON shortlist_refresh_snapshot(job_id, checked_at, item_id)
+            """,
+            """
+            CREATE INDEX shortlist_refresh_snapshot_latest
+            ON shortlist_refresh_snapshot(job_id, item_id, refresh_attempt_id DESC)
+            """,
+            """
+            CREATE VIEW latest_shortlist_refresh_snapshot AS
+            SELECT snapshot.*
+            FROM shortlist_refresh_snapshot snapshot
+            WHERE NOT EXISTS (
+                SELECT 1 FROM shortlist_refresh_snapshot newer
+                WHERE newer.job_id = snapshot.job_id
+                  AND newer.item_id = snapshot.item_id
+                  AND newer.refresh_attempt_id > snapshot.refresh_attempt_id
+            )
+            """,
+            """
+            CREATE UNIQUE INDEX item_image_identity
+            ON item_image(image_id, job_id, item_id)
+            """,
+            """
+            CREATE TABLE terminal_enrichment_repair (
+                job_id TEXT NOT NULL,
+                repair_key TEXT NOT NULL CHECK (length(repair_key) BETWEEN 1 AND 80),
+                source_state TEXT NOT NULL CHECK (source_state IN ('completed', 'partial')),
+                source_finished_at TEXT NOT NULL,
+                source_coverage_state TEXT NOT NULL CHECK (
+                    source_coverage_state IN ('complete', 'partial')
+                ),
+                source_coverage_conclusion TEXT NOT NULL,
+                source_revision INTEGER NOT NULL CHECK (source_revision >= 0),
+                source_analysis_version INTEGER NOT NULL CHECK (source_analysis_version >= 0),
+                started_at TEXT NOT NULL,
+                outcome TEXT NOT NULL DEFAULT 'active' CHECK (
+                    outcome IN ('active', 'completed', 'cancelled')
+                ),
+                closed_at TEXT,
+                PRIMARY KEY (job_id, repair_key),
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                CHECK (
+                    (outcome = 'active' AND closed_at IS NULL)
+                    OR (outcome IN ('completed', 'cancelled') AND closed_at IS NOT NULL)
+                )
+            ) STRICT
+            """,
+            """
+            CREATE UNIQUE INDEX terminal_enrichment_repair_once
+            ON terminal_enrichment_repair(job_id, repair_key)
+            """,
+            """
+            CREATE TABLE terminal_enrichment_repair_target (
+                repair_target_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                repair_key TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('availability', 'image')),
+                item_id TEXT NOT NULL,
+                image_id INTEGER,
+                original_status TEXT NOT NULL CHECK (length(original_status) BETWEEN 1 AND 40),
+                original_reason_code TEXT CHECK (
+                    original_reason_code IS NULL
+                    OR length(original_reason_code) BETWEEN 1 AND 80
+                ),
+                source_url_sha256 TEXT CHECK (
+                    source_url_sha256 IS NULL OR length(source_url_sha256) = 64
+                ),
+                FOREIGN KEY (job_id, repair_key)
+                    REFERENCES terminal_enrichment_repair(job_id, repair_key) ON DELETE CASCADE,
+                FOREIGN KEY (job_id, item_id)
+                    REFERENCES candidate_enrichment(job_id, item_id) ON DELETE CASCADE,
+                FOREIGN KEY (image_id, job_id, item_id)
+                    REFERENCES item_image(image_id, job_id, item_id) ON DELETE CASCADE,
+                UNIQUE (job_id, repair_key, kind, item_id, image_id),
+                CHECK (
+                    (
+                        kind = 'availability'
+                        AND image_id IS NULL
+                        AND original_status = 'unknown'
+                        AND original_reason_code = 'availability_status_invalid'
+                        AND source_url_sha256 IS NULL
+                    )
+                    OR (
+                        kind = 'image'
+                        AND image_id IS NOT NULL
+                        AND original_status = 'rejected'
+                        AND original_reason_code = 'image_policy_rejected'
+                        AND source_url_sha256 IS NOT NULL
+                    )
+                )
+            ) STRICT
+            """,
+            """
+            CREATE UNIQUE INDEX terminal_enrichment_repair_availability_target
+            ON terminal_enrichment_repair_target(job_id, repair_key, item_id)
+            WHERE kind = 'availability'
+            """,
+            """
+            CREATE INDEX terminal_enrichment_repair_target_queue
+            ON terminal_enrichment_repair_target(job_id, repair_key, kind, item_id, image_id)
+            """,
+        ),
     ),
 )
 

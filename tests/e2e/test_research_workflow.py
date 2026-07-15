@@ -13,6 +13,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 import pytest
+from mcp.types import ImageContent
 from PIL import Image
 from pydantic import JsonValue
 
@@ -31,6 +32,7 @@ from xianyu_shopping_assistant.enrichment import (
     ResearchPipeline,
     SellerProfileCapture,
 )
+from xianyu_shopping_assistant.mcp_server import create_mcp_server
 from xianyu_shopping_assistant.models import TaskState
 from xianyu_shopping_assistant.registry import RichToolResult
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
@@ -59,6 +61,7 @@ ORIGINAL_KEYWORD = "小米7sPRO12+256"
 ALIAS_KEYWORD = "小米 7S Pro 12+256"
 PLATFORM_STEP = timedelta(seconds=41)
 FIXTURE_PATH = Path(__file__).parents[1] / "fixtures" / "research_scenarios.json"
+MANIFEST_PATH = Path(__file__).parents[2] / "generated" / "tool_manifest.json"
 
 type SearchKey = tuple[str, int, str | None]
 type Scenario = dict[str, object]
@@ -303,6 +306,7 @@ class E2EHarness:
             self.platform,
             self.image_fetcher,
             ImageStore(self.config.paths.images_dir),
+            detail_platform=self.platform,
             clock=self.clock,
             login_available=self._login_available,
         )
@@ -337,6 +341,7 @@ class E2EHarness:
             self.platform,
             self.image_fetcher,
             ImageStore(self.config.paths.images_dir),
+            detail_platform=self.platform,
             clock=self.clock,
             login_available=self._login_available,
         )
@@ -525,6 +530,7 @@ class E2EHarness:
             self.platform,
             self.image_fetcher,
             ImageStore(self.config.paths.images_dir),
+            detail_platform=self.platform,
             clock=self.clock,
             login_available=self._login_available,
         )
@@ -1027,6 +1033,220 @@ async def test_market_workflow_resumes_without_replay_and_exports_complete_datas
         assert _called_budget_count(harness.worker_connection) == len(
             [call for call in harness.platform.calls if call.kind in {"search", "detail", "seller"}]
         )
+    finally:
+        await harness.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_repair_reaches_cached_mcp_image_attachment(
+    tmp_path: Path,
+    research_scenarios: dict[str, Scenario],
+) -> None:
+    scenario = research_scenarios["market"]
+    harness = E2EHarness(tmp_path, scenario)
+    try:
+        job_id = await harness.start(_json_mapping(_object(scenario.get("request"), "market.request")))
+        await harness.drive_to_scored_shortlist()
+        await harness.list_all_candidates()
+        ranked = harness.analyzer.get_ranked_candidates(job_id)
+        assert ranked is not None
+        candidate_id = next(
+            candidate.item_id
+            for candidate in ranked
+            if harness.worker_connection.execute(
+                "SELECT 1 FROM item_image WHERE job_id = ? AND item_id = ? AND position <= 5 LIMIT 1",
+                (job_id, candidate.item_id),
+            ).fetchone()
+            is not None
+        )
+        await harness.invoke(
+            "xianyu_enrich_candidates",
+            {
+                "job_id": job_id,
+                "seller_candidate_ids": [candidate_id],
+                "image_candidate_ids": [candidate_id],
+                "availability_candidate_ids": [candidate_id],
+            },
+        )
+        current = harness.repository.get_job(job_id)
+        assert current is not None and current.state is TaskState.ENRICHING
+        timestamp = harness.clock.value.isoformat(timespec="milliseconds")
+        harness.worker_connection.execute(
+            """
+            UPDATE candidate_enrichment
+            SET seller_status = 'succeeded', image_status = 'failed',
+                availability_status = 'succeeded', updated_at = ?
+            WHERE job_id = ? AND item_id = ?
+            """,
+            (timestamp, job_id, candidate_id),
+        )
+        harness.worker_connection.execute(
+            """
+            UPDATE item_image
+            SET source_url = replace(source_url, 'https://', 'http://'),
+                status = 'rejected', rejection_reason = 'image_policy_rejected',
+                collected_at = ?
+            WHERE job_id = ? AND item_id = ? AND position <= 5
+            """,
+            (timestamp, job_id, candidate_id),
+        )
+        event_id = harness.worker_connection.execute(
+            """
+            INSERT INTO budget_event(
+                reservation_id, job_id, navigation_kind, reserved_at,
+                platform_called_at, outcome
+            ) VALUES (?, ?, 'detail', ?, ?, 'completed')
+            """,
+            (f"legacy-refresh-{candidate_id}", job_id, timestamp, timestamp),
+        ).lastrowid
+        assert event_id is not None
+        legacy_payload = json.dumps(
+            {
+                "source": "network_response",
+                "availability_status": "unknown",
+                "issues": ["availability_status_invalid"],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        attempt_id = harness.worker_connection.execute(
+            """
+            INSERT INTO shortlist_refresh_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at, finished_at, safe_details_json
+            ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?, ?)
+            """,
+            (job_id, candidate_id, event_id, timestamp, timestamp, timestamp, legacy_payload),
+        ).lastrowid
+        assert attempt_id is not None
+        harness.worker_connection.execute(
+            """
+            INSERT INTO shortlist_refresh_snapshot(
+                refresh_attempt_id, job_id, item_id, availability_status,
+                checked_at, title, price_cents, source, refresh_snapshot_json
+            ) VALUES (?, ?, ?, 'unknown', ?, '旧刷新快照', 230000,
+                      'network_response', ?)
+            """,
+            (attempt_id, job_id, candidate_id, timestamp, legacy_payload),
+        )
+        harness.worker_connection.commit()
+        terminal_report = harness.analyzer.finalize(
+            job_id,
+            worker_fence=harness.fence,
+            now=harness.clock.value,
+            _expected_revision=current.revision,
+        )
+        source_terminal = harness.repository.get_job(job_id)
+        assert source_terminal is not None and terminal_report.state is source_terminal.state
+
+        harness.platform.detail_pages[candidate_id] = (
+            ItemDetailCapture(
+                network_payload={
+                    "data": {
+                        "item": {
+                            "itemId": candidate_id,
+                            "title": "小米 Pad 7S Pro 12+256",
+                            "price": "2300",
+                            "availabilityStatus": "available",
+                        }
+                    }
+                },
+                dom_payload=None,
+            ),
+            ResponseEvidence(http_status=200),
+        )
+        reopened = await harness.invoke(
+            "xianyu_enrich_candidates",
+            {
+                "job_id": job_id,
+                "seller_candidate_ids": [candidate_id],
+                "image_candidate_ids": [candidate_id],
+                "availability_candidate_ids": [candidate_id],
+                "retry_failed": True,
+                "confirm_retry": True,
+            },
+        )
+        assert reopened["state"] == "enriching"
+        repaired_terminal = await harness.drive_to_terminal()
+        assert repaired_terminal.state is source_terminal.state
+        assert (
+            harness.worker_connection.execute(
+                "SELECT count(*) FROM shortlist_refresh_snapshot WHERE job_id = ? AND item_id = ?",
+                (job_id, candidate_id),
+            ).fetchone()[0]
+            == 2
+        )
+        assert (
+            harness.worker_connection.execute(
+                """
+            SELECT availability_status FROM latest_shortlist_refresh_snapshot
+            WHERE job_id = ? AND item_id = ?
+            """,
+                (job_id, candidate_id),
+            ).fetchone()[0]
+            == "available"
+        )
+        assert (
+            harness.worker_connection.execute(
+                "SELECT outcome FROM terminal_enrichment_repair WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+            == "completed"
+        )
+        assert (
+            harness.worker_connection.execute(
+                "SELECT count(*) FROM item_image WHERE job_id = ? AND item_id = ? AND status = 'cached'",
+                (job_id, candidate_id),
+            ).fetchone()[0]
+            >= 1
+        )
+
+        harness.reopen_service()
+        progress = await harness.invoke("xianyu_get_research_progress", {"job_id": job_id})
+        details = await harness.invoke(
+            "xianyu_get_candidate_details",
+            {
+                "job_id": job_id,
+                "candidate_ids": [candidate_id],
+                "snapshot_revision": _required_int(progress.get("revision"), "修复后终态 revision"),
+            },
+        )
+        detail = _object(_object_list(details.get("items"), "修复后候选详情")[0], "修复后候选")
+        availability = _object(detail.get("availability"), "修复后在售证据")
+        assert availability.get("initial_status") == "unknown"
+        assert availability.get("refresh_status") == "succeeded"
+        assert availability.get("status") == "available"
+
+        exported = await harness.invoke(
+            "xianyu_export_dataset",
+            {"job_id": job_id, "format": "jsonl", "include_excluded": True},
+        )
+        export_path = Path(_required_text(exported.get("path"), "修复后导出路径"))
+        records = tuple(json.loads(line) for line in export_path.read_text(encoding="utf-8").splitlines())
+        candidate_record = next(
+            record
+            for record in records
+            if record.get("record_type") == "candidate" and record.get("item_id") == candidate_id
+        )
+        refresh_record = _object(candidate_record.get("availability_refresh"), "修复后导出在售刷新")
+        refresh_snapshot = _object(refresh_record.get("snapshot"), "修复后导出在售快照")
+        assert refresh_snapshot.get("availability_status") == "available"
+        assert len(cast(list[object], refresh_record["attempts"])) == 2
+
+        server = create_mcp_server(harness.service, manifest_path=MANIFEST_PATH)
+        image_result = await server.call_tool(
+            "xianyu_get_candidate_images",
+            {
+                "job_id": job_id,
+                "candidate_ids": [candidate_id],
+                "max_images_per_candidate": 5,
+            },
+        )
+        assert image_result.isError is False
+        image_blocks = [block for block in image_result.content if isinstance(block, ImageContent)]
+        assert image_blocks
+        assert all(block.mimeType == "image/jpeg" and block.data for block in image_blocks)
     finally:
         await harness.close()
 

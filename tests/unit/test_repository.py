@@ -404,7 +404,11 @@ def test_repository_stable_and_selection_scan_queries_are_job_scoped(
         statement for statement in statements if "WITH latest_item_snapshot_evidence AS" in statement
     )
     assert len(snapshot_queries) == 2
-    stable_query = next(statement for statement in snapshot_queries if "COALESCE(d.title, snapshot.title)" in statement)
+    stable_query = next(
+        statement
+        for statement in snapshot_queries
+        if "COALESCE(effective.effective_title, snapshot.title)" in statement
+    )
     selection_scan_query = next(
         statement for statement in snapshot_queries if "snapshot.original_price_cents" in statement
     )
@@ -2757,6 +2761,63 @@ def test_cancel_job_only_settles_enrichment_attempts_before_platform_call(
         assert tuple(candidate) == expected_candidate_status
         assert tuple(budget) == ("platform_called",)
         assert tuple(gate) == (operation_id, "platform_called")
+
+
+def test_cancel_job_closes_active_terminal_enrichment_repair_once(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 7, 15, 4, 0, tzinfo=UTC)
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="取消终态证据修复"),
+        now=now,
+    ).job
+    repair_key = "terminal-evidence-parse-invalid-legacy-http-v1"
+    source_finished_at = now - timedelta(minutes=5)
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'enriching', coverage_state = 'partial',
+            coverage_conclusion = '原部分覆盖结论', started_at = ?,
+            finished_at = NULL, revision = revision + 1
+        WHERE job_id = ?
+        """,
+        ((now - timedelta(minutes=10)).isoformat(timespec="milliseconds"), job.job_id),
+    )
+    connection.execute(
+        """
+        INSERT INTO terminal_enrichment_repair(
+            job_id, repair_key, source_state, source_finished_at,
+            source_coverage_state, source_coverage_conclusion,
+            source_revision, source_analysis_version, started_at
+        ) VALUES (?, ?, 'partial', ?, 'partial', '原部分覆盖结论', ?, ?, ?)
+        """,
+        (
+            job.job_id,
+            repair_key,
+            source_finished_at.isoformat(timespec="milliseconds"),
+            job.revision,
+            CURRENT_ANALYSIS_VERSION,
+            now.isoformat(timespec="milliseconds"),
+        ),
+    )
+    connection.commit()
+    cancelled_at = now + timedelta(minutes=1)
+
+    cancelled = repo.cancel_job(job.job_id, now=cancelled_at)
+    repeated = repo.cancel_job(job.job_id, now=cancelled_at + timedelta(minutes=1))
+
+    repair = connection.execute(
+        """
+        SELECT outcome, closed_at FROM terminal_enrichment_repair
+        WHERE job_id = ? AND repair_key = ?
+        """,
+        (job.job_id, repair_key),
+    ).fetchone()
+    assert repair is not None
+    assert tuple(repair) == ("cancelled", cancelled_at.isoformat(timespec="milliseconds"))
+    assert cancelled.state is TaskState.CANCELLED
+    assert repeated == cancelled
 
 
 @pytest.mark.parametrize(

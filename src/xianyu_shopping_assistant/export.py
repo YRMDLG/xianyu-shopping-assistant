@@ -21,11 +21,12 @@ from typing import Final, cast
 from urllib.parse import urlsplit
 
 from xianyu_shopping_assistant.config import APP_DIRECTORY_NAME, normalize_allowed_image_url
+from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.repository import RepositoryError, ResearchRepository, ResearchRequest
 from xianyu_shopping_assistant.snapshot_evidence import JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE
 from xianyu_shopping_assistant.text_matching import normalize_rich_title_text
 
-_EXPORT_SCHEMA_VERSION: Final = 4
+_EXPORT_SCHEMA_VERSION: Final = 5
 _JOB_ID_LENGTH: Final = 32
 _DIGEST_LENGTH: Final = 64
 _MAX_LIST_EXCERPT_LENGTH: Final = 300
@@ -76,6 +77,8 @@ _CSV_COLUMNS: Final = (
     "last_seen_at",
     "title",
     "price_cents",
+    "initial_title",
+    "initial_price_cents",
     "original_price_cents",
     "region",
     "thumbnail_url",
@@ -488,11 +491,25 @@ def _load_dataset_snapshot(
         ),
         "item_id",
     )
+    effective_values = _rows_by_key(
+        connection.execute(
+            f"""
+            WITH {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
+            SELECT * FROM effective_item_values ORDER BY item_id
+            """,
+            (job_id,),
+        ),
+        "item_id",
+    )
     refresh_snapshots = _rows_by_key(
         connection.execute(
-            """
-            SELECT * FROM shortlist_refresh_snapshot
-            WHERE job_id = ? ORDER BY item_id
+            f"""
+            WITH {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
+            SELECT refresh.*
+            FROM effective_item_values effective
+            JOIN shortlist_refresh_snapshot refresh
+              ON refresh.refresh_attempt_id = effective.refresh_attempt_id
+            ORDER BY refresh.item_id
             """,
             (job_id,),
         ),
@@ -533,21 +550,32 @@ def _load_dataset_snapshot(
         attempt_payloads = [_attempt_payload(row) for row in detail_attempts.get(item_id, ())]
         partial_detail = _latest_partial_detail(attempt_payloads)
         partial_seller = None if partial_detail is None else _mapping(partial_detail.get("seller"))
+        effective = effective_values.get(item_id)
         list_title = _snapshot_text(latest_list, "title")
-        title = (
+        initial_title = (
             str(detail_row["title"])
             if detail_row is not None
             else list_title
             if list_title is not None
             else _mapping_optional_text(partial_detail, "title")
         )
+        title = (
+            str(effective["effective_title"])
+            if effective is not None and effective["effective_title"] is not None
+            else initial_title
+        )
         list_price = _snapshot_integer(latest_list, "price_cents")
-        price_cents = (
+        initial_price_cents = (
             int(detail_row["price_cents"])
             if detail_row is not None
             else list_price
             if list_price is not None
             else _mapping_optional_integer(partial_detail, "price_cents")
+        )
+        price_cents = (
+            int(effective["effective_price_cents"])
+            if effective is not None and effective["effective_price_cents"] is not None
+            else initial_price_cents
         )
         list_original_price = _snapshot_optional_integer(latest_list, "original_price_cents")
         original_price_cents = (
@@ -587,6 +615,8 @@ def _load_dataset_snapshot(
                 "last_seen_at": str(item["last_seen_at"]),
                 "title": title,
                 "price_cents": price_cents,
+                "initial_title": initial_title,
+                "initial_price_cents": initial_price_cents,
                 "original_price_cents": original_price_cents,
                 "region": _snapshot_optional_text(latest_list, "region"),
                 "thumbnail_url": thumbnail_url,
@@ -1136,6 +1166,8 @@ def _csv_record(record: Mapping[str, object]) -> tuple[object, ...]:
         record.get("last_seen_at"),
         record.get("title"),
         record.get("price_cents"),
+        record.get("initial_title"),
+        record.get("initial_price_cents"),
         record.get("original_price_cents"),
         record.get("region"),
         record.get("thumbnail_url"),

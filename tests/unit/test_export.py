@@ -326,8 +326,8 @@ def test_list_excerpts_are_auditable_in_jsonl_csv_and_every_list_snapshot(
     metadata = jsonl_records[0]
     candidates = {record["item_id"]: record for record in jsonl_records[1:]}
 
-    assert metadata["schema_version"] == 4
-    assert "-v4-" in jsonl_result.relative_name
+    assert metadata["schema_version"] == 5
+    assert "-v5-" in jsonl_result.relative_name
     assert candidates["item-formula"]["list_excerpt"] == subtitle_excerpt
     assert candidates["item-detail-failed"]["list_excerpt"] == rich_title_excerpt
     assert candidates["item-excluded"]["list_excerpt"] == skipped_excerpt[:300]
@@ -351,7 +351,7 @@ def test_list_excerpts_are_auditable_in_jsonl_csv_and_every_list_snapshot(
     csv_result = exporter.export(context.job_id, ExportFormat.CSV, now=NOW)
     with csv_result.path.open("r", encoding="utf-8", newline="") as stream:
         csv_candidates = {row["item_id"]: row for row in csv.DictReader(stream) if row["record_type"] == "candidate"}
-    assert "-v4-" in csv_result.relative_name
+    assert "-v5-" in csv_result.relative_name
     assert csv_candidates["item-formula"]["list_excerpt"] == subtitle_excerpt
     assert csv_candidates["item-detail-failed"]["list_excerpt"] == rich_title_excerpt
     assert csv_candidates["item-excluded"]["list_excerpt"] == "'" + skipped_excerpt[:300]
@@ -1403,7 +1403,7 @@ def test_export_merges_partial_rediscovery_and_keeps_list_field_provenance(
         if record.get("item_id") == item_id
     )
 
-    assert candidate["schema_version"] == 4
+    assert candidate["schema_version"] == 5
     assert (
         candidate["title"],
         candidate["price_cents"],

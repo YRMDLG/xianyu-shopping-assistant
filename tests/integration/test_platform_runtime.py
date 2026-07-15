@@ -1643,6 +1643,22 @@ def test_dom_capture_bounds_visible_list_summary_and_scopes_detail_images_to_gal
     assert ".slice(0, 30)" in detail_script
 
 
+def test_detail_dom_availability_uses_only_bound_explicit_status_or_enabled_exact_cta() -> None:
+    detail_script = cast(str, platform_module.__dict__["_DETAIL_DOM_SCRIPT"])
+
+    assert "root.querySelectorAll(selector)" in detail_script
+    assert "const availableStatusTexts = new Set(['在售', '售卖中'])" in detail_script
+    assert "const unavailableStatusTexts = new Set(['已售出', '已下架', '交易成功', '已删除'])" in detail_script
+    assert "if (hasAvailableStatus && hasUnavailableStatus) return 'unknown'" in detail_script
+    assert "if (hasUnavailableStatus) return 'unavailable'" in detail_script
+    assert "if (hasAvailableStatus) return 'available'" in detail_script
+    assert "const exactCtaTexts = new Set(['我想要', '立即购买'])" in detail_script
+    assert "!isDisabledAction(node)" in detail_script
+    assert "return hasEnabledExactCta ? 'available' : 'unknown'" in detail_script
+    assert "availability_status: availabilityStatus" in detail_script
+    assert "document.querySelectorAll('button" not in detail_script
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kind", "final_url"),

@@ -22,9 +22,11 @@ from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.collector import ItemDetailCapture
 from xianyu_shopping_assistant.enrichment import (
     CandidateScanIncompleteError,
+    EnrichmentInputError,
     EnrichmentStateError,
     HttpxImageFetcher,
     ImageFetchCapture,
+    ImageRejectedError,
     ImageRiskError,
     ImageStore,
     ResearchEnricher,
@@ -38,6 +40,7 @@ from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository, 
 from xianyu_shopping_assistant.safety import (
     NavigationKind,
     NavigationResponse,
+    ProcessSafetyLatch,
     ResponseEvidence,
     RiskKind,
     RiskSignal,
@@ -205,6 +208,7 @@ class EnrichmentContext:
     image_fetcher: FakeImageFetcher
     image_root: Path
     enricher: ResearchEnricher
+    process_latch: ProcessSafetyLatch
     item_ids: tuple[str, ...]
 
 
@@ -284,6 +288,7 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
     detail_platform = FakeDetailPlatform()
     image_fetcher = FakeImageFetcher()
     image_root = tmp_path / "images"
+    process_latch = ProcessSafetyLatch()
     enricher = ResearchEnricher(
         connection,
         seller_platform,
@@ -292,6 +297,7 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
         detail_platform=detail_platform,
         clock=clock,
         login_available=lambda: True,
+        process_latch=process_latch,
     )
     try:
         yield EnrichmentContext(
@@ -305,6 +311,7 @@ def enrichment_context(tmp_path: Path) -> Iterator[EnrichmentContext]:
             image_fetcher=image_fetcher,
             image_root=image_root,
             enricher=enricher,
+            process_latch=process_latch,
             item_ids=item_ids,
         )
     finally:
@@ -922,6 +929,560 @@ def test_submit_shortlist_remains_idempotent_after_job_reaches_terminal_state(
     assert repeated.revision == terminal.revision
 
 
+@pytest.mark.parametrize(
+    ("retry_failed", "confirm_retry"),
+    [(True, False), (False, True)],
+    ids=("missing-confirmation", "confirmation-without-request"),
+)
+def test_terminal_repair_requires_both_confirmations_without_mutation(
+    enrichment_context: EnrichmentContext,
+    retry_failed: bool,
+    confirm_retry: bool,
+) -> None:
+    context = enrichment_context
+
+    with pytest.raises(EnrichmentInputError):
+        context.enricher.submit_shortlist(
+            context.job.job_id,
+            seller_candidate_ids=context.item_ids[:1],
+            retry_failed=retry_failed,
+            confirm_retry=confirm_retry,
+            now=context.clock.value,
+        )
+
+    assert context.connection.execute("SELECT count(*) FROM terminal_enrichment_repair").fetchone()[0] == 0
+    assert context.repository.get_job(context.job.job_id) == context.job
+
+
+@pytest.mark.asyncio
+async def test_terminal_repair_reopens_only_whitelisted_unknown_and_legacy_http_images(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    terminal, sellers, images, availability = _prepare_legacy_terminal_repair(context)
+    original_snapshot_count = context.connection.execute(
+        "SELECT count(*) FROM shortlist_refresh_snapshot WHERE job_id = ?",
+        (terminal.job_id,),
+    ).fetchone()[0]
+
+    default_repeat = context.enricher.submit_shortlist(
+        terminal.job_id,
+        seller_candidate_ids=sellers,
+        image_candidate_ids=images,
+        availability_candidate_ids=availability,
+        now=context.clock.value,
+    )
+    assert default_repeat == terminal
+    assert context.connection.execute("SELECT count(*) FROM terminal_enrichment_repair").fetchone()[0] == 0
+
+    reopened = context.enricher.submit_shortlist(
+        terminal.job_id,
+        seller_candidate_ids=sellers,
+        image_candidate_ids=images,
+        availability_candidate_ids=availability,
+        retry_failed=True,
+        confirm_retry=True,
+        now=context.clock.value,
+    )
+
+    assert reopened.state is TaskState.ENRICHING
+    assert reopened.revision == terminal.revision + 1
+    assert reopened.finished_at is None
+    assert reopened.coverage_state == terminal.coverage_state
+    assert reopened.coverage_conclusion == terminal.coverage_conclusion
+    assert reopened.analysis_version == 0
+    assert reopened.analysis_revision == 0
+    repair = context.connection.execute("SELECT * FROM terminal_enrichment_repair").fetchone()
+    assert repair is not None
+    assert str(repair["source_state"]) == terminal.state.value
+    assert str(repair["outcome"]) == "active"
+    targets = context.connection.execute(
+        """
+        SELECT kind, item_id, image_id, original_reason_code
+        FROM terminal_enrichment_repair_target
+        ORDER BY kind, item_id, image_id
+        """
+    ).fetchall()
+    assert sum(str(row["kind"]) == "availability" for row in targets) == 3
+    assert sum(str(row["kind"]) == "image" for row in targets) == 5
+    assert {str(row["item_id"]) for row in targets if str(row["kind"]) == "image"} == {sellers[1]}
+    assert {str(row["original_reason_code"]) for row in targets} == {
+        "availability_status_invalid",
+        "image_policy_rejected",
+    }
+
+    statuses = {
+        str(row["item_id"]): row
+        for row in context.connection.execute(
+            """
+            SELECT item_id, seller_status, image_status, availability_status
+            FROM candidate_enrichment WHERE job_id = ?
+            """,
+            (terminal.job_id,),
+        )
+    }
+    assert all(str(row["seller_status"]) == "succeeded" for row in statuses.values())
+    assert str(statuses[sellers[0]]["availability_status"]) == "succeeded"
+    assert str(statuses[sellers[0]]["image_status"]) == "failed"
+    assert str(statuses[sellers[1]]["availability_status"]) == "pending"
+    assert str(statuses[sellers[1]]["image_status"]) == "pending"
+    assert str(statuses[sellers[2]]["availability_status"]) == "pending"
+    assert str(statuses[sellers[2]]["image_status"]) == "failed"
+    assert str(statuses[sellers[3]]["availability_status"]) == "pending"
+    reset_images = context.connection.execute(
+        """
+        SELECT source_url, status, rejection_reason
+        FROM item_image WHERE job_id = ? AND item_id = ? AND position <= 5
+        ORDER BY position
+        """,
+        (terminal.job_id, sellers[1]),
+    ).fetchall()
+    assert len(reset_images) == 5
+    assert all(str(row["source_url"]).startswith("https://gw.alicdn.com/") for row in reset_images)
+    assert all(str(row["status"]) == "metadata_only" and row["rejection_reason"] is None for row in reset_images)
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM shortlist_refresh_snapshot WHERE job_id = ?",
+            (terminal.job_id,),
+        ).fetchone()[0]
+        == original_snapshot_count
+    )
+    assert context.seller_platform.calls == []
+    assert context.image_fetcher.calls == []
+    assert context.detail_platform.calls == []
+
+    await _run_until_evidence_complete(context)
+
+    assert len(context.image_fetcher.calls) == 5
+    assert set(context.detail_platform.calls) == set(sellers[1:])
+    assert context.seller_platform.calls == []
+    attempts = context.connection.execute(
+        """
+        SELECT item_id, group_concat(attempt_number, ',') AS attempts
+        FROM shortlist_refresh_attempt WHERE job_id = ?
+        GROUP BY item_id ORDER BY item_id
+        """,
+        (terminal.job_id,),
+    ).fetchall()
+    attempt_numbers = {str(row["item_id"]): str(row["attempts"]) for row in attempts}
+    assert attempt_numbers[sellers[0]] == "1"
+    assert all(attempt_numbers[item_id] == "1,2" for item_id in sellers[1:])
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM shortlist_refresh_snapshot WHERE job_id = ?",
+            (terminal.job_id,),
+        ).fetchone()[0]
+        == original_snapshot_count + 3
+    )
+    latest = {
+        str(row["item_id"]): str(row["availability_status"])
+        for row in context.connection.execute(
+            "SELECT item_id, availability_status FROM latest_shortlist_refresh_snapshot WHERE job_id = ?",
+            (terminal.job_id,),
+        )
+    }
+    assert latest[sellers[0]] == "unavailable"
+    assert all(latest[item_id] == "available" for item_id in sellers[1:])
+
+    fresh = context.repository.get_job(terminal.job_id)
+    assert fresh is not None
+    report = ResearchAnalyzer(context.connection).finalize(
+        terminal.job_id,
+        worker_fence=context.fence,
+        now=context.clock.value,
+        _expected_revision=fresh.revision,
+    )
+    final = context.repository.get_job(terminal.job_id)
+    assert final is not None and final.state is terminal.state
+    assert final.finished_at is not None
+    assert report.state is terminal.state
+    assert final.coverage_conclusion == terminal.coverage_conclusion
+    repair = context.connection.execute("SELECT outcome, closed_at FROM terminal_enrichment_repair").fetchone()
+    assert repair is not None and tuple(repair) == ("completed", final.finished_at.isoformat(timespec="milliseconds"))
+
+    calls_before = (
+        len(context.image_fetcher.calls),
+        len(context.detail_platform.calls),
+        len(context.seller_platform.calls),
+    )
+    with pytest.raises(EnrichmentStateError):
+        context.enricher.submit_shortlist(
+            final.job_id,
+            seller_candidate_ids=sellers,
+            image_candidate_ids=images,
+            availability_candidate_ids=availability,
+            retry_failed=True,
+            confirm_retry=True,
+            now=context.clock.value,
+        )
+    assert calls_before == (
+        len(context.image_fetcher.calls),
+        len(context.detail_platform.calls),
+        len(context.seller_platform.calls),
+    )
+
+
+@pytest.mark.asyncio
+async def test_terminal_repair_resumes_after_before_call_crash_without_reusing_platform_call(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    terminal, sellers, images, availability = _prepare_legacy_terminal_repair(context)
+    reopened = context.enricher.submit_shortlist(
+        terminal.job_id,
+        seller_candidate_ids=sellers,
+        image_candidate_ids=images,
+        availability_candidate_ids=availability,
+        retry_failed=True,
+        confirm_retry=True,
+        now=context.clock.value,
+    )
+    item_id = sellers[1]
+    timestamp = context.clock.value.isoformat(timespec="milliseconds")
+    event_id = context.connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision,
+            worker_owner_id, worker_fencing_token
+        ) VALUES ('repair-before-call-crash', ?, 'detail', ?, NULL,
+                  'cancelled_without_call', ?, ?, ?)
+        """,
+        (
+            reopened.job_id,
+            timestamp,
+            reopened.revision,
+            context.fence.owner_id,
+            context.fence.fencing_token,
+        ),
+    ).lastrowid
+    assert event_id is not None
+    context.connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at, error_code
+        ) VALUES (?, ?, ?, 2, 'cancelled', ?, ?, ?,
+                  'worker_crash_before_platform_call')
+        """,
+        (reopened.job_id, item_id, event_id, timestamp, timestamp, timestamp),
+    )
+    context.connection.execute(
+        """
+        UPDATE item_image
+        SET status = 'rejected', rejection_reason = 'image_policy_rejected',
+            collected_at = ?
+        WHERE job_id = ? AND status = 'metadata_only'
+        """,
+        (timestamp, reopened.job_id),
+    )
+    context.connection.execute(
+        """
+        UPDATE candidate_enrichment SET image_status = 'failed', updated_at = ?
+        WHERE job_id = ? AND image_status = 'pending'
+        """,
+        (timestamp, reopened.job_id),
+    )
+    context.connection.commit()
+    context.clock.advance()
+
+    await _run_one_step(context)
+
+    attempts = context.connection.execute(
+        """
+        SELECT attempt.attempt_number, attempt.status, attempt.error_code,
+               event.platform_called_at, event.outcome
+        FROM shortlist_refresh_attempt attempt
+        JOIN budget_event event ON event.budget_event_id = attempt.budget_event_id
+        WHERE attempt.job_id = ? AND attempt.item_id = ?
+        ORDER BY attempt.attempt_number
+        """,
+        (reopened.job_id, item_id),
+    ).fetchall()
+    assert [int(row["attempt_number"]) for row in attempts] == [1, 2, 3]
+    assert tuple(attempts[1]) == (
+        2,
+        "cancelled",
+        "worker_crash_before_platform_call",
+        None,
+        "cancelled_without_call",
+    )
+    assert str(attempts[2]["status"]) == "succeeded"
+    assert attempts[2]["platform_called_at"] is not None
+    assert str(attempts[2]["outcome"]) == "completed"
+    assert context.detail_platform.calls == [item_id]
+    latest = context.connection.execute(
+        """
+        SELECT availability_status FROM latest_shortlist_refresh_snapshot
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (reopened.job_id, item_id),
+    ).fetchone()
+    assert latest is not None and str(latest["availability_status"]) == "available"
+
+
+@pytest.mark.asyncio
+async def test_initial_refresh_resumes_after_before_call_crash_with_next_audit_number(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    item_id = context.item_ids[0]
+    submitted = context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=(item_id,),
+        availability_candidate_ids=(item_id,),
+        now=context.clock.value,
+    )
+    timestamp = context.clock.value.isoformat(timespec="milliseconds")
+    context.connection.execute(
+        """
+        UPDATE candidate_enrichment SET seller_status = 'succeeded', updated_at = ?
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (timestamp, submitted.job_id, item_id),
+    )
+    _insert_cancelled_refresh_attempt(
+        context,
+        job=submitted,
+        item_id=item_id,
+        attempt_number=1,
+        reservation_id="initial-before-call-crash",
+    )
+    context.connection.commit()
+    context.clock.advance()
+
+    await _run_one_step(context)
+
+    attempts = context.connection.execute(
+        """
+        SELECT attempt_number, status FROM shortlist_refresh_attempt
+        WHERE job_id = ? AND item_id = ? ORDER BY attempt_number
+        """,
+        (submitted.job_id, item_id),
+    ).fetchall()
+    assert [tuple(row) for row in attempts] == [(1, "cancelled"), (2, "succeeded")]
+    assert context.detail_platform.calls == [item_id]
+
+
+@pytest.mark.asyncio
+async def test_terminal_repair_rejects_unproven_cancelled_attempt_without_platform_call(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    terminal, sellers, images, availability = _prepare_legacy_terminal_repair(context)
+    reopened = context.enricher.submit_shortlist(
+        terminal.job_id,
+        seller_candidate_ids=sellers,
+        image_candidate_ids=images,
+        availability_candidate_ids=availability,
+        retry_failed=True,
+        confirm_retry=True,
+        now=context.clock.value,
+    )
+    item_id = sellers[1]
+    timestamp = context.clock.value.isoformat(timespec="milliseconds")
+    context.connection.execute(
+        """
+        UPDATE item_image
+        SET status = 'rejected', rejection_reason = 'image_policy_rejected', collected_at = ?
+        WHERE job_id = ? AND status = 'metadata_only'
+        """,
+        (timestamp, reopened.job_id),
+    )
+    context.connection.execute(
+        """
+        UPDATE candidate_enrichment SET image_status = 'failed', updated_at = ?
+        WHERE job_id = ? AND image_status = 'pending'
+        """,
+        (timestamp, reopened.job_id),
+    )
+    _insert_cancelled_refresh_attempt(
+        context,
+        job=reopened,
+        item_id=item_id,
+        attempt_number=2,
+        reservation_id="repair-unproven-cancelled-attempt",
+        error_code="cancelled_before_platform_call",
+    )
+    context.connection.commit()
+    context.clock.advance()
+    budget_count = int(
+        context.connection.execute(
+            "SELECT count(*) FROM budget_event WHERE job_id = ?",
+            (reopened.job_id,),
+        ).fetchone()[0]
+    )
+
+    with pytest.raises(EnrichmentStateError):
+        await _run_one_step(context)
+
+    assert context.detail_platform.calls == []
+    assert context.process_latch.failed is True
+    assert (
+        context.connection.execute(
+            "SELECT count(*) FROM budget_event WHERE job_id = ?",
+            (reopened.job_id,),
+        ).fetchone()[0]
+        == budget_count
+    )
+    candidate = context.connection.execute(
+        """
+        SELECT availability_status FROM candidate_enrichment
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (reopened.job_id, item_id),
+    ).fetchone()
+    assert candidate is not None and str(candidate["availability_status"]) == "pending"
+
+
+@pytest.mark.asyncio
+async def test_partial_terminal_repair_matches_production_target_shape_and_restores_metadata(
+    enrichment_context: EnrichmentContext,
+) -> None:
+    context = enrichment_context
+    terminal, sellers, images, availability = _prepare_legacy_terminal_repair(
+        context,
+        terminal_state=TaskState.PARTIAL,
+        production_shape=True,
+    )
+
+    reopened = context.enricher.submit_shortlist(
+        terminal.job_id,
+        seller_candidate_ids=sellers,
+        image_candidate_ids=images,
+        availability_candidate_ids=availability,
+        retry_failed=True,
+        confirm_retry=True,
+        now=context.clock.value,
+    )
+
+    assert reopened.state is TaskState.ENRICHING
+    targets = context.connection.execute(
+        """
+        SELECT kind, count(*) AS target_count
+        FROM terminal_enrichment_repair_target
+        WHERE job_id = ? GROUP BY kind ORDER BY kind
+        """,
+        (terminal.job_id,),
+    ).fetchall()
+    assert {str(row["kind"]): int(row["target_count"]) for row in targets} == {
+        "availability": 8,
+        "image": 18,
+    }
+
+    await _run_until_evidence_complete(context)
+
+    unavailable_ids = {sellers[0], sellers[8]}
+    assert len(context.image_fetcher.calls) == 18
+    assert len(context.detail_platform.calls) == 8
+    assert set(context.detail_platform.calls) == set(sellers) - unavailable_ids
+    attempt_counts = {
+        str(row["item_id"]): int(row["attempt_count"])
+        for row in context.connection.execute(
+            """
+            SELECT item_id, count(*) AS attempt_count
+            FROM shortlist_refresh_attempt WHERE job_id = ?
+            GROUP BY item_id
+            """,
+            (terminal.job_id,),
+        )
+    }
+    assert all(attempt_counts[item_id] == 1 for item_id in unavailable_ids)
+    assert all(attempt_counts[item_id] == 2 for item_id in set(sellers) - unavailable_ids)
+
+    current = context.repository.get_job(terminal.job_id)
+    assert current is not None
+    report = ResearchAnalyzer(context.connection).finalize(
+        terminal.job_id,
+        worker_fence=context.fence,
+        now=context.clock.value,
+        _expected_revision=current.revision,
+    )
+    final = context.repository.get_job(terminal.job_id)
+    assert final is not None
+    assert final.state is TaskState.PARTIAL
+    assert report.state is TaskState.PARTIAL
+    assert final.coverage_state == terminal.coverage_state
+    assert final.coverage_conclusion == terminal.coverage_conclusion
+    assert final.finished_at is not None and terminal.finished_at is not None
+    assert final.finished_at >= terminal.finished_at
+
+
+@pytest.mark.parametrize(
+    "blocked_state",
+    ["risk_paused", "login_paused", "active_operation", "process_failed_closed", "login_unavailable"],
+)
+def test_terminal_repair_safety_gates_reject_without_repair_mutation(
+    enrichment_context: EnrichmentContext,
+    blocked_state: str,
+) -> None:
+    context = enrichment_context
+    terminal, sellers, images, availability = _prepare_legacy_terminal_repair(context)
+    timestamp = context.clock.value.isoformat(timespec="milliseconds")
+    login_available = True
+    if blocked_state == "risk_paused":
+        context.connection.execute(
+            """
+            UPDATE risk_state
+            SET paused = 1, reason_code = 'http_429', detected_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+    elif blocked_state == "login_paused":
+        context.connection.execute(
+            """
+            UPDATE platform_gate
+            SET login_paused = 1, reason_code = 'login_required', detected_at = ?, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+    elif blocked_state == "active_operation":
+        context.connection.execute(
+            """
+            UPDATE platform_gate
+            SET active_operation_id = 'test-active-login', active_operation_kind = 'login',
+                active_operation_phase = 'reserved', active_job_id = NULL,
+                active_acquired_at = ?, active_called_at = NULL, updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (timestamp, timestamp),
+        )
+    elif blocked_state == "process_failed_closed":
+        context.process_latch.trip()
+    else:
+        login_available = False
+    context.connection.commit()
+    enricher = ResearchEnricher(
+        context.connection,
+        context.seller_platform,
+        context.image_fetcher,
+        ImageStore(context.image_root),
+        detail_platform=context.detail_platform,
+        clock=context.clock,
+        login_available=lambda: login_available,
+        process_latch=context.process_latch,
+    )
+    before = _terminal_repair_state(context.connection, terminal.job_id)
+
+    with pytest.raises(EnrichmentStateError):
+        enricher.submit_shortlist(
+            terminal.job_id,
+            seller_candidate_ids=sellers,
+            image_candidate_ids=images,
+            availability_candidate_ids=availability,
+            retry_failed=True,
+            confirm_retry=True,
+            now=context.clock.value,
+        )
+
+    assert _terminal_repair_state(context.connection, terminal.job_id) == before
+    assert context.seller_platform.calls == []
+    assert context.image_fetcher.calls == []
+    assert context.detail_platform.calls == []
+
+
 @pytest.mark.asyncio
 async def test_unsafe_seller_id_is_skipped_before_platform_navigation(
     enrichment_context: EnrichmentContext,
@@ -1362,23 +1923,38 @@ def test_sanitize_image_accepts_allowed_hosts_and_matching_formats(
         assert output.format == "JPEG"
 
 
+def test_image_rejection_reason_code_cannot_contain_dynamic_response_data() -> None:
+    dynamic_value = "https://evil.example/private-response"
+
+    with pytest.raises(ValueError) as error:
+        ImageRejectedError(dynamic_value, dynamic_value)
+
+    assert "固定白名单" in str(error.value)
+    assert dynamic_value not in str(error.value)
+
+
 @pytest.mark.parametrize(
-    "case",
+    ("case", "reason_code"),
     [
-        "redirect",
-        "evil-final-host",
-        "html",
-        "mime-mismatch",
+        ("redirect", "image_redirect_rejected"),
+        ("bad-status", "image_status_rejected"),
+        ("evil-final-host", "image_url_rejected"),
+        ("final-url-mismatch", "image_final_url_mismatch"),
+        ("html", "image_mime_rejected"),
+        ("mime-mismatch", "image_format_mismatch"),
     ],
-    ids=("redirect", "evil-final-host", "html", "mime-mismatch"),
+    ids=("redirect", "bad-status", "evil-final-host", "final-url-mismatch", "html", "mime-mismatch"),
 )
 def test_sanitize_image_rejects_redirects_bad_hosts_and_mime_mismatch(
     case: str,
+    reason_code: str,
 ) -> None:
     capture = _invalid_image_capture(case)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         sanitize_image_capture("https://gw.alicdn.com/source.jpg", capture)
+
+    assert error.value.reason_code == reason_code
 
 
 @pytest.mark.parametrize(
@@ -1402,12 +1978,18 @@ def test_sanitize_image_rejects_unsafe_source_urls_before_decoding(source_url: s
         body=body,
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         sanitize_image_capture(source_url, capture)
 
+    assert error.value.reason_code == "image_url_rejected"
 
-@pytest.mark.parametrize("case", ["damaged", "animated"], ids=("damaged", "animated"))
-def test_sanitize_image_rejects_damaged_or_animated_images(case: str) -> None:
+
+@pytest.mark.parametrize(
+    ("case", "reason_code"),
+    [("damaged", "image_decode_failed"), ("animated", "image_multiframe_rejected")],
+    ids=("damaged", "animated"),
+)
+def test_sanitize_image_rejects_damaged_or_animated_images(case: str, reason_code: str) -> None:
     source_url = "https://gw.alicdn.com/unsafe.webp"
     if case == "damaged":
         body = b"not-a-real-image"
@@ -1423,8 +2005,10 @@ def test_sanitize_image_rejects_damaged_or_animated_images(case: str) -> None:
         body=body,
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         sanitize_image_capture(source_url, capture)
+
+    assert error.value.reason_code == reason_code
 
 
 @pytest.mark.parametrize(
@@ -1493,7 +2077,7 @@ def test_sanitize_image_rejects_source_larger_than_five_mebibytes() -> None:
     source_url = "https://gw.alicdn.com/oversize.jpg"
     body = _make_image_bytes(image_format="JPEG") + b"x" * (5 * 1024 * 1024)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         sanitize_image_capture(
             source_url,
             ImageFetchCapture(
@@ -1505,12 +2089,14 @@ def test_sanitize_image_rejects_source_larger_than_five_mebibytes() -> None:
             ),
         )
 
+    assert error.value.reason_code == "image_declared_size_rejected"
+
 
 def test_sanitize_image_rejects_large_dimensions_before_allocating_pixels() -> None:
     source_url = "https://gw.alicdn.com/oversize.png"
     body = _minimal_png_header(width=7000, height=7000)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         sanitize_image_capture(
             source_url,
             ImageFetchCapture(
@@ -1521,6 +2107,8 @@ def test_sanitize_image_rejects_large_dimensions_before_allocating_pixels() -> N
                 body=body,
             ),
         )
+
+    assert error.value.reason_code == "image_dimensions_rejected"
 
 
 @pytest.mark.asyncio
@@ -1542,9 +2130,10 @@ async def test_httpx_fetcher_uses_identity_without_credentials_and_does_not_foll
 
     fetcher = HttpxImageFetcher(transport=httpx.MockTransport(handler))
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         await fetcher.fetch("https://gw.alicdn.com/source.jpg")
 
+    assert error.value.reason_code == "image_redirect_rejected"
     assert len(requests) == 1
     assert requests[0].headers["accept-encoding"] == "identity"
     assert "cookie" not in requests[0].headers
@@ -1579,16 +2168,20 @@ async def test_httpx_fetcher_prioritizes_risk_status_over_redirect_header(status
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "headers",
+    ("headers", "reason_code"),
     [
-        {"content-type": "text/html"},
-        {"content-type": "image/jpeg", "content-encoding": "gzip"},
-        {"content-type": "image/jpeg", "content-length": str(5 * 1024 * 1024 + 1)},
+        ({"content-type": "text/html"}, "image_mime_rejected"),
+        ({"content-type": "image/jpeg", "content-encoding": "gzip"}, "image_encoding_rejected"),
+        (
+            {"content-type": "image/jpeg", "content-length": str(5 * 1024 * 1024 + 1)},
+            "image_declared_size_rejected",
+        ),
     ],
     ids=("html", "compressed", "declared-oversize"),
 )
 async def test_httpx_fetcher_rejects_unsafe_headers_before_reading_body(
     headers: dict[str, str],
+    reason_code: str,
 ) -> None:
     stream = TrackingAsyncStream((b"must-not-be-read",))
 
@@ -1597,9 +2190,10 @@ async def test_httpx_fetcher_rejects_unsafe_headers_before_reading_body(
 
     fetcher = HttpxImageFetcher(transport=httpx.MockTransport(handler))
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         await fetcher.fetch("https://gw.alicdn.com/source.jpg")
 
+    assert error.value.reason_code == reason_code
     assert stream.iterated is False
 
 
@@ -1617,9 +2211,10 @@ async def test_httpx_fetcher_stops_raw_stream_after_five_mebibytes() -> None:
 
     fetcher = HttpxImageFetcher(transport=httpx.MockTransport(handler))
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ImageRejectedError) as error:
         await fetcher.fetch("https://gw.alicdn.com/source.jpg")
 
+    assert error.value.reason_code == "image_actual_size_rejected"
     assert stream.iterated is True
 
 
@@ -1754,7 +2349,9 @@ async def test_rejected_image_does_not_prevent_remaining_images_from_being_cache
     ).fetchall()
     assert len(context.image_fetcher.calls) == 5
     assert str(rows[0]["status"]) == "rejected"
-    assert rows[0]["rejection_reason"] is not None
+    assert str(rows[0]["rejection_reason"]) == "image_mime_rejected"
+    assert first_url not in str(rows[0]["rejection_reason"])
+    assert "html" not in str(rows[0]["rejection_reason"])
     assert [str(row["status"]) for row in rows[1:5]] == ["cached"] * 4
     assert str(rows[5]["status"]) == "metadata_only"
     candidate = context.connection.execute(
@@ -1985,6 +2582,243 @@ async def _run_one_step(context: EnrichmentContext) -> None:
     context.clock.advance()
 
 
+def _prepare_legacy_terminal_repair(
+    context: EnrichmentContext,
+    *,
+    terminal_state: TaskState = TaskState.COMPLETED,
+    production_shape: bool = False,
+) -> tuple[JobRecord, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    sellers = context.item_ids[:10] if production_shape else context.item_ids[:4]
+    images = (
+        (sellers[0], sellers[1], sellers[4], sellers[5], sellers[8], sellers[9]) if production_shape else sellers[:3]
+    )
+    availability = sellers
+    submitted = context.enricher.submit_shortlist(
+        context.job.job_id,
+        seller_candidate_ids=sellers,
+        image_candidate_ids=images,
+        availability_candidate_ids=availability,
+        now=context.clock.value,
+    )
+    timestamp = context.clock.value.isoformat(timespec="milliseconds")
+    context.connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET seller_status = 'succeeded',
+            image_status = CASE WHEN image_requested = 1 THEN 'failed' ELSE image_status END,
+            availability_status = CASE
+                WHEN availability_requested = 1 THEN 'succeeded' ELSE availability_status
+            END,
+            updated_at = ?
+        WHERE job_id = ?
+        """,
+        (timestamp, submitted.job_id),
+    )
+    if production_shape:
+        context.connection.execute(
+            "DELETE FROM item_image WHERE job_id = ? AND item_id = ? AND position > 3",
+            (submitted.job_id, sellers[9]),
+        )
+    for item_id in images:
+        context.connection.execute(
+            """
+            UPDATE item_image
+            SET source_url = replace(source_url, 'https://', 'http://'),
+                status = 'rejected', rejection_reason = ?, collected_at = ?
+            WHERE job_id = ? AND item_id = ? AND position <= 5
+            """,
+            (
+                ("image_policy_rejected" if production_shape or item_id != sellers[2] else "image_mime_rejected"),
+                timestamp,
+                submitted.job_id,
+                item_id,
+            ),
+        )
+    for index, item_id in enumerate(availability, start=1):
+        event_id = context.connection.execute(
+            """
+            INSERT INTO budget_event(
+                reservation_id, job_id, navigation_kind, reserved_at,
+                platform_called_at, outcome
+            ) VALUES (?, ?, 'detail', ?, ?, 'completed')
+            """,
+            (f"legacy-refresh-{item_id}", submitted.job_id, timestamp, timestamp),
+        ).lastrowid
+        assert event_id is not None
+        unavailable = index in ({1, 9} if production_shape else {1})
+        issues = [] if unavailable else ["availability_status_invalid"]
+        status = "unavailable" if unavailable else "unknown"
+        safe_details = json.dumps(
+            {
+                "source": "network_response",
+                "availability_status": status,
+                "issues": issues,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        attempt_id = context.connection.execute(
+            """
+            INSERT INTO shortlist_refresh_attempt(
+                job_id, item_id, budget_event_id, attempt_number, status,
+                reserved_at, started_at, finished_at, safe_details_json
+            ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?, ?)
+            """,
+            (
+                submitted.job_id,
+                item_id,
+                event_id,
+                timestamp,
+                timestamp,
+                timestamp,
+                safe_details,
+            ),
+        ).lastrowid
+        assert attempt_id is not None
+        snapshot = json.dumps(
+            {
+                "source": "network_response",
+                "item_id": item_id,
+                "availability_status": status,
+                "title": f"legacy-{item_id}",
+                "price_cents": 230_000,
+                "public_comments": [],
+                "issues": issues,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        context.connection.execute(
+            """
+            INSERT INTO shortlist_refresh_snapshot(
+                refresh_attempt_id, job_id, item_id, availability_status,
+                checked_at, title, price_cents, source, refresh_snapshot_json
+            ) VALUES (?, ?, ?, ?, ?, ?, 230000, 'network_response', ?)
+            """,
+            (
+                attempt_id,
+                submitted.job_id,
+                item_id,
+                status,
+                timestamp,
+                f"legacy-{item_id}",
+                snapshot,
+            ),
+        )
+    if terminal_state is TaskState.PARTIAL:
+        context.connection.execute(
+            """
+            UPDATE query_variant
+            SET state = 'partial', coverage_state = 'partial', stop_reason = 'fetch_error'
+            WHERE job_id = ?
+            """,
+            (submitted.job_id,),
+        )
+    context.connection.commit()
+    report = ResearchAnalyzer(context.connection).finalize(
+        submitted.job_id,
+        worker_fence=context.fence,
+        now=context.clock.value + timedelta(seconds=1),
+        _expected_revision=submitted.revision,
+    )
+    assert report.state is terminal_state
+    terminal = context.repository.get_job(submitted.job_id)
+    assert terminal is not None and terminal.state is terminal_state
+    return terminal, sellers, images, availability
+
+
+def _terminal_repair_state(connection: sqlite3.Connection, job_id: str) -> tuple[object, ...]:
+    return (
+        tuple(connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone() or ()),
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT * FROM candidate_enrichment WHERE job_id = ? ORDER BY shortlist_rank",
+                (job_id,),
+            )
+        ),
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT * FROM item_image WHERE job_id = ? ORDER BY image_id",
+                (job_id,),
+            )
+        ),
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT * FROM shortlist_refresh_snapshot WHERE job_id = ? ORDER BY refresh_snapshot_id",
+                (job_id,),
+            )
+        ),
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT * FROM terminal_enrichment_repair WHERE job_id = ? ORDER BY repair_key",
+                (job_id,),
+            )
+        ),
+        tuple(
+            tuple(row)
+            for row in connection.execute(
+                "SELECT * FROM terminal_enrichment_repair_target WHERE job_id = ? ORDER BY repair_target_id",
+                (job_id,),
+            )
+        ),
+        int(connection.execute("SELECT count(*) FROM budget_event WHERE job_id = ?", (job_id,)).fetchone()[0]),
+    )
+
+
+def _insert_cancelled_refresh_attempt(
+    context: EnrichmentContext,
+    *,
+    job: JobRecord,
+    item_id: str,
+    attempt_number: int,
+    reservation_id: str,
+    error_code: str = "worker_crash_before_platform_call",
+) -> None:
+    timestamp = context.clock.value.isoformat(timespec="milliseconds")
+    event_id = context.connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision,
+            worker_owner_id, worker_fencing_token
+        ) VALUES (?, ?, 'detail', ?, NULL, 'cancelled_without_call', ?, ?, ?)
+        """,
+        (
+            reservation_id,
+            job.job_id,
+            timestamp,
+            job.revision,
+            context.fence.owner_id,
+            context.fence.fencing_token,
+        ),
+    ).lastrowid
+    assert event_id is not None
+    context.connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at, error_code
+        ) VALUES (?, ?, ?, ?, 'cancelled', ?, ?, ?, ?)
+        """,
+        (
+            job.job_id,
+            item_id,
+            event_id,
+            attempt_number,
+            timestamp,
+            timestamp,
+            timestamp,
+            error_code,
+        ),
+    )
+
+
 def _seller_capture(
     seller_id: str,
     *,
@@ -2035,10 +2869,26 @@ def _invalid_image_capture(case: str) -> ImageFetchCapture:
             body=b"",
             redirect_url="https://evil.example/payload.html",
         )
+    if case == "bad-status":
+        return ImageFetchCapture(
+            status_code=404,
+            final_url="https://gw.alicdn.com/source.jpg",
+            content_type="image/jpeg",
+            content_length=0,
+            body=b"",
+        )
     if case == "evil-final-host":
         return ImageFetchCapture(
             status_code=200,
             final_url="https://evil.example/payload.jpg",
+            content_type="image/jpeg",
+            content_length=4,
+            body=b"fake",
+        )
+    if case == "final-url-mismatch":
+        return ImageFetchCapture(
+            status_code=200,
+            final_url="https://img.alicdn.com/other.jpg",
             content_type="image/jpeg",
             content_length=4,
             body=b"fake",
@@ -2106,7 +2956,10 @@ def _minimal_png_header(*, width: int, height: int) -> bytes:
     payload = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     chunk_type = b"IHDR"
     checksum = zlib.crc32(chunk_type + payload).to_bytes(4, "big")
-    return signature + len(payload).to_bytes(4, "big") + chunk_type + payload + checksum
+    header = signature + len(payload).to_bytes(4, "big") + chunk_type + payload + checksum
+    end_type = b"IEND"
+    end_checksum = zlib.crc32(end_type).to_bytes(4, "big")
+    return header + (0).to_bytes(4, "big") + end_type + end_checksum
 
 
 def _seed_candidate(

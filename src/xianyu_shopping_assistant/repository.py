@@ -19,6 +19,7 @@ from xianyu_shopping_assistant.details import (
     classify_item_detail_fields,
     classify_search_item,
 )
+from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
 from xianyu_shopping_assistant.search import ParsedSearchItem
 from xianyu_shopping_assistant.selection import (
@@ -441,6 +442,56 @@ class ResearchRepository:
             (job_id,),
         ).fetchone()
         return None if row is None else _selection_profile_from_row(row)
+
+    def recompute_refreshed_candidate_derivations(
+        self,
+        job_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """在调用方写事务内按最新成功刷新重算候选派生字段。"""
+        if not self._connection.in_transaction:
+            raise RepositoryError("刷新候选派生重算必须位于现有写事务中。")
+        job = self._connection.execute(
+            "SELECT original_keyword, requirement_json FROM research_job WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if job is None:
+            raise RepositoryError("研究任务不存在。")
+        stored = self._connection.execute(
+            "SELECT * FROM selection_profile WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if stored is None:
+            raise RepositoryError("研究任务缺少筛选档案，不能重算刷新候选。")
+        request = _request_from_json(
+            str(job["requirement_json"]),
+            expected_original_keyword=str(job["original_keyword"]),
+        )
+        profile_record = _selection_profile_from_row(stored)
+        product_context = ProductContext.from_keywords(request.original_keyword, request.alias_keyword)
+        timestamp = _format_time(_ensure_utc(now))
+        changed_count = _recompute_existing_detail_signals(
+            self._connection,
+            job_id,
+            profile_record.profile,
+            product_context,
+            profile_revision=profile_record.revision,
+            profile_source=profile_record.source,
+            computed_at=timestamp,
+            succeeded_refresh_only=True,
+        )
+        changed_count += _apply_selection_profile_to_items(
+            self._connection,
+            job_id,
+            request,
+            profile_record.profile,
+            product_context,
+            profile_revision=profile_record.revision,
+            profile_source=profile_record.source,
+            succeeded_refresh_only=True,
+        )
+        return changed_count
 
     def update_selection_profile(
         self,
@@ -867,6 +918,14 @@ class ResearchRepository:
                     """,
                     (timestamp, job_id),
                 )
+                self._connection.execute(
+                    """
+                    UPDATE terminal_enrichment_repair
+                    SET outcome = 'cancelled', closed_at = ?
+                    WHERE job_id = ? AND outcome = 'active' AND closed_at IS NULL
+                    """,
+                    (timestamp, job_id),
+                )
             updated = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
             return _job_from_row(updated)
 
@@ -1155,14 +1214,15 @@ class ResearchRepository:
         rows = list(
             self._connection.execute(
                 f"""
-                WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+                WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE},
+                     {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
                 SELECT
                     ri.*,
-                    COALESCE(d.title, snapshot.title) AS compact_title,
-                    COALESCE(d.price_cents, snapshot.price_cents) AS compact_price_cents
+                    COALESCE(effective.effective_title, snapshot.title) AS compact_title,
+                    COALESCE(effective.effective_price_cents, snapshot.price_cents) AS compact_price_cents
                 FROM research_item ri
-                LEFT JOIN item_detail d
-                  ON d.job_id = ri.job_id AND d.item_id = ri.item_id
+                LEFT JOIN effective_item_values effective
+                  ON effective.job_id = ri.job_id AND effective.item_id = ri.item_id
                 LEFT JOIN latest_item_snapshot_evidence snapshot
                   ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
                 WHERE {" AND ".join(where)}
@@ -1247,14 +1307,15 @@ class ResearchRepository:
         rows = tuple(
             self._connection.execute(
                 f"""
-                WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+                WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE},
+                     {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
                 SELECT
                     ri.*,
-                    COALESCE(d.title, snapshot.title) AS compact_title,
-                    COALESCE(d.price_cents, snapshot.price_cents) AS compact_price_cents
+                    COALESCE(effective.effective_title, snapshot.title) AS compact_title,
+                    COALESCE(effective.effective_price_cents, snapshot.price_cents) AS compact_price_cents
                 FROM research_item ri
-                LEFT JOIN item_detail d
-                  ON d.job_id = ri.job_id AND d.item_id = ri.item_id
+                LEFT JOIN effective_item_values effective
+                  ON effective.job_id = ri.job_id AND effective.item_id = ri.item_id
                 LEFT JOIN latest_item_snapshot_evidence snapshot
                   ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
                 WHERE {" AND ".join(where)}
@@ -1709,11 +1770,14 @@ def _apply_selection_profile_to_items(
     *,
     profile_revision: int,
     profile_source: str,
+    succeeded_refresh_only: bool = False,
 ) -> int:
+    refresh_filter = " AND effective.refresh_attempt_id IS NOT NULL" if succeeded_refresh_only else ""
     rows = tuple(
         connection.execute(
             f"""
-            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE},
+                 {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
             SELECT
                 item.item_id, item.relevance, item.exclusion_reason, item.detail_status,
                 item.detail_selected, item.detail_selection_reason, item.detail_priority,
@@ -1726,13 +1790,16 @@ def _apply_selection_profile_to_items(
                 detail.price_cents AS detail_price_cents,
                 detail.description AS detail_description,
                 detail.condition_text AS detail_condition_text,
-                detail.availability_status
+                effective.effective_title, effective.effective_price_cents,
+                effective.effective_availability_status
             FROM research_item item
             LEFT JOIN latest_item_snapshot_evidence snapshot
               ON snapshot.job_id = item.job_id AND snapshot.item_id = item.item_id
             LEFT JOIN item_detail detail
               ON detail.job_id = item.job_id AND detail.item_id = item.item_id
-            WHERE item.job_id = ?1
+            LEFT JOIN effective_item_values effective
+              ON effective.job_id = item.job_id AND effective.item_id = item.item_id
+            WHERE item.job_id = ?1{refresh_filter}
             ORDER BY item.first_seen_at, item.item_id
             """,
             (job_id,),
@@ -1753,6 +1820,19 @@ def _apply_selection_profile_to_items(
             first_position=1,
             list_snapshot=snapshot,
         )
+        effective_item = ParsedSearchItem(
+            item_id=item.item_id,
+            title=(item.title if row["effective_title"] is None else str(row["effective_title"])),
+            price_cents=(
+                item.price_cents if row["effective_price_cents"] is None else int(row["effective_price_cents"])
+            ),
+            original_price_cents=item.original_price_cents,
+            region=item.region,
+            thumbnail_url=item.thumbnail_url,
+            raw_position=item.raw_position,
+            first_position=item.first_position,
+            list_snapshot=item.list_snapshot,
+        )
         list_decision = classify_search_item(
             item,
             target_model=request.original_keyword,
@@ -1761,7 +1841,7 @@ def _apply_selection_profile_to_items(
         detail_decision = None
         if row["detail_id"] is not None:
             detail_decision = classify_item_detail_fields(
-                title=_optional_database_text(row["detail_title"]),
+                title=_optional_database_text(row["effective_title"]),
                 condition_text=_optional_database_text(row["detail_condition_text"]),
                 description=_optional_database_text(row["detail_description"]),
                 target_model=request.original_keyword,
@@ -1769,7 +1849,7 @@ def _apply_selection_profile_to_items(
             )
         classification = detail_decision or list_decision
         evaluation = evaluate_list_candidate(
-            item,
+            effective_item,
             classification.relevance,
             profile,
             product_context=product_context,
@@ -1798,9 +1878,11 @@ def _apply_selection_profile_to_items(
                 detail_status=current_status,
                 detail_selected=True,
                 availability_status=(
-                    "unknown" if row["availability_status"] is None else str(row["availability_status"])
+                    "unknown"
+                    if row["effective_availability_status"] is None
+                    else str(row["effective_availability_status"])
                 ),
-                price_cents=(None if row["detail_price_cents"] is None else int(row["detail_price_cents"])),
+                price_cents=(None if row["effective_price_cents"] is None else int(row["effective_price_cents"])),
                 selection_evidence=selection_evidence,
                 detail_signals=_json_object(str(row["detail_signals_json"])),
             )
@@ -1933,18 +2015,30 @@ def _recompute_existing_detail_signals(
     profile_revision: int,
     profile_source: str,
     computed_at: str,
+    succeeded_refresh_only: bool = False,
 ) -> int:
+    effective_cte = f"WITH {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}" if succeeded_refresh_only else ""
+    title_expression = "effective.effective_title" if succeeded_refresh_only else "detail.title"
+    effective_join = (
+        "JOIN effective_item_values effective ON effective.job_id = item.job_id AND effective.item_id = item.item_id"
+        if succeeded_refresh_only
+        else ""
+    )
+    refresh_filter = " AND effective.refresh_attempt_id IS NOT NULL" if succeeded_refresh_only else ""
     rows = tuple(
         connection.execute(
-            """
+            f"""
+            {effective_cte}
             SELECT
                 item.item_id, item.detail_signals_json,
-                detail.title, detail.description, detail.condition_text,
+                {title_expression} AS title,
+                detail.description, detail.condition_text,
                 detail.detail_snapshot_json
             FROM research_item item
             JOIN item_detail detail
               ON detail.job_id = item.job_id AND detail.item_id = item.item_id
-            WHERE item.job_id = ?
+            {effective_join}
+            WHERE item.job_id = ?1{refresh_filter}
             ORDER BY item.first_seen_at, item.item_id
             """,
             (job_id,),

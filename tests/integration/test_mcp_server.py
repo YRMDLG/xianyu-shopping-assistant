@@ -100,6 +100,7 @@ class FakeEnrichmentSubmitter:
         self._connection = connection
         self.calls: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = []
         self.availability_calls: list[tuple[str, tuple[str, ...]]] = []
+        self.retry_calls: list[tuple[bool, bool]] = []
 
     def submit_shortlist(
         self,
@@ -108,6 +109,8 @@ class FakeEnrichmentSubmitter:
         seller_candidate_ids: Sequence[str],
         image_candidate_ids: Sequence[str] = (),
         availability_candidate_ids: Sequence[str] = (),
+        retry_failed: bool = False,
+        confirm_retry: bool = False,
     ) -> JobRecord:
         sellers = tuple(seller_candidate_ids)
         images = tuple(image_candidate_ids)
@@ -124,6 +127,12 @@ class FakeEnrichmentSubmitter:
             raise RepositoryError("短名单包含不属于当前任务的候选。")
         self.calls.append((job_id, sellers, images))
         self.availability_calls.append((job_id, availability))
+        self.retry_calls.append((retry_failed, confirm_retry))
+        if retry_failed:
+            job = ResearchRepository(self._connection).get_job(job_id)
+            if job is None:
+                raise RepositoryError("终态修复任务不存在。")
+            return job
         image_set = set(images)
         for rank, candidate_id in enumerate(sellers, start=1):
             image_requested = candidate_id in image_set
@@ -2582,6 +2591,7 @@ async def test_enrich_candidates_submits_only_current_job_shortlist(mcp_context:
         },
     ]
     assert mcp_context.enrichment.calls == [(job.job_id, ("item-a", "item-b"), ("item-a",))]
+    assert mcp_context.enrichment.retry_calls == [(False, False)]
 
     mcp_context.connection.execute(
         """
@@ -2632,6 +2642,97 @@ async def test_enrich_candidates_submits_only_current_job_shortlist(mcp_context:
     assert rejected_error["code"] == "candidate_scan_incomplete"
     assert rejected_error["retryable"] is True
     assert len(mcp_context.enrichment.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_failed", "confirm_retry"),
+    [(True, False), (False, True)],
+    ids=("request-only", "confirmation-only"),
+)
+async def test_enrich_candidates_rejects_single_terminal_retry_confirmation(
+    mcp_context: McpContext,
+    retry_failed: bool,
+    confirm_retry: bool,
+) -> None:
+    job = _new_job(mcp_context, "单边终态修复确认")
+
+    rejected = await mcp_context.server.call_tool(
+        "xianyu_enrich_candidates",
+        {
+            "job_id": job.job_id,
+            "seller_candidate_ids": [],
+            "retry_failed": retry_failed,
+            "confirm_retry": confirm_retry,
+        },
+    )
+
+    assert _error_payload(rejected)["code"] == "invalid_tool_arguments"
+    assert mcp_context.enrichment.calls == []
+    assert mcp_context.enrichment.retry_calls == []
+
+
+@pytest.mark.asyncio
+async def test_enrich_candidates_passes_double_terminal_retry_confirmation_to_submitter(
+    mcp_context: McpContext,
+) -> None:
+    job = _new_job(mcp_context, "双确认终态修复透传")
+    _seed_candidate(mcp_context, job, "repair-item", title="待修复候选", price_cents=220_000, score=80.0)
+    _prepare_awaiting_analysis(mcp_context, job.job_id, item_count=1)
+    await _scan_all_candidates(mcp_context, job.job_id)
+    shortlist = {
+        "job_id": job.job_id,
+        "seller_candidate_ids": ["repair-item"],
+        "image_candidate_ids": ["repair-item"],
+        "availability_candidate_ids": ["repair-item"],
+    }
+    _success_payload(await mcp_context.server.call_tool("xianyu_enrich_candidates", shortlist))
+    terminal_at = NOW + timedelta(minutes=1)
+    mcp_context.connection.execute(
+        """
+        UPDATE candidate_enrichment
+        SET seller_status = 'succeeded', image_status = 'failed',
+            availability_status = 'failed', updated_at = ?
+        WHERE job_id = ?
+        """,
+        (_format_time(terminal_at), job.job_id),
+    )
+    mcp_context.connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'partial', updated_at = ?, finished_at = ?,
+            analysis_version = ?, revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (
+            _format_time(terminal_at),
+            _format_time(terminal_at),
+            CURRENT_ANALYSIS_VERSION - 1,
+            job.job_id,
+        ),
+    )
+    mcp_context.connection.commit()
+
+    repaired = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_enrich_candidates",
+            {**shortlist, "retry_failed": True, "confirm_retry": True},
+        )
+    )
+
+    assert repaired["state"] == "partial"
+    assert mcp_context.enrichment.calls == [
+        (job.job_id, ("repair-item",), ("repair-item",)),
+        (job.job_id, ("repair-item",), ("repair-item",)),
+    ]
+    assert mcp_context.enrichment.availability_calls == [
+        (job.job_id, ("repair-item",)),
+        (job.job_id, ("repair-item",)),
+    ]
+    assert mcp_context.enrichment.retry_calls == [(False, False), (True, True)]
+    current = mcp_context.repository.get_job(job.job_id)
+    assert current is not None
+    assert current.analysis_version == CURRENT_ANALYSIS_VERSION
 
 
 @pytest.mark.asyncio
@@ -3295,6 +3396,12 @@ async def test_candidate_details_merge_public_metrics_with_conflict_evidence_and
     progress = _success_payload(
         await mcp_context.server.call_tool("xianyu_get_research_progress", {"job_id": job.job_id})
     )
+    report = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_get_research_report",
+            {"job_id": job.job_id, "include_top_candidates": True},
+        )
+    )
     result = _success_payload(
         await mcp_context.server.call_tool(
             "xianyu_get_candidate_details",
@@ -3318,16 +3425,125 @@ async def test_candidate_details_merge_public_metrics_with_conflict_evidence_and
         ("seller", "seller_credit_level", "一般"),
     ]
     assert all(source["collected_at"] is not None for source in credit_sources)
+    assert detail["title"] == "刷新后标题"
+    assert detail["price"] == 2388
+    summary = cast(dict[str, object], detail["summary"])
+    assert summary["title"] == detail["title"]
+    assert summary["price"] == detail["price"]
+    assert cast(list[dict[str, object]], report["top_candidates"])[0] == summary
     availability = cast(dict[str, object], detail["availability"])
     assert _parse_time(str(availability.pop("checked_at"))) == _parse_time(checked_at)
     assert _parse_time(str(availability.pop("initial_checked_at"))) == _parse_time(collected_at)
     assert availability == {
+        "initial_title": "刷新前标题",
+        "initial_price": 2400,
         "initial_status": "unknown",
         "refresh_status": "succeeded",
         "status": "available",
         "refreshed_price": 2388,
         "refreshed_title": "刷新后标题",
     }
+    exported = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_export_dataset",
+            {"job_id": job.job_id, "format": "jsonl", "include_excluded": True},
+        )
+    )
+    records = tuple(json.loads(line) for line in Path(str(exported["path"])).read_text(encoding="utf-8").splitlines())
+    exported_candidate = next(
+        record
+        for record in records
+        if record.get("record_type") == "candidate" and record.get("item_id") == candidate_id
+    )
+    assert exported_candidate["schema_version"] == 5
+    assert exported_candidate["title"] == "刷新后标题"
+    assert exported_candidate["price_cents"] == 238_800
+    assert exported_candidate["initial_title"] == "刷新前标题"
+    assert exported_candidate["initial_price_cents"] == 240_000
+
+
+@pytest.mark.asyncio
+async def test_candidate_page_keeps_effective_refresh_values_after_price_hard_exclusion(
+    mcp_context: McpContext,
+) -> None:
+    job = mcp_context.repository.create_or_reuse_job(
+        ResearchRequest(original_keyword="刷新涨价硬筛"),
+        selection_profile=SelectionProfile.from_explicit(max_price_cents=250_000),
+        now=NOW,
+    ).job
+    candidate_id = "refresh-price-excluded"
+    _seed_candidate(
+        mcp_context,
+        job,
+        candidate_id,
+        title="刷新涨价硬筛 初次 2400 标题",
+        price_cents=240_000,
+        score=None,
+    )
+    timestamp = _format_time(NOW + timedelta(minutes=2))
+    mcp_context.connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, image_requested,
+            seller_status, image_status, availability_requested, availability_status,
+            requested_at, updated_at
+        ) VALUES (?, ?, 1, 1, 0, 'succeeded', 'not_requested', 1, 'succeeded', ?, ?)
+        """,
+        (job.job_id, candidate_id, timestamp, timestamp),
+    )
+    budget = mcp_context.connection.execute(
+        """
+        INSERT INTO budget_event(
+            reservation_id, job_id, navigation_kind, reserved_at,
+            platform_called_at, outcome, job_revision
+        ) VALUES (?, ?, 'detail', ?, ?, 'completed', ?)
+        """,
+        (f"refresh-{job.job_id}", job.job_id, timestamp, timestamp, job.revision),
+    )
+    assert budget.lastrowid is not None
+    attempt = mcp_context.connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            job_id, item_id, budget_event_id, attempt_number, status,
+            reserved_at, started_at, finished_at
+        ) VALUES (?, ?, ?, 1, 'succeeded', ?, ?, ?)
+        """,
+        (job.job_id, candidate_id, int(budget.lastrowid), timestamp, timestamp, timestamp),
+    )
+    assert attempt.lastrowid is not None
+    mcp_context.connection.execute(
+        """
+        INSERT INTO shortlist_refresh_snapshot(
+            refresh_attempt_id, job_id, item_id, availability_status,
+            checked_at, title, price_cents, source, refresh_snapshot_json
+        ) VALUES (?, ?, ?, 'available', ?, '刷新涨价硬筛 刷新后 3000 标题', 300000,
+                  'network_response', '{"availability_status":"available"}')
+        """,
+        (int(attempt.lastrowid), job.job_id, candidate_id, timestamp),
+    )
+    mcp_context.connection.commit()
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+
+    candidates = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_list_candidates",
+            {"job_id": job.job_id, "limit": 50, "order_by": "stable", "projection": "summary"},
+        )
+    )
+    report = _success_payload(
+        await mcp_context.server.call_tool(
+            "xianyu_get_research_report",
+            {"job_id": job.job_id, "include_top_candidates": True},
+        )
+    )
+
+    item = cast(list[dict[str, object]], candidates["items"])[0]
+    assert item["candidate_id"] == candidate_id
+    assert item["title"] == "刷新涨价硬筛 刷新后 3000 标题"
+    assert item["price"] == 3000
+    assert item["score"] is None and item["rank_position"] is None
+    assert cast(list[dict[str, object]], report["top_candidates"]) == []
 
 
 @pytest.mark.asyncio
@@ -3528,7 +3744,7 @@ async def test_report_and_export_map_complete_local_snapshot(mcp_context: McpCon
 
     assert report["job_id"] == job.job_id
     assert report["state"] == "completed"
-    assert report["analysis_version"] == CURRENT_ANALYSIS_VERSION == 5
+    assert report["analysis_version"] == CURRENT_ANALYSIS_VERSION == 6
     assert report["research_request"] == {
         "original_keyword": "市场报告",
         "alias_keyword": None,
@@ -3566,6 +3782,64 @@ async def test_report_and_export_map_complete_local_snapshot(mcp_context: McpCon
     assert sum(record["record_type"] == "candidate" for record in exported) == 3
     _assert_openapi_response("xianyu_get_research_report", report)
     _assert_openapi_response("xianyu_export_dataset", export)
+
+
+@pytest.mark.asyncio
+async def test_report_rejects_cross_connection_revision_change_without_mixing_snapshots(
+    mcp_context: McpContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = _new_job(mcp_context, "并发报告快照")
+    _seed_candidate(mcp_context, job, "report-race", title="旧报告标题", price_cents=100_000, score=None)
+    _finish_job_for_analysis(mcp_context, job.job_id, item_count=1)
+    ResearchAnalyzer(mcp_context.connection).finalize(job.job_id, now=NOW + timedelta(hours=1))
+    baseline = mcp_context.repository.get_job(job.job_id)
+    assert baseline is not None
+    database_path = Path(str(mcp_context.connection.execute("PRAGMA database_list").fetchone()["file"]))
+    writer = open_database(database_path)
+    service = cast(Any, mcp_context.service)
+    original_report = service._report
+    changed = False
+
+    def commit_during_report(
+        report: object,
+        *,
+        job: object,
+        include_top_candidates: bool,
+    ) -> object:
+        nonlocal changed
+        if not changed:
+            changed = True
+            writer.execute(
+                "UPDATE item_detail SET title = '新报告标题' WHERE job_id = ? AND item_id = 'report-race'",
+                (baseline.job_id,),
+            )
+            writer.execute(
+                """
+                UPDATE research_job
+                SET updated_at = ?, revision = revision + 1
+                WHERE job_id = ?
+                """,
+                (_format_time(NOW + timedelta(hours=2)), baseline.job_id),
+            )
+            writer.commit()
+        return original_report(report, job=job, include_top_candidates=include_top_candidates)
+
+    monkeypatch.setattr(service, "_report", commit_during_report)
+    try:
+        result = await mcp_context.server.call_tool(
+            "xianyu_get_research_report",
+            {"job_id": job.job_id, "include_top_candidates": True},
+        )
+    finally:
+        writer.close()
+
+    error = _error_payload(result)
+    assert error["code"] == "report_snapshot_changed"
+    assert error["retryable"] is True
+    assert "ValidationError" not in json.dumps(error, ensure_ascii=False)
+    current = mcp_context.repository.get_job(job.job_id)
+    assert current is not None and current.revision == baseline.revision + 1
 
 
 @pytest.mark.asyncio

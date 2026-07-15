@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, cast
 
 import yaml
+from jsonschema import Draft202012Validator
+from pydantic import JsonValue
 
 ROOT = Path(__file__).resolve().parents[2]
 OPENAPI_PATH = ROOT / "contracts" / "openapi.yaml"
@@ -239,7 +241,8 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     assert enrich["properties"]["availability_candidate_ids"]["minItems"] == 0
     assert enrich["properties"]["availability_candidate_ids"]["maxItems"] == 10
     assert "seller_candidate_ids" in enrich["properties"]["availability_candidate_ids"]["description"]
-    assert "完整候选扫描证明" in by_name["xianyu_enrich_candidates"]["summary"]
+    enrich_summary = by_name["xianyu_enrich_candidates"]["summary"]
+    assert all(fragment in enrich_summary for fragment in ("完整候选扫描证明", "终态兼容修复", "双重确认"))
 
     details = _request_schema(by_name["xianyu_get_candidate_details"])
     images = _request_schema(by_name["xianyu_get_candidate_images"])
@@ -260,6 +263,12 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     export = _request_schema(by_name["xianyu_export_dataset"])
     assert export["properties"]["format"]["enum"] == ["jsonl", "csv"]
     assert "path" not in export["properties"]
+    export_operation = by_name["xianyu_export_dataset"]
+    assert all(
+        fragment in export_operation["description"]
+        for fragment in ("schema v5", "initial_title", "initial_price_cents", "失败刷新")
+    )
+    assert "schema v5" in export_operation["responses"]["200"]["description"]
 
     for tool_name in ("xianyu_open_login", "xianyu_cancel_research"):
         confirm = _request_schema(by_name[tool_name])["properties"]["confirm"]
@@ -268,6 +277,40 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
             "const": True,
             "description": confirm["description"],
         }
+
+
+def test_enrichment_retry_requires_paired_confirmation_in_openapi_and_manifest() -> None:
+    spec = _load_yaml()
+    by_name = {operation["operationId"]: operation for _, _, operation in _operations(spec)}
+    source_schema = _request_schema(by_name["xianyu_enrich_candidates"])
+    manifest_tools = {tool["name"]: tool for tool in _load_manifest()["tools"]}
+    generated_schema = manifest_tools["xianyu_enrich_candidates"]["inputSchema"]
+
+    description = by_name["xianyu_enrich_candidates"]["description"]
+    assert all(fragment in description for fragment in ("同时省略", "同时显式为 true", "单边 true", "schema 层被拒绝"))
+    for name in ("retry_failed", "confirm_retry"):
+        assert source_schema["properties"][name]["default"] is False
+        assert "单边 true 会被拒绝" in source_schema["properties"][name]["description"]
+
+    base: dict[str, JsonValue] = {"job_id": "a" * 32, "seller_candidate_ids": []}
+    accepted: list[dict[str, JsonValue]] = [
+        base,
+        {**base, "retry_failed": False},
+        {**base, "confirm_retry": False},
+        {**base, "retry_failed": False, "confirm_retry": False},
+        {**base, "retry_failed": True, "confirm_retry": True},
+    ]
+    rejected: list[dict[str, JsonValue]] = [
+        {**base, "retry_failed": True},
+        {**base, "confirm_retry": True},
+        {**base, "retry_failed": True, "confirm_retry": False},
+        {**base, "retry_failed": False, "confirm_retry": True},
+    ]
+    for schema in (source_schema, generated_schema):
+        Draft202012Validator.check_schema(schema)
+        validator = cast(Any, Draft202012Validator(schema))
+        assert all(validator.is_valid(payload) for payload in accepted)
+        assert all(not validator.is_valid(payload) for payload in rejected)
 
 
 def test_provisional_analysis_scope_is_bounded_and_self_identifying() -> None:

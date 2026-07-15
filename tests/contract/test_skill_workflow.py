@@ -540,6 +540,8 @@ def test_skill_uses_two_stage_selection_signals_and_bounded_passive_evidence() -
     assert summary_fields <= CandidateSummaryOutput.model_fields.keys()
     assert detail_fields <= CandidateDetailOutput.model_fields.keys()
     assert set(AvailabilityEvidenceOutput.model_fields) == {
+        "initial_title",
+        "initial_price",
         "initial_status",
         "initial_checked_at",
         "refresh_status",

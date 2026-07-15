@@ -39,6 +39,7 @@ _FROZEN_LEGACY_MIGRATION_CHECKSUMS = {
     7: "886d8e77aa8ae4d21dc46b9a8230349dbaad618d78580ab6ccaf73ea2d0dbdc3",
     8: "c0f90345435e19a8a924ae0c8616e3322e37b3b035f5e8bf9c72b124e055c90b",
     9: "d47d993fba3b8031f996e597cf5bf2cbaefdccf1e4a814aad1e685228ac535ad",
+    10: "1571ad44a5b0c8ee2d92db790e890b8e914a3ae6a8b12a63cfd4b7ff88182a31",
 }
 
 EXPECTED_TABLES = {
@@ -56,6 +57,8 @@ EXPECTED_TABLES = {
     "selection_profile",
     "shortlist_refresh_attempt",
     "shortlist_refresh_snapshot",
+    "terminal_enrichment_repair",
+    "terminal_enrichment_repair_target",
     "seller",
     "seller_attempt",
     "seller_snapshot",
@@ -243,6 +246,27 @@ def v9_connection(
             migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 9)
             apply_migrations(database)
         assert get_schema_version(database) == 9
+        yield database
+    finally:
+        database.close()
+
+
+@pytest.fixture
+def v10_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[sqlite3.Connection]:
+    """创建一个真实执行到 v10 后停止的旧数据库。"""
+    database_path = tmp_path / "legacy-v10.sqlite3"
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    database = open_database(database_path)
+    migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
+    try:
+        with monkeypatch.context() as migration_context:
+            migration_context.setattr(storage, "_MIGRATIONS", migrations[:10])
+            migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 10)
+            apply_migrations(database)
+        assert get_schema_version(database) == 10
         yield database
     finally:
         database.close()
@@ -491,7 +515,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 11
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
         for row in connection.execute("SELECT version, name, length(checksum) AS checksum_length FROM schema_migration")
@@ -507,6 +531,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         (8, "requeue_legacy_detail_parse_errors", 64),
         (9, "add_two_stage_selection_and_shortlist_refresh", 64),
         (10, "backfill_selection_profiles_and_restore_candidate_scan", 64),
+        (11, "add_terminal_enrichment_repair_ledger", 64),
     ]
     job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
     query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
@@ -574,19 +599,26 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         "seller_attempt_seller_lookup",
         "candidate_scan_completion",
         "candidate_scan_item_order",
+        "shortlist_refresh_snapshot_latest",
+        "item_image_identity",
+        "terminal_enrichment_repair_once",
+        "terminal_enrichment_repair_availability_target",
+        "terminal_enrichment_repair_target_queue",
     } <= indexes
 
 
-def test_schema_v10_adds_two_stage_selection_and_shortlist_refresh_storage(
+def test_schema_v11_adds_two_stage_selection_and_terminal_repair_storage(
     connection: sqlite3.Connection,
 ) -> None:
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 11
 
     tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
     assert {
         "selection_profile",
         "shortlist_refresh_attempt",
         "shortlist_refresh_snapshot",
+        "terminal_enrichment_repair",
+        "terminal_enrichment_repair_target",
     } <= tables
 
     research_item_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_item)")}
@@ -602,7 +634,163 @@ def test_schema_v10_adds_two_stage_selection_and_shortlist_refresh_storage(
     enrichment_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(candidate_enrichment)")}
     assert {"availability_requested", "availability_status"} <= enrichment_columns
     views = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'view'")}
-    assert "latest_item_snapshot_evidence" in views
+    assert {"latest_item_snapshot_evidence", "latest_shortlist_refresh_snapshot"} <= views
+
+
+def test_v11_migration_preserves_v10_refresh_rows_and_allows_later_snapshot(
+    v10_connection: sqlite3.Connection,
+) -> None:
+    job_id = "f" * 32
+    item_id = "legacy-v10-refresh-item"
+    query_id = _insert_v3_job(v10_connection, job_id=job_id, state="enriching")
+    v10_connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (item_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    v10_connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job_id, item_id, query_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    v10_connection.execute(
+        """
+        INSERT INTO candidate_enrichment(
+            job_id, item_id, shortlist_rank, seller_requested, seller_status,
+            availability_requested, availability_status, requested_at, updated_at
+        ) VALUES (?, ?, 1, 1, 'succeeded', 1, 'succeeded', ?, ?)
+        """,
+        (job_id, item_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    v10_connection.execute(
+        """
+        INSERT INTO budget_event(
+            budget_event_id, reservation_id, job_id, navigation_kind,
+            reserved_at, platform_called_at, outcome
+        ) VALUES (5101, 'legacy-v10-refresh-1', ?, 'detail', ?, ?, 'completed')
+        """,
+        (job_id, _LEGACY_NOW, "2026-07-11T05:30:01+00:00"),
+    )
+    safe_details_json = '{"issues":["availability_status_invalid"],"source":"network_response"}'
+    refresh_snapshot_json = '{"issues":["availability_status_invalid"],"marker":"v10","nested":{"kept":true}}'
+    v10_connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            refresh_attempt_id, job_id, item_id, budget_event_id, attempt_number,
+            status, reserved_at, started_at, finished_at, error_code,
+            safe_details_json
+        ) VALUES (
+            4101, ?, ?, 5101, 1, 'succeeded', ?, ?, ?,
+            'legacy_status_marker', ?
+        )
+        """,
+        (
+            job_id,
+            item_id,
+            _LEGACY_NOW,
+            "2026-07-11T05:30:01+00:00",
+            "2026-07-11T05:30:02+00:00",
+            safe_details_json,
+        ),
+    )
+    v10_connection.execute(
+        """
+        INSERT INTO shortlist_refresh_snapshot(
+            refresh_snapshot_id, refresh_attempt_id, job_id, item_id,
+            availability_status, checked_at, title, price_cents, source,
+            refresh_snapshot_json
+        ) VALUES (
+            6101, 4101, ?, ?, 'unknown', ?, 'legacy v10 title', 238800,
+            'network_response', ?
+        )
+        """,
+        (job_id, item_id, "2026-07-11T05:30:02+00:00", refresh_snapshot_json),
+    )
+    before_attempt = dict(
+        v10_connection.execute("SELECT * FROM shortlist_refresh_attempt WHERE refresh_attempt_id = 4101").fetchone()
+    )
+    before_snapshot = dict(
+        v10_connection.execute("SELECT * FROM shortlist_refresh_snapshot WHERE refresh_snapshot_id = 6101").fetchone()
+    )
+
+    apply_migrations(v10_connection)
+
+    assert get_schema_version(v10_connection) == LATEST_SCHEMA_VERSION == 11
+    after_attempt = dict(
+        v10_connection.execute("SELECT * FROM shortlist_refresh_attempt WHERE refresh_attempt_id = 4101").fetchone()
+    )
+    after_snapshot = dict(
+        v10_connection.execute("SELECT * FROM shortlist_refresh_snapshot WHERE refresh_snapshot_id = 6101").fetchone()
+    )
+    assert after_attempt == before_attempt
+    assert after_snapshot == before_snapshot
+    assert tuple(v10_connection.execute("PRAGMA foreign_key_check")) == ()
+
+    v10_connection.execute(
+        """
+        INSERT INTO budget_event(
+            budget_event_id, reservation_id, job_id, navigation_kind,
+            reserved_at, platform_called_at, outcome
+        ) VALUES (5102, 'legacy-v10-refresh-2', ?, 'detail', ?, ?, 'completed')
+        """,
+        (
+            job_id,
+            "2026-07-11T05:31:00+00:00",
+            "2026-07-11T05:31:01+00:00",
+        ),
+    )
+    v10_connection.execute(
+        """
+        INSERT INTO shortlist_refresh_attempt(
+            refresh_attempt_id, job_id, item_id, budget_event_id, attempt_number,
+            status, reserved_at, started_at, finished_at, safe_details_json
+        ) VALUES (4102, ?, ?, 5102, 2, 'succeeded', ?, ?, ?, '{}')
+        """,
+        (
+            job_id,
+            item_id,
+            "2026-07-11T05:31:00+00:00",
+            "2026-07-11T05:31:01+00:00",
+            "2026-07-11T05:31:02+00:00",
+        ),
+    )
+    v10_connection.execute(
+        """
+        INSERT INTO shortlist_refresh_snapshot(
+            refresh_snapshot_id, refresh_attempt_id, job_id, item_id,
+            availability_status, checked_at, title, price_cents, source,
+            refresh_snapshot_json
+        ) VALUES (
+            6102, 4102, ?, ?, 'available', ?, 'fresh v11 title', 239900,
+            'dom_fallback', '{"marker":"v11-attempt-2"}'
+        )
+        """,
+        (job_id, item_id, "2026-07-11T05:31:02+00:00"),
+    )
+
+    latest = v10_connection.execute(
+        """
+        SELECT refresh_snapshot_id, refresh_attempt_id, availability_status,
+               title, price_cents, source, refresh_snapshot_json
+        FROM latest_shortlist_refresh_snapshot
+        WHERE job_id = ? AND item_id = ?
+        """,
+        (job_id, item_id),
+    ).fetchone()
+    assert latest is not None
+    assert tuple(latest) == (
+        6102,
+        4102,
+        "available",
+        "fresh v11 title",
+        239900,
+        "dom_fallback",
+        '{"marker":"v11-attempt-2"}',
+    )
+    assert tuple(v10_connection.execute("PRAGMA foreign_key_check")) == ()
 
 
 def test_latest_item_snapshot_evidence_merges_fields_across_pages_and_keywords(
@@ -915,7 +1103,7 @@ def test_v8_upgrade_conservatively_selects_inflight_eligible_items_without_mutat
 
     apply_migrations(v8_connection)
 
-    assert get_schema_version(v8_connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(v8_connection) == LATEST_SCHEMA_VERSION == 11
     selected = {
         str(row["item_id"]): (int(row["detail_selected"]), int(row["detail_priority"]))
         for row in v8_connection.execute(
@@ -985,7 +1173,7 @@ def test_v9_upgrade_backfills_selection_profiles_for_active_paused_and_terminal_
 
     apply_migrations(v9_connection)
 
-    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 11
     migrated_repository = ResearchRepository(v9_connection)
     for job_id, expected in expected_profiles.items():
         profile = migrated_repository.get_selection_profile(job_id)
@@ -1149,7 +1337,7 @@ def test_data_migration_algorithm_version_is_required_and_changes_checksum(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
-    current = migrations[-1]
+    current = migrations[9]
     assert current.data_step == "backfill_selection_profiles_v1"
     assert current.data_step_version == 1
     revised = Migration(
@@ -1181,7 +1369,7 @@ def test_data_migration_algorithm_version_is_required_and_changes_checksum(
         semantic_context.setattr(storage, "_selection_profile_v1_from_requirement_json", drifted_transform)
         assert cast(Any, storage)._migration_checksum(current) != original_checksum
 
-    monkeypatch.setattr(storage, "_MIGRATIONS", (*migrations[:-1], revised))
+    monkeypatch.setattr(storage, "_MIGRATIONS", (*migrations[:9], revised, *migrations[10:]))
     with pytest.raises(StorageError, match="算法版本与注册表不一致"):
         cast(Any, storage)._validate_migration_plan()
 
@@ -1189,7 +1377,7 @@ def test_data_migration_algorithm_version_is_required_and_changes_checksum(
 def test_data_migration_checksum_binds_implementation_outside_conformance_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    current = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)[-1]
+    current = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)[9]
     material = cast(str, current.data_step_material)
     original_transform = cast(Any, storage)._selection_profile_v1_from_requirement_json
     specification = cast(Any, storage)._selection_profile_backfill_specification(material)
@@ -1219,11 +1407,11 @@ def test_data_migration_checksum_binds_implementation_outside_conformance_cases(
     assert cast(Any, storage)._migration_checksum(current) != original_checksum
 
 
-def test_data_migration_checksum_keeps_v1_to_v9_legacy_compatible() -> None:
+def test_data_migration_checksum_keeps_v1_to_v10_legacy_compatible() -> None:
     migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
 
     actual_legacy_checksums = {
-        migration.version: cast(Any, storage)._migration_checksum(migration) for migration in migrations[:9]
+        migration.version: cast(Any, storage)._migration_checksum(migration) for migration in migrations[:10]
     }
     assert actual_legacy_checksums == _FROZEN_LEGACY_MIGRATION_CHECKSUMS
     for migration in migrations[:9]:
@@ -1324,7 +1512,7 @@ def test_python_data_migration_failure_rolls_back_and_can_retry(
     monkeypatch.setattr(storage, "_backfill_selection_profiles_v1", original_handler)
     apply_migrations(v9_connection)
 
-    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 11
     assert v9_connection.in_transaction is False
     assert (
         v9_connection.execute("SELECT state FROM research_job WHERE job_id = ?", (job_id,)).fetchone()[0]
@@ -1351,7 +1539,7 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
 
 
@@ -1410,11 +1598,11 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         0,
         0,
     )
-    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 11
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v4_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
-    ][-1] == (10, "backfill_selection_profiles_and_restore_candidate_scan")
+    ][-1] == (11, "add_terminal_enrichment_repair_ledger")
     assert tuple(v4_connection.execute("PRAGMA foreign_key_check")) == ()
     assert v4_connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
@@ -1454,7 +1642,7 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         )
         == job_before_repeat
     )
-    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
+    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
 
 
 def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_jobs(
@@ -1490,7 +1678,7 @@ def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_job
 
     apply_migrations(v6_connection)
 
-    assert get_schema_version(v6_connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(v6_connection) == LATEST_SCHEMA_VERSION == 11
     table_list = {
         str(row[1]): int(row[5])
         for row in v6_connection.execute("PRAGMA table_list")
@@ -1503,7 +1691,7 @@ def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_job
     assert v6_connection.execute("SELECT count(*) FROM candidate_scan_item").fetchone()[0] == 0
     assert tuple(v6_connection.execute("PRAGMA foreign_key_check")) == ()
     apply_migrations(v6_connection)
-    assert v6_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
+    assert v6_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
 
 
 def test_v7_upgrade_requeues_only_latest_settled_detail_parse_errors_once(
@@ -1630,7 +1818,7 @@ def test_v7_upgrade_requeues_only_latest_settled_detail_parse_errors_once(
 
     apply_migrations(v7_connection)
 
-    assert get_schema_version(v7_connection) == LATEST_SCHEMA_VERSION == 10
+    assert get_schema_version(v7_connection) == LATEST_SCHEMA_VERSION == 11
     assert tuple(v7_connection.execute("SELECT version, name FROM schema_migration WHERE version = 8").fetchone()) == (
         8,
         "requeue_legacy_detail_parse_errors",
@@ -1696,7 +1884,7 @@ def test_v7_upgrade_requeues_only_latest_settled_detail_parse_errors_once(
             (active_job_id, waiting_job_id),
         )
     } == {active_job_id: 8, waiting_job_id: 4}
-    assert v7_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
+    assert v7_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
 
     retry_budget_id = v7_connection.execute(
         """
@@ -1848,7 +2036,7 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
             "legacy-reserved": "cancelled_without_call",
             "legacy-called": "failed",
         }
-        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 10
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 11
         assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
     finally:
         database.close()
@@ -1882,7 +2070,7 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         "quarantine_reason",
     } <= gate_columns_after
     assert {"analysis_version", "analysis_revision"} <= job_columns_after
-    assert get_schema_version(v3_connection) == 10
+    assert get_schema_version(v3_connection) == 11
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v3_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
@@ -1897,9 +2085,10 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         (8, "requeue_legacy_detail_parse_errors"),
         (9, "add_two_stage_selection_and_shortlist_refresh"),
         (10, "backfill_selection_profiles_and_restore_candidate_scan"),
+        (11, "add_terminal_enrichment_repair_ledger"),
     ]
     apply_migrations(v3_connection)
-    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
+    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
 
 
 @pytest.mark.parametrize("kind", ["search", "detail", "seller"])
@@ -3148,8 +3337,8 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         ).fetchone()[0]
         == 0
     )
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 10
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 11
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -3169,12 +3358,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [10, 10]
+    assert versions == [11, 11]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 10
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

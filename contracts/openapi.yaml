@@ -372,7 +372,16 @@ paths:
     post:
       tags: [candidates]
       operationId: xianyu_enrich_candidates
-      summary: 在完整候选扫描证明闭包后为受限短名单补充公开证据
+      summary: 在完整候选扫描证明闭包后为受限短名单补充公开证据，终态兼容修复须双重确认
+      description: >-
+        默认只提交 awaiting_shortlist 的首次补证据集合，不重试既有失败。
+        retry_failed 与 confirm_retry 必须同时省略或为 false，或者同时显式为 true；
+        单边 true 会在输入 schema 层被拒绝。仅双 true 才可能对 completed 或 partial
+        任务的原持久短名单执行一次内部白名单兼容修复。旧在售记录必须由服务端确认
+        attempt 与 snapshot 均为 network_response/unknown 且含
+        availability_status_invalid，attempt #1 成功、无错误码并绑定已完成的真实详情导航；
+        历史脱敏证据不证明原始 itemStatus 值。旧图片必须是可安全规范为固定 HTTPS
+        阿里 CDN 且旧拒绝原因精确为 image_policy_rejected 的 legacy HTTP 记录。
       requestBody:
         required: true
         content:
@@ -419,6 +428,31 @@ paths:
                     maxLength: 128
                     pattern: "^[A-Za-z0-9_-]{1,128}$"
                   description: 最多 10 个在最终推荐前执行一次详情在售刷新的候选，必须属于 seller_candidate_ids
+                retry_failed:
+                  type: boolean
+                  default: false
+                  description: 是否请求服务端按持久 attempt/snapshot 与图片审计证据裁决并修复 completed 或 partial 任务原短名单中的旧版白名单失败；不能仅凭公开 unknown 状态推断资格；默认 false，仅与 confirm_retry 同时显式为 true 才有效，单边 true 会被拒绝
+                confirm_retry:
+                  type: boolean
+                  default: false
+                  description: 对一次性内部兼容修复的第二重确认；默认 false，仅与 retry_failed 同时显式为 true 且提交集合与原持久短名单完全一致时才可能生效，单边 true 会被拒绝
+              allOf:
+                - if:
+                    properties:
+                      retry_failed: {const: true}
+                    required: [retry_failed]
+                  then:
+                    properties:
+                      confirm_retry: {const: true}
+                    required: [confirm_retry]
+                - if:
+                    properties:
+                      confirm_retry: {const: true}
+                    required: [confirm_retry]
+                  then:
+                    properties:
+                      retry_failed: {const: true}
+                    required: [retry_failed]
       responses:
         "202":
           description: 进入补充证据阶段后的任务进度
@@ -526,7 +560,11 @@ paths:
     post:
       tags: [research]
       operationId: xianyu_get_research_report
-      summary: 获取市场统计、覆盖结论、失败计数和透明评分报告
+      summary: 从一致 SQLite 快照获取市场统计、覆盖结论、失败计数和透明评分报告
+      description: >-
+        在一个 SQLite 只读快照中组装报告。若读取前后任务 revision 因其他
+        companion 写入而变化，则返回 retryable=true 的 report_snapshot_changed；
+        调用方应丢弃本次结果，重读进度后有限重试，不得拼接不同 revision。
       requestBody:
         required: true
         content:
@@ -546,7 +584,7 @@ paths:
                   description: 是否附带本地评分最高的紧凑候选摘要
       responses:
         "200":
-          description: 当前研究报告
+          description: 当前单一任务 revision 对应的研究报告
           content:
             application/json:
               schema:
@@ -559,6 +597,9 @@ paths:
       tags: [export]
       operationId: xianyu_export_dataset
       summary: 将完整研究数据导出到固定目录并返回校验信息
+      description: >-
+        导出 schema v5。候选顶层标题与价格采用最新成功短名单刷新的生效值，
+        initial_title 与 initial_price_cents 保留初次详情审计值；失败刷新不能覆盖较早成功值。
       requestBody:
         required: true
         content:
@@ -582,7 +623,7 @@ paths:
                   description: 是否包含由列表或详情证据明确排除的原始列表项
       responses:
         "200":
-          description: 固定导出目录中的文件信息
+          description: 固定导出目录中的 schema v5 文件信息
           content:
             application/json:
               schema:
@@ -1467,10 +1508,14 @@ components:
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
-        title: {type: [string, "null"], maxLength: 1000}
+        title:
+          type: [string, "null"]
+          maxLength: 1000
+          description: 有成功短名单刷新时采用最新非空刷新标题，否则采用初次详情或列表标题
         price:
           type: [number, "null"]
           minimum: 0
+          description: 有成功短名单刷新价格时采用最新刷新价格（包括 0），否则采用初次详情或列表价格
         item_url:
           type: [string, "null"]
           format: uri
@@ -1664,8 +1709,14 @@ components:
       properties:
         candidate_id: {$ref: "#/components/schemas/CandidateId"}
         item_id: {type: string}
-        title: {type: string, maxLength: 1000}
-        price: {type: number, minimum: 0}
+        title:
+          type: string
+          maxLength: 1000
+          description: 最新成功短名单刷新与初次详情之间确定出的生效标题
+        price:
+          type: number
+          minimum: 0
+          description: 最新成功短名单刷新与初次详情之间确定出的生效价格
         original_price: {type: [number, "null"], minimum: 0}
         description: {type: string, maxLength: 20000}
         condition: {type: [string, "null"], maxLength: 500}
@@ -1720,6 +1771,8 @@ components:
       type: object
       additionalProperties: false
       required:
+        - initial_title
+        - initial_price
         - initial_status
         - initial_checked_at
         - refresh_status
@@ -1728,6 +1781,14 @@ components:
         - refreshed_price
         - refreshed_title
       properties:
+        initial_title:
+          type: [string, "null"]
+          maxLength: 1000
+          description: 初次详情采集标题；与顶层生效标题分开保留用于审计
+        initial_price:
+          type: [number, "null"]
+          minimum: 0
+          description: 初次详情采集价格；与顶层生效价格分开保留用于审计
         initial_status:
           type: [string, "null"]
           enum: [available, unavailable, unknown, null]

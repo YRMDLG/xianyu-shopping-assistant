@@ -113,6 +113,14 @@ TARGET_DATASET_QUERIES: Final = (
         "shortlist_refresh_snapshot",
         "SELECT * FROM shortlist_refresh_snapshot WHERE job_id = ? ORDER BY refresh_snapshot_id",
     ),
+    (
+        "terminal_enrichment_repair",
+        "SELECT * FROM terminal_enrichment_repair WHERE job_id = ? ORDER BY repair_key",
+    ),
+    (
+        "terminal_enrichment_repair_target",
+        "SELECT * FROM terminal_enrichment_repair_target WHERE job_id = ? ORDER BY repair_target_id",
+    ),
     ("selection_profile", "SELECT * FROM selection_profile WHERE job_id = ? ORDER BY revision"),
     ("export_record", "SELECT * FROM export_record WHERE job_id = ? ORDER BY export_id"),
 )

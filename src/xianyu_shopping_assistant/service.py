@@ -31,6 +31,7 @@ from xianyu_shopping_assistant.analysis import (
 )
 from xianyu_shopping_assistant.config import ALLOWED_IMAGE_HOSTS, DEFAULT_SAFETY_POLICY
 from xianyu_shopping_assistant.details import ClassificationDecision, classify_search_item
+from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.enrichment import CandidateScanIncompleteError, EnrichmentError
 from xianyu_shopping_assistant.export import DatasetExporter, ExportError, ExportFormat
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, ErrorEnvelope, TaskState, ToolError
@@ -149,6 +150,10 @@ _SUMMARY_EVIDENCE_KEYS: Final = frozenset(
         "region",
         "title",
         "price_cents",
+        "initial_detail_title",
+        "initial_detail_price_cents",
+        "refresh_title_applied",
+        "refresh_price_applied",
         "condition_text",
         "published_at",
         "description_completeness",
@@ -227,6 +232,8 @@ class EnrichmentSubmitter(Protocol):
         seller_candidate_ids: Sequence[str],
         image_candidate_ids: Sequence[str] = (),
         availability_candidate_ids: Sequence[str] = (),
+        retry_failed: bool = False,
+        confirm_retry: bool = False,
     ) -> JobRecord: ...
 
 
@@ -398,6 +405,8 @@ class EnrichCandidatesRequest(JobRequest):
         min_length=0,
         max_length=10,
     )
+    retry_failed: bool = False
+    confirm_retry: bool = False
 
     @field_validator("seller_candidate_ids", "image_candidate_ids", "availability_candidate_ids")
     @classmethod
@@ -408,6 +417,8 @@ class EnrichCandidatesRequest(JobRequest):
 
     @model_validator(mode="after")
     def require_evidence_candidates_in_seller_shortlist(self) -> EnrichCandidatesRequest:
+        if self.retry_failed != self.confirm_retry:
+            raise ValueError("终态修复必须同时明确请求并确认")
         seller_ids = set(self.seller_candidate_ids)
         if not set(self.image_candidate_ids or ()).issubset(seller_ids):
             raise ValueError("图片候选必须是卖家候选的子集")
@@ -697,6 +708,8 @@ class DetailSignalsOutput(_OutputModel):
 
 
 class AvailabilityEvidenceOutput(_OutputModel):
+    initial_title: str | None = Field(default=None, max_length=1000)
+    initial_price: float | int | None = Field(default=None, ge=0)
     initial_status: AvailabilityStatusValue | None = None
     initial_checked_at: datetime | None = None
     refresh_status: EnrichmentStatusValue
@@ -1174,6 +1187,8 @@ class AssistantService:
             )
         async with self._operation_lock:
             try:
+                if request.retry_failed:
+                    self._ensure_terminal_analysis_current(self._require_job(request.job_id))
                 proof = self._jobs.get_candidate_scan(request.job_id)
                 if proof is None or not proof.complete or proof.processed_unique != proof.expected_total:
                     raise CandidateScanIncompleteError("完整候选扫描尚未完成，不能提交短名单。")
@@ -1182,12 +1197,14 @@ class AssistantService:
                     seller_candidate_ids=tuple(request.seller_candidate_ids),
                     image_candidate_ids=tuple(request.image_candidate_ids or ()),
                     availability_candidate_ids=tuple(request.availability_candidate_ids or ()),
+                    retry_failed=request.retry_failed,
+                    confirm_retry=request.confirm_retry,
                 )
                 _, progress = self._progress_snapshot(job.job_id)
                 return _model_payload(progress)
             except CandidateScanIncompleteError as error:
                 raise _domain_error("candidate_scan_incomplete", error, retryable=True) from None
-            except (EnrichmentError, RepositoryError) as error:
+            except (AnalysisError, EnrichmentError, RepositoryError) as error:
                 raise _domain_error("shortlist_rejected", error, retryable=False) from None
 
     async def _handle_get_candidate_details(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
@@ -1247,23 +1264,30 @@ class AssistantService:
         async with self._operation_lock:
             try:
                 self._ensure_terminal_analysis_current(self._require_job(request.job_id))
-                report = self._analyzer.get_report(request.job_id)
-            except AnalysisError as error:
-                raise _domain_error("report_unavailable", error, retryable=False) from None
-            if report is None:
-                raise _tool_error(
-                    "report_not_ready",
-                    "研究报告尚未完成，请根据任务进度稍后再读取。",
-                    retryable=True,
-                    details={"job_id": request.job_id},
-                )
-            try:
                 with _read_snapshot(self._connection):
                     job = self._require_job(request.job_id)
-                    return _model_payload(
+                    report = self._analyzer.get_report(request.job_id)
+                    if report is None:
+                        raise _tool_error(
+                            "report_not_ready",
+                            "研究报告尚未完成，请根据任务进度稍后再读取。",
+                            retryable=True,
+                            details={"job_id": request.job_id},
+                        )
+                    snapshot_revision = job.revision
+                    output = _model_payload(
                         self._report(report, job=job, include_top_candidates=request.include_top_candidates)
                     )
-            except (AnalysisError, RepositoryError) as error:
+                current = self._jobs.get_job(request.job_id)
+                if current is None or current.revision != snapshot_revision:
+                    raise _tool_error(
+                        "report_snapshot_changed",
+                        "研究报告在读取期间发生变化，请重新读取。",
+                        retryable=True,
+                        details={"job_id": request.job_id},
+                    )
+                return output
+            except (AnalysisError, RepositoryError, ValidationError) as error:
                 raise _domain_error("report_unavailable", error, retryable=False) from None
 
     async def _handle_export_dataset(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
@@ -1883,32 +1907,35 @@ class AssistantService:
         placeholders = ",".join("?" for _ in item_ids)
         rows = self._connection.execute(
             f"""
-            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE},
+                 {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
             SELECT ri.*,
-                   COALESCE(detail.title, snapshot.title) AS compact_title,
-                   COALESCE(detail.price_cents, snapshot.price_cents) AS compact_price_cents,
+                   COALESCE(effective.effective_title, snapshot.title) AS compact_title,
+                   COALESCE(effective.effective_price_cents, snapshot.price_cents) AS compact_price_cents,
                    detail.condition_text AS compact_condition,
-                   detail.collected_at AS detail_collected_at,
-                   detail.availability_status AS detail_availability_status,
+                   effective.initial_title,
+                   effective.initial_price_cents,
+                   effective.initial_checked_at AS detail_collected_at,
+                   effective.initial_availability_status AS detail_availability_status,
                    snapshot.region AS compact_region,
                    snapshot.thumbnail_url AS compact_thumbnail_url,
                    snapshot.list_snapshot_json AS compact_list_snapshot_json,
                    enrichment.availability_status AS refresh_status,
-                   refresh.availability_status AS refreshed_availability_status,
-                   refresh.checked_at AS refresh_checked_at,
-                   refresh.price_cents AS refreshed_price_cents,
-                   refresh.title AS refreshed_title,
+                   effective.refreshed_availability_status,
+                   effective.refresh_checked_at,
+                   effective.refreshed_price_cents,
+                   effective.refreshed_title,
                    (SELECT count(*) FROM item_image image
                     WHERE image.job_id = ri.job_id AND image.item_id = ri.item_id) AS detail_image_count
             FROM research_item ri
             LEFT JOIN item_detail detail
               ON detail.job_id = ri.job_id AND detail.item_id = ri.item_id
+            LEFT JOIN effective_item_values effective
+              ON effective.job_id = ri.job_id AND effective.item_id = ri.item_id
             LEFT JOIN latest_item_snapshot_evidence snapshot
               ON snapshot.job_id = ri.job_id AND snapshot.item_id = ri.item_id
             LEFT JOIN candidate_enrichment enrichment
               ON enrichment.job_id = ri.job_id AND enrichment.item_id = ri.item_id
-            LEFT JOIN shortlist_refresh_snapshot refresh
-              ON refresh.job_id = ri.job_id AND refresh.item_id = ri.item_id
             WHERE ri.job_id = ?1 AND ri.item_id IN ({placeholders})
             """,
             (job_id, *item_ids),
@@ -2013,27 +2040,30 @@ class AssistantService:
         placeholders = ",".join("?" for _ in candidate_ids)
         rows = self._connection.execute(
             f"""
+            WITH {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
             SELECT detail.*,
+                   effective.effective_title,
+                   effective.effective_price_cents,
                    profile.display_name AS profile_display_name,
                    profile.public_metrics_json AS profile_metrics_json,
                    profile.collected_at AS profile_collected_at,
                    enrichment.availability_status AS refresh_status,
-                   refresh.availability_status AS refreshed_availability_status,
-                   refresh.checked_at AS refresh_checked_at,
-                   refresh.price_cents AS refreshed_price_cents,
-                   refresh.title AS refreshed_title
+                   effective.refreshed_availability_status,
+                   effective.refresh_checked_at,
+                   effective.refreshed_price_cents,
+                   effective.refreshed_title
             FROM research_item item
             JOIN item_detail detail
               ON detail.job_id = item.job_id AND detail.item_id = item.item_id
             JOIN detail_attempt attempt
               ON attempt.attempt_id = detail.attempt_id AND attempt.status = 'succeeded'
+            JOIN effective_item_values effective
+              ON effective.job_id = detail.job_id AND effective.item_id = detail.item_id
             LEFT JOIN seller_snapshot profile
               ON profile.job_id = detail.job_id AND profile.seller_id = detail.seller_id
             LEFT JOIN candidate_enrichment enrichment
               ON enrichment.job_id = detail.job_id AND enrichment.item_id = detail.item_id
-            LEFT JOIN shortlist_refresh_snapshot refresh
-              ON refresh.job_id = detail.job_id AND refresh.item_id = detail.item_id
-            WHERE item.job_id = ? AND item.item_id IN ({placeholders})
+            WHERE item.job_id = ?1 AND item.item_id IN ({placeholders})
               AND item.detail_status = 'succeeded'
             """,
             (job_id, *candidate_ids),
@@ -2080,8 +2110,8 @@ class AssistantService:
                 CandidateDetailOutput(
                     candidate_id=candidate_id,
                     item_id=candidate_id,
-                    title=_bounded_text(str(row["title"]), 1000),
-                    price=_cents_to_yuan(int(row["price_cents"])),
+                    title=_bounded_text(analysis.title, 1000),
+                    price=_cents_to_yuan(analysis.price_cents),
                     original_price=(
                         None
                         if row["original_price_cents"] is None
@@ -2105,8 +2135,8 @@ class AssistantService:
                     availability=_candidate_availability(display_row),
                     summary=_candidate_summary_output(
                         item_id=candidate_id,
-                        title=str(row["title"]),
-                        price_cents=int(row["price_cents"]),
+                        title=analysis.title,
+                        price_cents=analysis.price_cents,
                         relevance=str(display_row["relevance"]),
                         exclusion_reason=(
                             None if display_row["exclusion_reason"] is None else str(display_row["exclusion_reason"])
@@ -2510,11 +2540,27 @@ def _candidate_summary_output(
         ]
     region_value = analysis.region if analysis is not None else region
     condition_value = analysis.condition_text if analysis is not None else condition
+    context_title = _row_value(context_row, "compact_title")
+    context_price = _row_value(context_row, "compact_price_cents")
+    effective_title = (
+        analysis.title
+        if analysis is not None
+        else str(context_title)
+        if isinstance(context_title, str) and context_title
+        else title
+    )
+    effective_price_cents = (
+        analysis.price_cents
+        if analysis is not None
+        else int(context_price)
+        if type(context_price) is int and context_price >= 0
+        else price_cents
+    )
     output = CandidateSummaryOutput(
         candidate_id=item_id,
         item_id=item_id,
-        title=None if title is None else _bounded_text(title, 1000),
-        price=None if price_cents is None else _cents_to_yuan(price_cents),
+        title=None if effective_title is None else _bounded_text(effective_title, 1000),
+        price=None if effective_price_cents is None else _cents_to_yuan(effective_price_cents),
         region=None if region_value is None else _bounded_text(region_value, 200),
         condition=None if condition_value is None else _bounded_text(condition_value, 500),
         relevance=cast(Literal["relevant", "uncertain", "excluded"], relevance),
@@ -2671,6 +2717,8 @@ def _candidate_detail_image_count(row: sqlite3.Row | None) -> int:
 
 
 def _candidate_availability(row: sqlite3.Row | None) -> AvailabilityEvidenceOutput:
+    initial_title_value = _row_value(row, "initial_title")
+    initial_price_value = _row_value(row, "initial_price_cents")
     initial_status = _availability_status(_row_value(row, "detail_availability_status"))
     initial_checked_at = _optional_parsed_time(_row_value(row, "detail_collected_at"))
     refresh_value = _row_value(row, "refresh_status")
@@ -2686,6 +2734,16 @@ def _candidate_availability(row: sqlite3.Row | None) -> AvailabilityEvidenceOutp
     refreshed_price_value = _row_value(row, "refreshed_price_cents")
     refreshed_title_value = _row_value(row, "refreshed_title")
     return AvailabilityEvidenceOutput(
+        initial_title=(
+            _bounded_text(initial_title_value, 1000)
+            if isinstance(initial_title_value, str) and initial_title_value
+            else None
+        ),
+        initial_price=(
+            _cents_to_yuan(int(initial_price_value))
+            if type(initial_price_value) is int and initial_price_value >= 0
+            else None
+        ),
         initial_status=initial_status,
         initial_checked_at=initial_checked_at,
         refresh_status=refresh_status,

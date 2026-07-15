@@ -644,6 +644,14 @@ def _parse_availability_status(
         value = item[key]
         if value is None or value == "":
             continue
+        if upstream_shape and key == "itemStatus":
+            numeric_status = _parse_upstream_numeric_availability(value)
+            if numeric_status is not None:
+                parsed_statuses.add(numeric_status)
+                continue
+            if not isinstance(value, str):
+                invalid = True
+                continue
         if not isinstance(value, str):
             invalid = True
             continue
@@ -663,6 +671,22 @@ def _parse_availability_status(
     if invalid:
         issues.append("availability_status_invalid")
     return AvailabilityStatus.UNKNOWN
+
+
+def _parse_upstream_numeric_availability(value: object) -> AvailabilityStatus | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        normalized = str(value)
+    elif isinstance(value, str):
+        normalized = unicodedata.normalize("NFKC", value).strip()
+    else:
+        return None
+    if normalized == "0":
+        return AvailabilityStatus.AVAILABLE
+    if normalized == "1":
+        return AvailabilityStatus.UNAVAILABLE
+    return None
 
 
 def _parse_public_comments(

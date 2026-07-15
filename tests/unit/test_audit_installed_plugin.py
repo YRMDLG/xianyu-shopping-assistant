@@ -226,6 +226,12 @@ def test_assert_snapshot_unchanged_reports_exact_changed_fields() -> None:
         )
 
 
+def test_target_dataset_digest_includes_terminal_repair_ledger_and_targets() -> None:
+    query_names = {name for name, _ in audit.TARGET_DATASET_QUERIES}
+
+    assert {"terminal_enrichment_repair", "terminal_enrichment_repair_target"} <= query_names
+
+
 def test_database_snapshot_covers_target_dataset_but_allows_gate_timestamp(tmp_path: Path) -> None:
     config = load_config({"LOCALAPPDATA": str(tmp_path)})
     config.paths.ensure_directories()
@@ -258,8 +264,19 @@ def test_database_snapshot_covers_target_dataset_but_allows_gate_timestamp(tmp_p
     connection = sqlite3.connect(config.paths.database_path)
     try:
         connection.execute(
-            "UPDATE query_variant SET keyword = keyword || ? WHERE job_id = ?",
-            (" 测试变更", job.job_id),
+            """
+            INSERT INTO terminal_enrichment_repair(
+                job_id, repair_key, source_state, source_finished_at,
+                source_coverage_state, source_coverage_conclusion,
+                source_revision, source_analysis_version, started_at
+            ) VALUES (?, 'audit-test-repair', 'partial', ?, 'partial', ?, 0, 5, ?)
+            """,
+            (
+                job.job_id,
+                "2026-07-15T05:59:00.000Z",
+                "审计测试原部分覆盖结论",
+                "2026-07-15T06:02:00.000Z",
+            ),
         )
         connection.commit()
     finally:

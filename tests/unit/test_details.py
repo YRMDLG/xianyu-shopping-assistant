@@ -126,6 +126,23 @@ def _network_item(payload: dict[str, object]) -> dict[str, object]:
     return cast(dict[str, object], raw_item)
 
 
+def _upstream_availability_payload(
+    item_status: object,
+    *,
+    status_text: str | None = None,
+) -> dict[str, object]:
+    item: dict[str, object] = {
+        "itemId": "item-1",
+        "title": "小米 Pad 7S Pro 12+256",
+        "desc": "个人自用，功能正常。",
+        "soldPrice": "2399",
+        "itemStatus": item_status,
+    }
+    if status_text is not None:
+        item["itemStatusStr"] = status_text
+    return {"data": {"itemDO": item}}
+
+
 @pytest.mark.parametrize(
     ("title", "expected_reason"),
     [
@@ -718,6 +735,74 @@ def test_invalid_explicit_availability_marks_only_the_invalid_evidence() -> None
 
     assert detail.availability_status == "unknown"
     assert "availability_status_invalid" in detail.issues
+
+
+@pytest.mark.parametrize(
+    ("item_status", "expected"),
+    [
+        (0, "available"),
+        ("0", "available"),
+        (1, "unavailable"),
+        ("1", "unavailable"),
+    ],
+)
+def test_upstream_item_status_accepts_only_documented_numeric_states(
+    item_status: object,
+    expected: str,
+) -> None:
+    detail = parse_item_detail(
+        _upstream_availability_payload(item_status),
+        None,
+        expected_item_id="item-1",
+    )
+
+    assert detail.availability_status == expected
+    assert "availability_status_invalid" not in detail.issues
+
+
+@pytest.mark.parametrize("item_status", [True, False, -1, 2])
+def test_upstream_item_status_rejects_bool_and_out_of_range_integer(item_status: object) -> None:
+    detail = parse_item_detail(
+        _upstream_availability_payload(item_status),
+        None,
+        expected_item_id="item-1",
+    )
+
+    assert detail.availability_status == "unknown"
+    assert "availability_status_invalid" in detail.issues
+
+
+@pytest.mark.parametrize(
+    ("item_status", "status_text"),
+    [
+        (0, "已售出"),
+        ("0", "已下架"),
+        (1, "在售"),
+        ("1", "售卖中"),
+    ],
+)
+def test_upstream_numeric_and_explicit_text_conflict_is_unknown(
+    item_status: object,
+    status_text: str,
+) -> None:
+    detail = parse_item_detail(
+        _upstream_availability_payload(item_status, status_text=status_text),
+        None,
+        expected_item_id="item-1",
+    )
+
+    assert detail.availability_status == "unknown"
+    assert "availability_status_invalid" in detail.issues
+
+
+@pytest.mark.parametrize("item_status", [0, "0", 1, "1"])
+def test_normalized_network_item_status_does_not_accept_upstream_numeric_encoding(item_status: object) -> None:
+    payload = _network_detail_payload()
+    _network_item(payload)["itemStatus"] = item_status
+
+    detail = parse_item_detail(payload, None, expected_item_id="item-1")
+
+    assert detail.availability_status == "unknown"
 
 
 def test_public_comments_are_item_bound_deidentified_normalized_and_deduplicated() -> None:

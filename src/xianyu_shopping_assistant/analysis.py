@@ -11,6 +11,7 @@ from enum import StrEnum
 from typing import Final, cast
 
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
+from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.repository import (
     JobRecord,
@@ -419,9 +420,28 @@ class ResearchAnalyzer:
                     raise AnalysisStateError("补证据阶段只能由持有 worker fence 的分析步骤终结。")
                 if not _enrichment_evidence_complete(self._connection, normalized_job_id):
                     raise AnalysisStateError("短名单卖家、图片或在售刷新证据尚未全部终结。")
+            terminal_repair = (
+                _active_terminal_enrichment_repair(
+                    self._connection,
+                    normalized_job_id,
+                    current_revision=revision,
+                )
+                if state is TaskState.ENRICHING
+                else None
+            )
+            if terminal_repair is not None and not _terminal_repair_targets_complete(
+                self._connection,
+                normalized_job_id,
+                repair_key=str(terminal_repair["repair_key"]),
+            ):
+                raise AnalysisStateError("终态证据修复目标尚未全部终结。")
             if _analysis_snapshot_is_valid(self._connection, row):
                 return self._build_report(row)
 
+            self._jobs.recompute_refreshed_candidate_derivations(
+                normalized_job_id,
+                now=current_time,
+            )
             candidates = _calculate_ranked_candidates(self._connection, normalized_job_id)
             _persist_ranking(self._connection, normalized_job_id, candidates)
             counts = _load_counts(self._connection, normalized_job_id)
@@ -433,10 +453,17 @@ class ResearchAnalyzer:
             persisted_at = current_time
             conclusion = _coverage_conclusion(row, counts, queries)
             if state is TaskState.ENRICHING:
-                target_state = TaskState.PARTIAL if coverage_partial else TaskState.COMPLETED
-                coverage_state = "partial" if coverage_partial else "complete"
                 _, collected_to = _collection_window(self._connection, row)
                 persisted_at = max(current_time, collected_to)
+                if terminal_repair is None:
+                    target_state = TaskState.PARTIAL if coverage_partial else TaskState.COMPLETED
+                    coverage_state = "partial" if coverage_partial else "complete"
+                else:
+                    target_state = TaskState(str(terminal_repair["source_state"]))
+                    coverage_state = str(terminal_repair["source_coverage_state"])
+                    conclusion = str(terminal_repair["source_coverage_conclusion"])
+                    source_finished_at = _parse_time(str(terminal_repair["source_finished_at"]))
+                    persisted_at = max(persisted_at, source_finished_at)
                 finished_at = _format_time(persisted_at)
 
             cursor = self._connection.execute(
@@ -461,6 +488,22 @@ class ResearchAnalyzer:
             )
             if cursor.rowcount != 1:
                 raise AnalysisPersistenceError("分析提交时任务状态已变化，全部评分已回滚。")
+            if terminal_repair is not None:
+                repair_cursor = self._connection.execute(
+                    """
+                    UPDATE terminal_enrichment_repair
+                    SET outcome = 'completed', closed_at = ?
+                    WHERE job_id = ? AND repair_key = ? AND outcome = 'active'
+                      AND closed_at IS NULL
+                    """,
+                    (
+                        finished_at,
+                        normalized_job_id,
+                        str(terminal_repair["repair_key"]),
+                    ),
+                )
+                if repair_cursor.rowcount != 1:
+                    raise AnalysisPersistenceError("终态证据修复账本关闭失败，全部评分已回滚。")
             updated = self._connection.execute(
                 "SELECT * FROM research_job WHERE job_id = ?",
                 (normalized_job_id,),
@@ -472,18 +515,23 @@ class ResearchAnalyzer:
     def get_report(self, job_id: str) -> ResearchReport | None:
         """在一个只读 SQLite 快照内确定性重建已评分报告。"""
         normalized_job_id = _validate_identifier(job_id, "任务 ID")
+        if self._connection.in_transaction:
+            return self._get_report_in_current_snapshot(normalized_job_id)
         with self._read_transaction():
-            row = self._connection.execute(
-                "SELECT * FROM research_job WHERE job_id = ?",
-                (normalized_job_id,),
-            ).fetchone()
-            if (
-                row is None
-                or str(row["state"]) not in {TaskState.COMPLETED.value, TaskState.PARTIAL.value}
-                or not _analysis_snapshot_is_valid(self._connection, row)
-            ):
-                return None
-            return self._build_report(row)
+            return self._get_report_in_current_snapshot(normalized_job_id)
+
+    def _get_report_in_current_snapshot(self, job_id: str) -> ResearchReport | None:
+        row = self._connection.execute(
+            "SELECT * FROM research_job WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["state"]) not in {TaskState.COMPLETED.value, TaskState.PARTIAL.value}
+            or not _analysis_snapshot_is_valid(self._connection, row)
+        ):
+            return None
+        return self._build_report(row)
 
     def get_provisional_candidates(self, job_id: str) -> tuple[CandidateAnalysis, ...]:
         """只读计算当前成功详情的暂定排名，不创建分析标记或持久排名。"""
@@ -681,8 +729,16 @@ def _analyze_candidate(
     profile: SelectionProfile,
 ) -> CandidateAnalysis:
     item_id = str(row["item_id"])
-    title = str(row["detail_title"])
-    price_cents = int(row["detail_price_cents"])
+    title = str(row["effective_title"])
+    price_cents = int(row["effective_price_cents"])
+    initial_title = str(row["initial_title"])
+    initial_price_cents = int(row["initial_price_cents"])
+    refresh_title_applied = bool(
+        row["refresh_attempt_id"] is not None
+        and row["refreshed_title"] is not None
+        and str(row["refreshed_title"]).strip()
+    )
+    refresh_price_applied = bool(row["refresh_attempt_id"] is not None and row["refreshed_price_cents"] is not None)
     description = str(row["description"])
     condition = None if row["condition_text"] is None else str(row["condition_text"])
     published_at = None if row["published_at"] is None else str(row["published_at"])
@@ -711,8 +767,15 @@ def _analyze_candidate(
         "list_title": EvidenceValue(str(row["list_title"] or ""), EvidenceSource.LIST),
         "list_price_cents": EvidenceValue(int(row["list_price_cents"] or 0), EvidenceSource.LIST),
         "region": EvidenceValue(region, EvidenceSource.LIST),
-        "title": EvidenceValue(title, EvidenceSource.DETAIL),
-        "price_cents": EvidenceValue(price_cents, EvidenceSource.DETAIL),
+        "title": EvidenceValue(title, EvidenceSource.DERIVED if refresh_title_applied else EvidenceSource.DETAIL),
+        "price_cents": EvidenceValue(
+            price_cents,
+            EvidenceSource.DERIVED if refresh_price_applied else EvidenceSource.DETAIL,
+        ),
+        "initial_detail_title": EvidenceValue(initial_title, EvidenceSource.DETAIL),
+        "initial_detail_price_cents": EvidenceValue(initial_price_cents, EvidenceSource.DETAIL),
+        "refresh_title_applied": EvidenceValue(refresh_title_applied, EvidenceSource.DERIVED),
+        "refresh_price_applied": EvidenceValue(refresh_price_applied, EvidenceSource.DERIVED),
         "description": EvidenceValue(description, EvidenceSource.DETAIL),
         "condition_text": EvidenceValue(condition, EvidenceSource.DETAIL),
         "published_at": EvidenceValue(published_at, EvidenceSource.DETAIL),
@@ -1057,15 +1120,20 @@ def _candidate_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite
     return tuple(
         connection.execute(
             f"""
-            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE}
+            WITH {JOB_SCOPED_ITEM_SNAPSHOT_EVIDENCE_CTE},
+                 {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
             SELECT
                 item.item_id, item.relevance, item.detail_status, item.detail_selected,
                 item.selection_evidence_json, item.detail_signals_json,
                 item.score, item.rank_position,
-                detail.title AS detail_title, detail.price_cents AS detail_price_cents,
+                effective.initial_title, effective.initial_price_cents,
+                effective.refreshed_title, effective.refreshed_price_cents,
+                effective.refresh_attempt_id,
+                effective.effective_title, effective.effective_price_cents,
                 detail.original_price_cents, detail.description, detail.condition_text,
                 detail.published_at, detail.interaction_metrics_json,
-                detail.detail_snapshot_json, detail.seller_id, detail.availability_status,
+                detail.detail_snapshot_json, detail.seller_id,
+                effective.effective_availability_status AS availability_status,
                 snapshot.title AS list_title, snapshot.price_cents AS list_price_cents,
                 snapshot.region,
                 enrichment.seller_status, enrichment.image_status,
@@ -1081,6 +1149,8 @@ def _candidate_rows(connection: sqlite3.Connection, job_id: str) -> tuple[sqlite
               ON detail.job_id = item.job_id AND detail.item_id = item.item_id
             JOIN detail_attempt attempt
               ON attempt.attempt_id = detail.attempt_id AND attempt.status = 'succeeded'
+            JOIN effective_item_values effective
+              ON effective.job_id = item.job_id AND effective.item_id = item.item_id
             LEFT JOIN latest_item_snapshot_evidence snapshot
               ON snapshot.job_id = item.job_id AND snapshot.item_id = item.item_id
             LEFT JOIN candidate_enrichment enrichment
@@ -1108,7 +1178,7 @@ def _hard_eligibility_for_row(
         detail_status=str(row["detail_status"]),
         detail_selected=bool(row["detail_selected"]),
         availability_status=str(row["availability_status"]),
-        price_cents=int(row["detail_price_cents"]),
+        price_cents=int(row["effective_price_cents"]),
         selection_evidence=_json_object(row["selection_evidence_json"]),
         detail_signals=_json_object(row["detail_signals_json"]),
     )
@@ -1204,6 +1274,94 @@ def _enrichment_evidence_complete(connection: sqlite3.Connection, job_id: str) -
     return unique_items == 0
 
 
+def _active_terminal_enrichment_repair(
+    connection: sqlite3.Connection,
+    job_id: str,
+    *,
+    current_revision: int,
+) -> sqlite3.Row | None:
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT repair_key, source_state, source_finished_at,
+                   source_coverage_state, source_coverage_conclusion,
+                   source_revision, source_analysis_version, started_at
+            FROM terminal_enrichment_repair
+            WHERE job_id = ? AND outcome = 'active' AND closed_at IS NULL
+            ORDER BY repair_key
+            """,
+            (job_id,),
+        )
+    )
+    if len(rows) > 1:
+        raise AnalysisPersistenceError("研究任务存在多个活动的终态证据修复账本。")
+    if not rows:
+        return None
+    repair = rows[0]
+    source_state = str(repair["source_state"])
+    coverage_state = str(repair["source_coverage_state"])
+    conclusion = str(repair["source_coverage_conclusion"])
+    source_revision = int(repair["source_revision"])
+    if (
+        source_state not in {TaskState.COMPLETED.value, TaskState.PARTIAL.value}
+        or coverage_state not in {"complete", "partial"}
+        or not conclusion.strip()
+        or source_revision >= current_revision
+        or int(repair["source_analysis_version"]) != CURRENT_ANALYSIS_VERSION
+    ):
+        raise AnalysisPersistenceError("终态证据修复账本与当前任务版本不一致。")
+    _parse_time(str(repair["source_finished_at"]))
+    _parse_time(str(repair["started_at"]))
+    return repair
+
+
+def _terminal_repair_targets_complete(
+    connection: sqlite3.Connection,
+    job_id: str,
+    *,
+    repair_key: str,
+) -> bool:
+    rows = tuple(
+        connection.execute(
+            """
+            SELECT target.kind, target.image_id,
+                   candidate.availability_status AS candidate_availability_status,
+                   candidate.image_status AS candidate_image_status,
+                   image.status AS image_evidence_status
+            FROM terminal_enrichment_repair_target target
+            LEFT JOIN candidate_enrichment candidate
+              ON candidate.job_id = target.job_id AND candidate.item_id = target.item_id
+            LEFT JOIN item_image image
+              ON image.image_id = target.image_id
+             AND image.job_id = target.job_id AND image.item_id = target.item_id
+            WHERE target.job_id = ? AND target.repair_key = ?
+            ORDER BY target.repair_target_id
+            """,
+            (job_id, repair_key),
+        )
+    )
+    if not rows:
+        return False
+    for target in rows:
+        kind = str(target["kind"])
+        if kind == "availability":
+            if target["image_id"] is not None or str(target["candidate_availability_status"]) not in {
+                "succeeded",
+                "failed",
+            }:
+                return False
+        elif kind == "image":
+            if (
+                target["image_id"] is None
+                or str(target["candidate_image_status"]) not in {"succeeded", "failed"}
+                or str(target["image_evidence_status"]) not in {"cached", "rejected", "failed"}
+            ):
+                return False
+        else:
+            return False
+    return True
+
+
 def _load_counts(connection: sqlite3.Connection, job_id: str) -> ReportCounts:
     raw_items = int(
         connection.execute(
@@ -1216,7 +1374,13 @@ def _load_counts(connection: sqlite3.Connection, job_id: str) -> ReportCounts:
         SELECT count(*) AS total,
                sum(relevance = 'relevant') AS relevant,
                sum(relevance = 'uncertain') AS uncertain,
-               sum(relevance = 'excluded') AS excluded
+               sum(relevance = 'excluded') AS excluded,
+               sum(
+                   relevance IN ('relevant', 'uncertain')
+                   AND detail_status = 'succeeded'
+                   AND score IS NOT NULL
+                   AND rank_position IS NOT NULL
+               ) AS scored
         FROM research_item WHERE job_id = ?
         """,
         (job_id,),
@@ -1264,16 +1428,7 @@ def _load_counts(connection: sqlite3.Connection, job_id: str) -> ReportCounts:
         excluded_items=int(item_counts["excluded"] or 0),
         details_attempted=int(detail_counts["attempted"] or 0),
         details_succeeded=int(detail_counts["succeeded"] or 0),
-        scored_items=int(
-            connection.execute(
-                """
-                SELECT count(*) FROM research_item
-                WHERE job_id = ? AND relevance IN ('relevant', 'uncertain')
-                  AND detail_status = 'succeeded'
-                """,
-                (job_id,),
-            ).fetchone()[0]
-        ),
+        scored_items=int(item_counts["scored"] or 0),
         sellers_attempted=int(seller_counts["attempted"] or 0),
         sellers_succeeded=int(seller_counts["succeeded"] or 0),
         images_attempted=int(image_counts["attempted"] or 0),
@@ -1304,14 +1459,15 @@ def _price_sample(connection: sqlite3.Connection, job_id: str) -> tuple[int, ...
     return tuple(
         int(row[0])
         for row in connection.execute(
-            """
-            SELECT detail.price_cents
+            f"""
+            WITH {JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE}
+            SELECT effective.effective_price_cents
             FROM research_item item
-            JOIN item_detail detail
-              ON detail.job_id = item.job_id AND detail.item_id = item.item_id
-            WHERE item.job_id = ? AND item.relevance = 'relevant'
-              AND item.detail_status = 'succeeded' AND detail.price_cents > 0
-            ORDER BY detail.price_cents, item.item_id
+            JOIN effective_item_values effective
+              ON effective.job_id = item.job_id AND effective.item_id = item.item_id
+            WHERE item.job_id = ?1 AND item.relevance = 'relevant'
+              AND item.detail_status = 'succeeded' AND effective.effective_price_cents > 0
+            ORDER BY effective.effective_price_cents, item.item_id
             """,
             (job_id,),
         )
