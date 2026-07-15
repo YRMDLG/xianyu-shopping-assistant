@@ -722,8 +722,11 @@ def test_update_records_partial_directory_switch_and_does_not_block_codex_restor
     assert "旧版本已经恢复，但失败版本目录未能清理" in update
 
 
+@pytest.mark.skipif(
+    not CACHEBUSTER_HELPER.is_file(),
+    reason="需要本机 Codex plugin-creator 集成环境及官方 cachebuster helper",
+)
 def test_official_cachebuster_helper_replaces_instead_of_stacking_suffixes(tmp_path: Path) -> None:
-    assert CACHEBUSTER_HELPER.is_file()
     copied_plugin = tmp_path / PLUGIN_NAME
     shutil.copytree(PLUGIN_SOURCE, copied_plugin)
     manifest_path = copied_plugin / ".codex-plugin" / "plugin.json"

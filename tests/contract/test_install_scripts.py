@@ -403,7 +403,10 @@ def test_install_checks_codex_chrome_network_and_signed_official_python() -> Non
     }.items():
         assert f'"{component}" = "{digest}"' in install
     assert "$PythonComponentBaseUrl/$componentName.msi" in install
-    assert "Get-FileHash" in install and "SHA256" in install
+    assert "Get-FileHash" not in install
+    assert "[System.Security.Cryptography.SHA256]::Create()" in install
+    assert ".ComputeHash($stream)" in install
+    assert "$sha256.Dispose()" in install and "$stream.Dispose()" in install
     assert "$InstallerPath.download-" in install
     assert re.search(
         r"(?is)Invoke-WebRequest.+?\$temporaryInstaller.+?Assert-PythonInstallerSignature.+?Move-Item.+?\$InstallerPath",

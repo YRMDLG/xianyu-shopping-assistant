@@ -628,11 +628,11 @@ try {
         throw "Codex 仍报告精确插件已安装。"
     }
     if ($marketplaceChanged -and
-        (Get-FileHash -LiteralPath $MarketplacePath -Algorithm SHA256).Hash -ne $marketplaceChangedHash) {
+        (Get-LifecycleFileSha256 -Path $MarketplacePath -Label "卸载验证 marketplace") -ne $marketplaceChangedHash) {
         throw "marketplace 在卸载验证期间被并发修改，未覆盖用户变更。"
     }
     if (-not $PurgeData) {
-        $receiptHash = (Get-FileHash -LiteralPath $MarketplacePath -Algorithm SHA256).Hash
+        $receiptHash = Get-LifecycleFileSha256 -Path $MarketplacePath -Label "卸载收据 marketplace"
         Write-UninstallReceipt -MarketplaceHash $receiptHash
         $receiptWritten = $true
     }

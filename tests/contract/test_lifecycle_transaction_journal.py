@@ -315,6 +315,55 @@ def _installed_plugin_version(path: Path) -> str:
     return str(manifest["version"])
 
 
+@pytest.mark.skipif(os.name != "nt", reason="生命周期哈希兼容性仅支持 Windows PowerShell 5.1")
+def test_lifecycle_sha256_does_not_require_powershell_module_autoload(tmp_path: Path) -> None:
+    assert POWERSHELL is not None
+    target = tmp_path / "sha256-input.bin"
+    target.write_bytes(b"xianyu-lifecycle-sha256\x00\xff")
+    empty_module_path = tmp_path / "empty-powershell-modules"
+    empty_module_path.mkdir()
+    environment = dict(os.environ)
+    _set_environment_value(environment, "XIANYU_EMPTY_PS_MODULE_PATH", str(empty_module_path))
+    helper = str(HELPER_PATH).replace("'", "''")
+    target_path = str(target).replace("'", "''")
+    command = f"""
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Management/Microsoft.PowerShell.Management.psd1') `
+    -ErrorAction Stop
+$env:PSModulePath = $env:XIANYU_EMPTY_PS_MODULE_PATH
+Remove-Module Microsoft.PowerShell.Utility -Force -ErrorAction SilentlyContinue
+$PSModuleAutoloadingPreference = 'None'
+if ($null -ne (Get-Command Get-FileHash -ErrorAction SilentlyContinue)) {{
+    throw '测试前置条件失败：Get-FileHash 仍然可用'
+}}
+. '{helper}'
+[Console]::Out.Write((Get-LifecycleFileSha256 -Path '{target_path}' -Label '测试哈希文件'))
+"""
+
+    result = subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            command,
+        ],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert result.stdout == result.stdout.lower()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="目录 journal 原子恢复仅支持 Windows")
 @pytest.mark.parametrize(
     ("fault", "expected_resolution", "expected_version"),
@@ -594,6 +643,11 @@ def test_scripts_share_fixed_journal_and_recover_before_runtime_consistency_chec
     assert "UTF8Encoding" in helper
     assert "[System.IO.File]::Replace" in helper
     assert "[System.IO.File]::Move" in helper
+    for source in (helper, install, update, uninstall):
+        assert "Get-FileHash" not in source
+    assert "[System.Security.Cryptography.SHA256]::Create()" in helper
+    assert ".ComputeHash($stream)" in helper
+    assert "$sha256.Dispose()" in helper and "$stream.Dispose()" in helper
 
     for script in (install, update):
         lock_index = script.index("Enter-ExclusiveLifecycleLock")

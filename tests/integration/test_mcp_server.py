@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from xianyu_shopping_assistant import storage
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.details import POLICY_VERSION
 from xianyu_shopping_assistant.doctor import diagnose_database
+from xianyu_shopping_assistant.logging import redact_text
 from xianyu_shopping_assistant.mcp_server import ContractFastMCP, create_mcp_server
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
 from xianyu_shopping_assistant.registry import MAX_TOOL_JSON_BYTES
@@ -266,7 +268,7 @@ async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) 
     local_app_data = tmp_path / "local-app-data"
     runtime_venv = local_app_data / "XianyuShoppingAssistant" / "venv"
     created = subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", "--system-site-packages", str(runtime_venv)],
+        [sys.executable, "-m", "venv", "--without-pip", str(runtime_venv)],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -275,6 +277,55 @@ async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) 
         check=False,
     )
     assert created.returncode == 0, created.stdout + created.stderr
+    runtime_site_packages = runtime_venv / "Lib" / "site-packages"
+    parent_site_roots = tuple(
+        dict.fromkeys(
+            (
+                Path(sysconfig.get_path("purelib")).resolve(),
+                Path(sysconfig.get_path("platlib")).resolve(),
+            )
+        )
+    )
+    parent_dependency_paths = tuple(
+        str(resolved)
+        for entry in sys.path
+        if entry
+        for resolved in (Path(entry).resolve(),)
+        if resolved.is_dir() and any(resolved == root or resolved.is_relative_to(root) for root in parent_site_roots)
+    )
+    test_environment_paths = tuple(
+        dict.fromkeys(
+            (
+                str((PROJECT_ROOT / "src").resolve()),
+                *parent_dependency_paths,
+            )
+        )
+    )
+    runtime_site_packages.joinpath("xianyu-test-environment.pth").write_text(
+        "\n".join((*test_environment_paths, "import pywin32_bootstrap", "")),
+        encoding="utf-8",
+    )
+    runtime_python = runtime_venv / "Scripts" / "python.exe"
+    dependency_probe = subprocess.run(
+        [
+            str(runtime_python),
+            "-c",
+            (
+                "from mcp.os.win32 import utilities; "
+                "assert utilities.pywintypes is not None; "
+                "assert utilities.win32api is not None; "
+                "assert utilities.win32job is not None; "
+                "import xianyu_shopping_assistant.mcp_server"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert dependency_probe.returncode == 0, dependency_probe.stdout + dependency_probe.stderr
     mcp_config = cast(dict[str, object], json.loads(PLUGIN_MCP_PATH.read_text(encoding="utf-8")))
     servers = cast(dict[str, object], mcp_config["mcpServers"])
     launcher = cast(dict[str, object], servers["xianyu-shopping-assistant"])
@@ -284,12 +335,12 @@ async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) 
     assert shutil.which(command) is not None
     assert working_directory == PLUGIN_ROOT.resolve()
     environment = dict(os.environ)
+    environment.pop("PYTHONPATH", None)
     environment.update(
         {
             "LOCALAPPDATA": str(local_app_data),
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
-            "PYTHONPATH": str(PROJECT_ROOT / "src"),
         }
     )
     parameters = StdioServerParameters(
@@ -301,12 +352,17 @@ async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) 
         encoding_error_handler="strict",
     )
     stderr_path = tmp_path / "mcp-stderr.log"
-    with stderr_path.open("w", encoding="utf-8") as stderr:
-        async with stdio_client(parameters, errlog=stderr) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                tools = await session.list_tools()
-                status = await session.call_tool("xianyu_get_status", {})
+    try:
+        with stderr_path.open("w", encoding="utf-8") as stderr:
+            async with stdio_client(parameters, errlog=stderr) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    status = await session.call_tool("xianyu_get_status", {})
+    except BaseException as error:
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
+        error.add_note(f"MCP 子进程 stderr（已脱敏）：\n{redact_text(stderr_text) or '【空】'}")
+        raise
 
     manifest = cast(dict[str, object], json.loads(MANIFEST_PATH.read_text(encoding="utf-8")))
     manifest_tools = cast(list[dict[str, object]], manifest["tools"])

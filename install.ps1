@@ -131,6 +131,40 @@ function Assert-NoReparseTree {
     }
 }
 
+function Get-InstallFileSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "$Label 不是可读取的普通文件：$Path"
+    }
+    Assert-NoReparseTree -Path $Path -Label $Label
+    $stream = $null
+    $sha256 = $null
+    try {
+        $stream = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read
+        )
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        $hashBytes = $sha256.ComputeHash($stream)
+        $hex = [System.BitConverter]::ToString($hashBytes)
+        return $hex.Replace("-", "").ToLowerInvariant()
+    }
+    finally {
+        if ($null -ne $sha256) {
+            $sha256.Dispose()
+        }
+        if ($null -ne $stream) {
+            $stream.Dispose()
+        }
+    }
+}
+
 function Get-CodexCommandPath {
     $command = Get-Command codex -ErrorAction Stop | Select-Object -First 1
     $commandPath = if ($command.Source) { $command.Source } elseif ($command.Path) { $command.Path } else { $command.Name }
@@ -483,7 +517,8 @@ function Install-IsolatedPython {
                     -OutFile $temporaryDownload -TimeoutSec 180
                 Assert-PythonFoundationSignature -ArtifactPath $temporaryDownload `
                     -ArtifactLabel "Python $componentName 组件"
-                $temporaryHash = (Get-FileHash -LiteralPath $temporaryDownload -Algorithm SHA256).Hash
+                $temporaryHash = Get-InstallFileSha256 -Path $temporaryDownload `
+                    -Label "Python $componentName 临时组件"
                 if (-not $temporaryHash.Equals($expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
                     throw "Python $componentName 组件 SHA-256 不匹配。"
                 }
@@ -497,7 +532,7 @@ function Install-IsolatedPython {
         }
         Assert-PythonFoundationSignature -ArtifactPath $componentPath `
             -ArtifactLabel "Python $componentName 组件"
-        $actualHash = (Get-FileHash -LiteralPath $componentPath -Algorithm SHA256).Hash
+        $actualHash = Get-InstallFileSha256 -Path $componentPath -Label "Python $componentName 组件"
         if (-not $actualHash.Equals($expectedHash, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Python $componentName 组件 SHA-256 不匹配。"
         }
@@ -844,7 +879,8 @@ if ($venvHadLive -and -not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) 
 if ($venvHadLive) {
     Assert-NoReparseTree -Path $VenvRoot -Label "现有 venv"
     Assert-PythonVersion -Executable $VenvPython
-    $oldVenvMarkerHash = (Get-FileHash -LiteralPath (Join-Path $VenvRoot "pyvenv.cfg") -Algorithm SHA256).Hash.ToLowerInvariant()
+    $oldVenvMarkerHash = Get-InstallFileSha256 -Path (Join-Path $VenvRoot "pyvenv.cfg") `
+        -Label "现有 venv pyvenv.cfg"
 }
 else {
     $oldVenvMarkerHash = $null
@@ -880,7 +916,8 @@ try {
         "-c", "import xianyu_shopping_assistant.doctor"
     ) -FailureMessage "stage venv 项目导入检查失败"
     Assert-NoReparseTree -Path $venvStage -Label "已验证 venv 暂存目录"
-    $newVenvMarkerHash = (Get-FileHash -LiteralPath (Join-Path $venvStage "pyvenv.cfg") -Algorithm SHA256).Hash.ToLowerInvariant()
+    $newVenvMarkerHash = Get-InstallFileSha256 -Path (Join-Path $venvStage "pyvenv.cfg") `
+        -Label "暂存 venv pyvenv.cfg"
     $venvLifecycleJournal = New-LifecycleTransactionJournal -LifecycleDirectory $LifecycleDirectory `
         -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `
         -OperationKind "install-venv" -OperationId $venvOperationId -RuntimeRoot $RuntimeRoot `
@@ -942,7 +979,8 @@ try {
         $previousManifestPath = Join-Path $PluginTarget ".codex-plugin\plugin.json"
         $previousManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $previousManifestPath | ConvertFrom-Json
         $previousPluginVersion = [string]$previousManifest.version
-        $previousPluginManifestHash = (Get-FileHash -LiteralPath $previousManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $previousPluginManifestHash = Get-InstallFileSha256 -Path $previousManifestPath `
+            -Label "现有插件清单"
     }
     else {
         $previousPluginVersion = $null
@@ -965,7 +1003,7 @@ try {
     $sourceManifestPath = Join-Path $PluginSource ".codex-plugin\plugin.json"
     $sourceManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $sourceManifestPath | ConvertFrom-Json
     $newVersion = [string]$sourceManifest.version
-    $newPluginManifestHash = (Get-FileHash -LiteralPath $sourceManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $newPluginManifestHash = Get-InstallFileSha256 -Path $sourceManifestPath -Label "新插件清单"
     $pluginOperationId = [guid]::NewGuid().ToString("N")
     $pluginLifecycleJournal = New-LifecycleTransactionJournal -LifecycleDirectory $LifecycleDirectory `
         -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName `

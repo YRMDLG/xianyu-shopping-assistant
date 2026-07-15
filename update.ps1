@@ -574,8 +574,9 @@ try {
     }
     $previousVersion = [string]$installedState.Manifest.version
     Assert-NoReparseTree -Path $VenvRoot -Label "当前 venv"
-    $oldVenvMarkerHash = (Get-FileHash -LiteralPath (Join-Path $VenvRoot "pyvenv.cfg") -Algorithm SHA256).Hash.ToLowerInvariant()
-    $oldPluginManifestHash = (Get-FileHash -LiteralPath $ManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $oldVenvMarkerHash = Get-LifecycleFileSha256 -Path (Join-Path $VenvRoot "pyvenv.cfg") `
+        -Label "现有 venv pyvenv.cfg"
+    $oldPluginManifestHash = Get-LifecycleFileSha256 -Path $ManifestPath -Label "现有插件清单"
     if ([string]$installedMatches[0].version -ne $previousVersion -or
         [string]$installedMatches[0].source.source -ne "local" -or
         -not [System.IO.Path]::GetFullPath([string]$installedMatches[0].source.path).Equals(
@@ -607,7 +608,8 @@ try {
         "-c", "import xianyu_shopping_assistant.doctor"
     ) -FailureMessage "更新包导入检查失败"
     Assert-NoReparseTree -Path $venvStage -Label "已验证更新 venv"
-    $newVenvMarkerHash = (Get-FileHash -LiteralPath (Join-Path $venvStage "pyvenv.cfg") -Algorithm SHA256).Hash.ToLowerInvariant()
+    $newVenvMarkerHash = Get-LifecycleFileSha256 -Path (Join-Path $venvStage "pyvenv.cfg") `
+        -Label "暂存 venv pyvenv.cfg"
 
     Assert-NoReparseTree -Path $PluginSource -Label "项目插件源码"
     New-Item -ItemType Directory -Path $pluginStage | Out-Null
@@ -651,14 +653,14 @@ try {
         $updatedVersion -notmatch "^$([regex]::Escape($stageBaseVersion))\+codex\.[a-z0-9-]+$") {
         throw "官方 helper 未生成新的单一 Codex cachebuster 版本。"
     }
-    $newPluginManifestHash = (Get-FileHash -LiteralPath $updatedManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $newPluginManifestHash = Get-LifecycleFileSha256 -Path $updatedManifestPath -Label "更新后的插件清单"
 
     $MarketplaceName = (& $venvStagePython $MarketplaceNameHelper 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $MarketplaceName -ne [string]$installedState.MarketplaceName) {
         throw "官方 marketplace name helper 返回了不一致的名称。"
     }
     $PluginReference = "$PluginName@$MarketplaceName"
-    if ((Get-FileHash -LiteralPath $MarketplacePath -Algorithm SHA256).Hash -ne $marketplaceHash) {
+    if ((Get-LifecycleFileSha256 -Path $MarketplacePath -Label "更新准备 marketplace") -ne $marketplaceHash) {
         throw "更新准备期间 marketplace 已被其他进程修改，未切换目录。"
     }
     Assert-LifecycleIdle
@@ -719,7 +721,7 @@ try {
         )) {
         throw "Codex 未报告唯一 cachebuster 版本已安装；add 退出码：$addExitCode；输出：$addOutput"
     }
-    if ((Get-FileHash -LiteralPath $MarketplacePath -Algorithm SHA256).Hash -ne $marketplaceHash) {
+    if ((Get-LifecycleFileSha256 -Path $MarketplacePath -Label "更新完成 marketplace") -ne $marketplaceHash) {
         throw "Codex 重装期间 marketplace 被并发修改，已拒绝完成更新。"
     }
     Set-LifecycleTransactionPhase -Journal $lifecycleJournal -Phase "codex_add_completed" `

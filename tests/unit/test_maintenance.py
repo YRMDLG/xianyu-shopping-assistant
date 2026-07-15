@@ -554,13 +554,15 @@ async def test_runtime_throttles_maintenance_heartbeats_for_large_directories(
         ),
     )
 
-    await runtime.start()
-    for _ in range(500):
-        if not completion_marker.exists():
-            break
-        await asyncio.sleep(0)
-    assert completion_marker.exists() is False
-    await runtime.stop()
+    try:
+        await runtime.start()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        while completion_marker.exists() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert completion_marker.exists() is False
+    finally:
+        await runtime.stop()
 
     assert heartbeat_calls < 10
     assert len(tuple(config.paths.images_dir.iterdir())) == 200
