@@ -3,7 +3,7 @@
 > 生成时间: 2026-07-11 03:30
 > 需求来源: 用户确认的“接近全量采集 + Codex MCP/Skill 推荐”方案
 > 项目路径: `F:\MyCode\xianyu-ai-monitor`
-> 整体状态: 进行中
+> 整体状态: 已完成
 > 技术栈: Python 3.12.10, Playwright, MCP Python SDK, SQLite, Pydantic, Pillow, pytest, Ruff, Pyright, PowerShell 5.1
 
 ## 固定范围与执行协议
@@ -587,9 +587,9 @@
 | 零导航证明 | T0、T1、T2 的 `job_digest=56642079...`、`target_dataset_digest=acc78a1f...`、`budget_digest=c1bc1485...`、`risk_digest=f44c6d88...`、`risk_event_digest=4de5449d...`、`platform_gate_digest=4355df02...`、`image_files_digest=f967b489...` 逐字段相等；三次导航均为 search/detail/seller/total=`21/317/10/348`，所以两个新任务的平台导航增量分别为 0。 |
 | 完成时间 | 2026-07-15 18:29:29 +08:00 |
 
-## Phase 5: GitHub 发布与持续验证 [进行中]
+## Phase 5: GitHub 发布与持续验证 [✅]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 修复公开仓库使用体验，完成独立代码审查和全量发布 Gate，再以公开仓库形式上传 GitHub
 
 ### Action 5.1: 完成公开发布审计并形成发布候选 [✅]
@@ -609,18 +609,20 @@
 | 公开记录 | `PLAN.md`、`PLAN_REVIEW.md` 与上游基线保留本机项目路径、真实验收任务/商品 ID 等开发审计记录；这些不是凭据，但公开后会长期可见。依据用户要求保留计划与审阅历史，本次不重写 Git 历史。 |
 | 完成时间 | 2026-07-15 23:55:27 +08:00 |
 
-### Action 5.2: 创建公开 GitHub 仓库并验证远端 CI [进行中]
+### Action 5.2: 创建公开 GitHub 仓库并验证远端 CI [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 进行中 |
+| 状态 | 已验证 |
 | 依赖 | Action 5.1 |
 | 描述 | 创建公开仓库 `YRMDLG/xianyu-shopping-assistant`，添加 `origin` 并推送 `main`；设置中文描述和主题，启用 GitHub 私密漏洞报告以兑现 `SECURITY.md`，核对远端默认分支与提交 SHA，并等待 Windows CI 成功。远端只接收 Git 已跟踪内容，不创建 release 或 tag。 |
 | 涉及文件 | `PLAN.md`；GitHub 仓库设置与 `origin` 远端 |
 | 验证命令 | `gh repo create YRMDLG/xianyu-shopping-assistant --public --source . --remote origin`；`git push -u origin main`；`gh api --method PUT repos/YRMDLG/xianyu-shopping-assistant/private-vulnerability-reporting`；`gh repo edit` 设置描述和 topics；用 `gh repo view`、`gh api` 与 `git rev-parse HEAD` 核对公开性、默认分支、漏洞报告状态及远端 SHA；保存精确 `HEAD`，用 `gh run list -w ci.yml -b main -c $sha -e push` 取得对应 `databaseId`，再用 `gh run watch $runId --exit-status` 等待该提交的 CI 成功。PLAN 收尾提交推送后按新 `HEAD` 再执行一次同样检查。 |
 | 验证预期 | 仓库公开可读、默认分支为 `main`，私密漏洞报告已启用，远端 `main` SHA 等于本地 HEAD，CI 结论为 `success`；记录结果后提交并推送 PLAN 收尾，最终远端 SHA 与本地一致且工作区干净。 |
-| 重试次数 | 3/10 |
+| 重试次数 | 4/10 |
 | 第 1 次验证 | 已创建公开仓库 `YRMDLG/xianyu-shopping-assistant`，设置 `main`、中文描述、`codex/mcp/playwright/python/second-hand/xianyu` topics 并启用私密漏洞报告；首次远端 SHA `a991221fad8f9a2aff3a6ecab0386c21ffa4953a` 与本地一致。对应 CI run `29431207563` 在“检查生成契约”失败：Windows runner 将 `generated/tool_manifest.json` 的 743 个 LF checkout 为 CRLF，而生成器按固定 LF 字节比较；错误输出又因 Python 默认 cp1252 无法打印中文而遮蔽原始诊断。该轮未进入 pytest，按失败保留并修复跨平台换行与 CI UTF-8。 |
 | 第 2 次验证 | 提交 `13138f7d71ce31f623e060a80fb6d0e57bf69c1a` 对应 CI run `29432274736` 已证明 UTF-8 与生成契约检查通过；“运行离线测试”随后在 fixture 初始化前失败。根因是干净 checkout 不存在 `.test-tmp`，而 pytest 对嵌套 `--basetemp .test-tmp\ci` 只创建末级目录、不创建父目录，产生 `FileNotFoundError`。改为可直接在仓库根下创建的 `--basetemp .test-tmp` 并增加工作流契约断言。 |
 | 第 3 次验证 | 提交 `45b19ed2c29167e2a7d8b9dced47af56079af3b3` 对应 CI run `29433042294` 已证明 UTF-8、生成契约和可创建 pytest 临时目录均通过；完整测试实际运行后为 `32 failed, 1226 passed, 1 warning`。失败分为四类：生命周期隔离 PowerShell 环境未自动加载 `Get-FileHash`；官方 cachebuster 合约测试错误依赖 CI 用户目录中的 `plugin-creator`；真实 MCP stdio 子进程提前关闭；大目录维护心跳测试未删除过期孤儿图。`Event loop is closed` 警告伴随前序失败后的 worker 清理，须在定向修复后确认是否独立存在。 |
 | 第 3 次修复 | 产品生命周期脚本已用带 `finally` 释放的 .NET 流式 SHA-256 完全替代 `Get-FileHash`，并以清空模块路径、卸载 Utility 和禁用自动加载的 Windows PowerShell 5.1 子进程验证；维护失败确认是 `sleep(0)` 未给 `to_thread` 足够调度时间，改为真实截止时间且在 `finally` 无条件关闭 runtime，伴随 warning 随之消失；MCP 测试通过 `.pth` 构造可复现的已安装子 venv，显式执行 `pywin32_bootstrap` 并强制验证 `pywintypes`、`win32api`、`win32job` 及项目 MCP，失败 stderr 由现有日志策略脱敏并截断；官方 cachebuster 黑盒测试仅在本机 Codex 集成环境执行，干净 CI 缺 helper 时显式 skip，仓库静态调用、单 suffix 和回滚契约始终执行。定向回归分别为生命周期 `81 passed`、MCP/插件 `103 passed`、维护 `16 passed`；独立 combined diff 审查发现的 PyWin32 假阳性修复后无剩余 P1/P2/P3。最终完整本地 Gate 连续两次均为 `1259 passed`，Ruff、58 文件格式、全项目 Pyright、sdist/wheel、`pip check`、官方插件/Skill 校验及 `install.ps1 -CheckOnly` 全部通过；87 个发布文件中运行态/敏感路径和高置信凭据命中均为 0，doctor 显示无风险暂停或未收敛操作。 |
+| 第 4 次验证 | 修复提交 `260f9e0ecc455dd1d1d9ea019f159a5d5b9897ae` 对应 CI run `29438860553` 成功，Windows Python 3.12.10 job 的契约、离线测试、Ruff、格式、Pyright、sdist/wheel 和 `pip check` 全部通过；远端测试为 `1258 passed, 1 skipped`，唯一 skip 是干净 runner 按设计缺少用户级官方 `plugin-creator` helper 的黑盒集成，仓库内相关静态与回滚契约已执行。普通 Git Smart HTTP 写入因网络连续 reset 未到达远端，改用已认证 `gh api` 逐个上传并核对 10 个 blob、树及 commit SHA，最终以 `force=false` 从父提交 `45b19ed2c29167e2a7d8b9dced47af56079af3b3` 快进 `main`；GitHub 返回的 commit SHA、远端 `main`、本地 `HEAD` 与 `origin/main` 四者完全一致。仓库保持 public、默认分支 `main`、中文描述和既定 topics，私密漏洞报告为 enabled。 |
+| 完成时间 | 2026-07-16 02:07:01 +08:00 |
