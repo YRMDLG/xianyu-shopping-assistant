@@ -619,5 +619,6 @@
 | 涉及文件 | `PLAN.md`；GitHub 仓库设置与 `origin` 远端 |
 | 验证命令 | `gh repo create YRMDLG/xianyu-shopping-assistant --public --source . --remote origin`；`git push -u origin main`；`gh api --method PUT repos/YRMDLG/xianyu-shopping-assistant/private-vulnerability-reporting`；`gh repo edit` 设置描述和 topics；用 `gh repo view`、`gh api` 与 `git rev-parse HEAD` 核对公开性、默认分支、漏洞报告状态及远端 SHA；保存精确 `HEAD`，用 `gh run list -w ci.yml -b main -c $sha -e push` 取得对应 `databaseId`，再用 `gh run watch $runId --exit-status` 等待该提交的 CI 成功。PLAN 收尾提交推送后按新 `HEAD` 再执行一次同样检查。 |
 | 验证预期 | 仓库公开可读、默认分支为 `main`，私密漏洞报告已启用，远端 `main` SHA 等于本地 HEAD，CI 结论为 `success`；记录结果后提交并推送 PLAN 收尾，最终远端 SHA 与本地一致且工作区干净。 |
-| 重试次数 | 1/10 |
+| 重试次数 | 2/10 |
 | 第 1 次验证 | 已创建公开仓库 `YRMDLG/xianyu-shopping-assistant`，设置 `main`、中文描述、`codex/mcp/playwright/python/second-hand/xianyu` topics 并启用私密漏洞报告；首次远端 SHA `a991221fad8f9a2aff3a6ecab0386c21ffa4953a` 与本地一致。对应 CI run `29431207563` 在“检查生成契约”失败：Windows runner 将 `generated/tool_manifest.json` 的 743 个 LF checkout 为 CRLF，而生成器按固定 LF 字节比较；错误输出又因 Python 默认 cp1252 无法打印中文而遮蔽原始诊断。该轮未进入 pytest，按失败保留并修复跨平台换行与 CI UTF-8。 |
+| 第 2 次验证 | 提交 `13138f7d71ce31f623e060a80fb6d0e57bf69c1a` 对应 CI run `29432274736` 已证明 UTF-8 与生成契约检查通过；“运行离线测试”随后在 fixture 初始化前失败。根因是干净 checkout 不存在 `.test-tmp`，而 pytest 对嵌套 `--basetemp .test-tmp\ci` 只创建末级目录、不创建父目录，产生 `FileNotFoundError`。改为可直接在仓库根下创建的 `--basetemp .test-tmp` 并增加工作流契约断言。 |

@@ -44,7 +44,7 @@ jobs:
         run: .\.runtime\Scripts\python.exe scripts\generate_tool_manifest.py --check
 
       - name: 运行离线测试
-        run: .\.runtime\Scripts\python.exe -m pytest -q tests\unit tests\integration tests\contract tests\e2e --basetemp .test-tmp\ci -p no:cacheprovider
+        run: .\.runtime\Scripts\python.exe -m pytest -q tests\unit tests\integration tests\contract tests\e2e --basetemp .test-tmp -p no:cacheprovider
 
       - name: 检查代码
         run: .\.runtime\Scripts\python.exe -m ruff check .

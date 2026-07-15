@@ -779,3 +779,4 @@ def test_generated_manifest_keeps_lf_and_ci_uses_utf8() -> None:
     assert "generated/tool_manifest.json text eol=lf" in attributes
     assert 'PYTHONUTF8: "1"' in workflow
     assert 'PYTHONIOENCODING: "utf-8"' in workflow
+    assert "--basetemp .test-tmp -p no:cacheprovider" in workflow
