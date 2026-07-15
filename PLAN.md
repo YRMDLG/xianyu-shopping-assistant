@@ -567,3 +567,22 @@
 | 最终收尾 | `doctor.ps1` 通过；SQLite schema v11、`quick_check=ok`、外键错误 0、`wal_checkpoint(TRUNCATE)=(0,0,0)`，最终无 WAL/SHM、无 companion 进程和生命周期残留。仓库 82 个跟踪文件中运行态/敏感文件 0，高熵凭据命中 0；运行日志仅有 0 字节安装审计日志，疑似 Cookie/Token/Authorization 赋值命中 0。生产数据、图片、登录态和所有临时审计产物均保持在 Git 忽略范围。 |
 | 完成时间 | 2026-07-15 17:03:51 +08:00 |
 | 审计基线 | 旧任务 10/10 在售刷新导航成功，但为 8 `unknown`（均含 `availability_status_invalid`）和 2 `unavailable`；26 张图均为旧 HTTP `img.alicdn.com` 地址并以通用 `image_policy_rejected` 拒绝；卖家 10/10 成功且 7 项信用无冲突。该 Action 只修复证据闭环，不把旧任务的 `parse_error/fetch_error` 部分覆盖改写为自然结束，也不提高平台速率。 |
+
+### Action 4.17: 验证全新 Codex 任务的隐式触发与零导航缓存重放 [✅]
+
+| 字段 | 值 |
+|------|-----|
+| 状态 | 已验证 |
+| 依赖 | Action 4.16 |
+| 描述 | 从两个彼此独立的 `codex exec --ephemeral` 任务原样提交自然语言购买复核请求；提示不点名 Skill、插件、MCP 或工具 ID，只允许读取任务 `475269edfec04573b90b544d8a978a66` 的终态缓存。机器核对唯一安装缓存 Skill 的只读加载、真实插件 MCP 事件、固定任务/revision、输出 Schema、禁止工具集合，以及 T0/T1/T2 的任务、候选、预算、风险、图片目录和导航摘要完全相等。该 Gate 不搜索、不打开详情页或卖家页、不刷新在售、不读取图片、不新建、补证据、导出、取消或修复任务。 |
+| 涉及文件 | `PLAN.md`；临时输出 Schema 位于已忽略的 `.test-tmp`，验证后删除且不提交 |
+| 验证命令 | 自动: `$env:PYTHONUTF8='1'; .runtime\python.exe -m pytest -q tests\unit\test_audit_installed_plugin.py tests\contract\test_skill_workflow.py tests\integration\test_mcp_server.py --basetemp .test-tmp\action-4.17 -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check scripts\audit_installed_plugin.py tests\unit\test_audit_installed_plugin.py tests\contract\test_skill_workflow.py tests\integration\test_mcp_server.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git diff --check`；实机: 动态取得 T0 摘要；串行运行两个全新只读 Codex 任务并在其后取得 T1/T2；核对不同 `thread_id`、只读 Skill 命令、允许 MCP 工具、终态 revision 与 Schema；精确收敛闲鱼 companion，执行干净 checkpoint 后运行 `doctor.ps1`、SQLite `quick_check`/外键/WAL/未结操作、唯一安装缓存、源码/安装哈希、敏感日志和 Git 清洁审计。 |
+| 验证预期 | 两个正式任务退出码均为 0、各自只有一个且互不相同的 `thread_id`；至少一次终端只读打开唯一缓存 `SKILL.md`，不得读取数据库、源码或商品文件；MCP server 只能为 `xianyu-shopping-assistant`，工具只能为状态、进度、报告和缓存详情，所有 started/completed 成对且无工具错误。最终均返回同一 `job_id`、`partial`、snapshot revision `1084`、0–3 个实际详情候选及导航 `21/317/10/348`。T0/T1/T2 的完整业务摘要逐字段相等，证明两次新增平台导航均为 0；最终 doctor、数据库、安装、敏感扫描及 Git 工作区全部通过。 |
+| 重试次数 | 4/10 |
+| 第 1 次验证 | 首个宽泛自然语言探针要求重新比较全部 540 个已扫描候选，在当前 `gpt-5.6-sol`/`ultra` 配置下超过 15 分钟外层上限，未产出可审计 JSON；进程终止前导航仍为 `21/317/10`、活动平台槽为空、无非终态任务，T0/T1 业务摘要完全相等。该次只证明零副作用，不计入口通过；正式 Gate 改为读取已由 540/540 完整扫描绑定的持久短名单，并用固定 JSON Schema 与 `medium` 推理限制输出。 |
+| 第 2 次验证 | 自动回归已经 `111 passed` 且 Ruff、`git diff --check` 通过；最终清洁脚本精确匹配 4 个 MCP Python 后，停止子进程使一个 venv 包装父进程自然退出，后续 `Stop-Process -ErrorAction Stop` 因 PID 已不存在而把正常竞态记为退出码 1。复核确认所有目标 Python 和 `start-mcp.ps1` 均为 0、未匹配或停止其他 Python；幂等清洁改为 PID 已自然退出即成功后重试 doctor。 |
+| 第 3 次验证 | 幂等清洁通过并确认 MCP Python/启动脚本均为 0；直接运行只读 `doctor.ps1` 因检测到尚未 checkpoint 的 WAL 而按设计退出 1。未发生业务或平台写入；修正最终顺序为在所有 companion 已归零后先执行 `wal_checkpoint(TRUNCATE)`，再由 doctor 验证无 WAL/SHM。 |
+| 第 4 次验证 | 最终验证通过：定向回归 `111 passed`，Ruff 与 `git diff --check` 通过；幂等精确进程收敛通过，`wal_checkpoint(TRUNCATE)=(0,0,0)`、schema v11、`quick_check=ok`、外键错误 0、WAL/SHM 均不存在，`doctor.ps1` 显示风险/登录未暂停、活动操作与全部未结尝试为 0。28 个源码 Python 文件与安装版逐一同哈希；仓库/个人源/唯一缓存的 Skill 和 MCP 配置一致，唯一缓存为 `0.1.0+codex.20260715081936`。83 个跟踪文件中运行态/敏感文件 0，高熵凭据命中 0，运行日志 1 个且 0 字节，生命周期残留 0；临时输出 Schema 已删除。 |
+| 正式 Codex Gate | 第一个正式任务退出码 0，耗时 449.5 秒，thread `019f6535-7ba4-7630-a78c-4ffb6f76882f`；第二个原样重放任务退出码 0，耗时 277.3 秒，thread `019f653e-48cd-7c23-95dd-096a77f7406b`。两者均隐式读取唯一缓存版本 `0.1.0+codex.20260715081936` 的 Skill，并只调用状态、进度、终态报告和绑定 revision `1084` 的缓存详情；禁止工具集合为空，输出符合 Schema。两次答案均只把 `partial` 当前账号缓存作为有限覆盖并给出 3 个有条件建议；模型元数据缺失仅产生 CLI fallback 警告，不是插件工具错误，未改变业务状态。 |
+| 零导航证明 | T0、T1、T2 的 `job_digest=56642079...`、`target_dataset_digest=acc78a1f...`、`budget_digest=c1bc1485...`、`risk_digest=f44c6d88...`、`risk_event_digest=4de5449d...`、`platform_gate_digest=4355df02...`、`image_files_digest=f967b489...` 逐字段相等；三次导航均为 search/detail/seller/total=`21/317/10/348`，所以两个新任务的平台导航增量分别为 0。 |
+| 完成时间 | 2026-07-15 18:29:29 +08:00 |
