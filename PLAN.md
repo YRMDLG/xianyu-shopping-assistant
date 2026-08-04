@@ -197,24 +197,24 @@
 | 完成时间 | 2026-08-05 06:31:09 |
 | 备注 | OpenAPI 升级为 0.2.0 并严格发布 16 个工具；新增设备档案、关键词预览和购买方案 schema，start 的 draft_id/purchase_goal 成对约束及 preview 新建/继续形状均经 Draft 2020-12 验证。固定验收 21 passed；MCP 发布集成 2 passed、相关 handler 回归 5 passed；Ruff、格式、严格 Pyright 与差异检查通过。 |
 
-## Phase 3: 按需后台 Companion [⭕]
+## Phase 3: 按需后台 Companion [进行中]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 将平台 worker 从单个 MCP stdio 会话中拆出并保持当前用户边界
 
-### Action 3.1: 实现当前用户 Named Pipe 传输 [⭕]
+### Action 3.1: 实现当前用户 Named Pipe 传输 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.5 |
 | 描述 | 实现带当前用户 ACL、认证、帧大小限制和超时的 Windows Named Pipe 请求响应协议 |
-| 涉及文件 | `src/xianyu_shopping_assistant/ipc.py` `tests/unit/test_ipc.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/ipc.py` `tests/unit/test_ipc.py` `pyproject.toml` `requirements.lock` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_ipc.py` |
 | 验证预期 | 当前用户可连接，错误认证、超大帧、截断和并发关闭均安全失败 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 3/10 |
+| 完成时间 | 2026-08-05 06:47:22 |
+| 备注 | 重试 1：固定验收发现脱敏提示断言过宽，且主动关闭监听句柄返回的断管码被误归类为协议拒绝；已改为只禁止真实异常内容，并在服务端已关闭时统一返回 closed。重试 2：补充 Ruff 门发现 3 处预期忽略关闭/取消异常的 SIM105，改用 contextlib.suppress，并显式初始化认证请求载荷。重试 3：严格 Pyright 发现动态 Win32 返回值未在适配层立即收窄；已显式 cast 读写/连接/overlapped 结果，并将必抛错误函数标记为 NoReturn。最终固定验收 12 passed；生命周期与真实 stdio 回归 6 passed；全仓严格 Pyright 0 errors；Ruff、格式、依赖锁及敏感文件检查通过。 |
 
 ### Action 3.2: 实现单实例 Companion 进程 [⭕]
 

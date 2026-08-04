@@ -27,6 +27,7 @@ dependencies = [
     "pillow>=11,<12",
     "playwright>=1.52,<2",
     "pydantic>=2.11,<3",
+    "pywin32>=311,<313",
     "pyyaml>=6.0,<7",
 ]
 
