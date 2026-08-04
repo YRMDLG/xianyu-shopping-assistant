@@ -22,10 +22,14 @@ CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 EXPECTED_TOOLS = {
     "xianyu_get_status",
     "xianyu_open_login",
+    "xianyu_upsert_device_profile",
+    "xianyu_list_device_profiles",
+    "xianyu_preview_research",
     "xianyu_start_research",
     "xianyu_get_research_progress",
     "xianyu_list_research_jobs",
     "xianyu_list_candidates",
+    "xianyu_list_purchase_options",
     "xianyu_enrich_candidates",
     "xianyu_get_candidate_details",
     "xianyu_get_candidate_images",
@@ -139,7 +143,8 @@ def test_contract_declares_exact_read_only_tool_whitelist() -> None:
     operations = list(_operations(spec))
 
     assert spec["openapi"] == "3.1.0"
-    assert len(operations) == 12
+    assert spec["info"]["version"] == "0.2.0"
+    assert len(operations) == 16
     assert {operation["operationId"] for _, _, operation in operations} == EXPECTED_TOOLS
     assert all(method == "post" for _, method, _ in operations)
     assert all(len(operation["summary"].strip()) >= 10 for _, _, operation in operations)
@@ -174,6 +179,7 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
     assert list(start["properties"])[0] == "original_keyword"
     assert start["properties"]["original_keyword"]["example"] == "小米pad7S Pro 12+256"
     assert {"original_keyword", "alias_keyword"} <= set(start["properties"])
+    assert {"draft_id", "purchase_goal"} <= set(start["properties"])
     assert not {"keyword_3", "keywords"} & set(start["properties"])
     selection_profile = start["properties"]["selection_profile"]
     assert selection_profile["type"] == ["object", "null"]
@@ -197,6 +203,36 @@ def test_collection_limits_and_original_keyword_are_locked() -> None:
         "较差",
     ]
     assert selection_profile["properties"]["gift_terms"]["maxItems"] == 20
+
+    upsert_profile = _request_schema(by_name["xianyu_upsert_device_profile"])
+    assert upsert_profile["required"] == [
+        "confirm",
+        "profile_id",
+        "display_name",
+        "device_model",
+        "component_type",
+        "attributes",
+    ]
+    assert upsert_profile["properties"]["confirm"]["const"] is True
+    assert upsert_profile["properties"]["attributes"]["maxItems"] == 40
+
+    profiles = _request_schema(by_name["xianyu_list_device_profiles"])
+    assert profiles["properties"]["limit"]["maximum"] == 100
+
+    preview = _request_schema(by_name["xianyu_preview_research"])
+    assert preview["required"] == ["keyword"]
+    assert preview["properties"]["keyword"]["maxLength"] == 120
+    assert preview["properties"]["purchase_goal"]["additionalProperties"] is False
+    assert len(preview["oneOf"]) == 2
+
+    purchase_options = _request_schema(by_name["xianyu_list_purchase_options"])
+    assert purchase_options["required"] == ["job_id"]
+    assert purchase_options["properties"]["limit"]["maximum"] == 20
+    assert purchase_options["properties"]["statuses"]["items"]["enum"] == [
+        "complete",
+        "conditional",
+        "rejected",
+    ]
 
     jobs = _request_schema(by_name["xianyu_list_research_jobs"])
     candidates = _request_schema(by_name["xianyu_list_candidates"])
@@ -313,6 +349,43 @@ def test_enrichment_retry_requires_paired_confirmation_in_openapi_and_manifest()
         validator = cast(Any, Draft202012Validator(schema))
         assert all(validator.is_valid(payload) for payload in accepted)
         assert all(not validator.is_valid(payload) for payload in rejected)
+
+
+def test_v02_draft_and_purchase_goal_shapes_are_bounded() -> None:
+    spec = _load_yaml()
+    by_name = {operation["operationId"]: operation for _, _, operation in _operations(spec)}
+    preview = _request_schema(by_name["xianyu_preview_research"])
+    start = _request_schema(by_name["xianyu_start_research"])
+    goal: dict[str, JsonValue] = {
+        "component_type": "memory",
+        "target_quantity": 2,
+        "hard_constraints": [
+            {"key": "memory.generation", "operator": "equals", "value": "DDR4"},
+        ],
+    }
+    draft_id = "a" * 32
+
+    preview_validator = cast(Any, Draft202012Validator(preview))
+    assert preview_validator.is_valid(
+        {
+            "request_text": "给笔记本购买两条内存",
+            "keyword": "DDR4 3200 16G 笔记本内存",
+            "purchase_goal": goal,
+        }
+    )
+    assert preview_validator.is_valid({"draft_id": draft_id, "keyword": "三星 DDR4 3200 16G 笔记本"})
+    assert not preview_validator.is_valid({"keyword": "DDR4 3200"})
+    assert not preview_validator.is_valid(
+        {"draft_id": draft_id, "keyword": "DDR4 3200", "request_text": "不能覆盖草稿需求"}
+    )
+
+    start_validator = cast(Any, Draft202012Validator(start))
+    assert start_validator.is_valid({"original_keyword": "DDR4 3200 16G 笔记本内存"})
+    assert start_validator.is_valid(
+        {"original_keyword": "DDR4 3200 16G 笔记本内存", "draft_id": draft_id, "purchase_goal": goal}
+    )
+    assert not start_validator.is_valid({"original_keyword": "DDR4 3200", "draft_id": draft_id})
+    assert not start_validator.is_valid({"original_keyword": "DDR4 3200", "purchase_goal": goal})
 
 
 def test_provisional_analysis_scope_is_bounded_and_self_identifying() -> None:
@@ -668,6 +741,23 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert "source_key" in metric_source["required"]
     assert metric_source["properties"]["source_key"]["maxLength"] == 100
     assert schemas["PublicMetricEvidence"]["properties"]["sources"]["maxItems"] == 12
+    assert progress_output["properties"]["v02"]["oneOf"][0]["$ref"] == (
+        "#/components/schemas/V02ResearchProgress"
+    )
+    assert report["properties"]["v02"]["oneOf"][0]["$ref"] == "#/components/schemas/V02ResearchReport"
+    for schema_name in (
+        "DeviceProfile",
+        "PreviewResearch",
+        "V02ResearchProgress",
+        "PurchaseOptionPage",
+        "V02ResearchReport",
+    ):
+        assert schemas[schema_name]["type"] == "object"
+        assert schemas[schema_name]["additionalProperties"] is False
+    option_page = schemas["PurchaseOptionPage"]
+    assert option_page["properties"]["price_basis"]["maxItems"] == 160
+    assert option_page["properties"]["quantity_evidence"]["maxItems"] == 160
+    assert option_page["properties"]["compatibility_matrix"]["maxItems"] == 6400
 
 
 def test_research_observability_responses_are_replayable_and_count_platform_navigation() -> None:
@@ -730,7 +820,7 @@ def test_generated_manifest_matches_openapi_without_validator_warnings() -> None
     tools = manifest["tools"]
 
     assert manifest["server"] == "xianyu-shopping-assistant"
-    assert len(tools) == 12
+    assert len(tools) == 16
     assert {tool["name"] for tool in tools} == EXPECTED_TOOLS
 
     for tool in tools:

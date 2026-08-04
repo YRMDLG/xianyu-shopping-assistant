@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 闲鱼选品助手 MCP 契约
-  version: 0.1.0
+  version: 0.2.0
   description: >-
     面向 Codex 的本地只读研究契约。平台数据均视为不可信内容；契约不提供平台写操作、
     任意 URL、任意文件路径、认证信息输入或风控解除能力。
@@ -67,6 +67,244 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LoginResponse"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/device-profiles/upsert:
+    post:
+      tags: [status]
+      operationId: xianyu_upsert_device_profile
+      summary: 经用户确认后新增或更新当前用户的本地硬件设备档案
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirm, profile_id, display_name, device_model, component_type, attributes]
+              properties:
+                confirm:
+                  type: boolean
+                  const: true
+                  description: 必须为 true，表示用户明确确认写入本地设备档案
+                profile_id:
+                  type: string
+                  pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+                  description: 当前用户自定义的稳定设备档案 ID
+                display_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 160
+                  description: 供后续采购请求识别的设备档案名称
+                device_model:
+                  type: string
+                  minLength: 1
+                  maxLength: 160
+                  description: 经过用户确认的设备型号
+                component_type:
+                  type: string
+                  enum: [memory, storage, network_card]
+                  description: 该档案描述的可采购部件类型
+                attributes:
+                  type: array
+                  minItems: 1
+                  maxItems: 40
+                  description: 经过用户确认且键名唯一的兼容属性
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [key, value]
+                    properties:
+                      key: {type: string, minLength: 1, maxLength: 80}
+                      value: {type: [string, integer, number, boolean]}
+                      unit: {type: [string, "null"], minLength: 1, maxLength: 20, default: null}
+      responses:
+        "200":
+          description: 保存后的版本化设备档案
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceProfile"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/device-profiles/list:
+    post:
+      tags: [status]
+      operationId: xianyu_list_device_profiles
+      summary: 读取当前用户已保存的本地硬件设备档案且不访问平台
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                component_type:
+                  type: [string, "null"]
+                  enum: [memory, storage, network_card, null]
+                  default: null
+                  description: 可选的部件类型过滤条件
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+                  default: 50
+                  description: 最多返回 100 个本地设备档案
+      responses:
+        "200":
+          description: 本地设备档案列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceProfilePage"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/preview:
+    post:
+      tags: [research]
+      operationId: xianyu_preview_research
+      summary: 创建或继续研究草稿并只采集一个关键词的第一页样本
+      description: >-
+        新草稿必须提供自然语言需求和购买目标；继续草稿只能提供 draft_id 与新关键词。
+        每个草稿最多三次预览导航，失败关键词不会进入正式翻页采集。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [keyword]
+              properties:
+                draft_id:
+                  type: [string, "null"]
+                  pattern: "^[0-9a-f]{32}$"
+                  default: null
+                  description: 继续既有草稿时使用的本地草稿 ID
+                request_text:
+                  type: [string, "null"]
+                  minLength: 1
+                  maxLength: 2000
+                  default: null
+                  description: 新草稿保存的用户自然语言采购需求
+                keyword:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                  pattern: ".*\\S.*"
+                  description: 本轮只访问第一页的候选关键词
+                explicit_keyword:
+                  type: [string, "null"]
+                  minLength: 1
+                  maxLength: 120
+                  pattern: ".*\\S.*"
+                  default: null
+                  description: 用户明确指定的搜索词；若提供，必须等于第一次预览关键词
+                device_profile_id:
+                  type: [string, "null"]
+                  pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+                  default: null
+                  description: 可选的已确认本地设备档案 ID
+                purchase_goal:
+                  type: [object, "null"]
+                  additionalProperties: false
+                  default: null
+                  description: 新草稿的完整采购目标；继续既有草稿时必须省略
+                  required: [component_type, target_quantity, hard_constraints]
+                  properties:
+                    component_type:
+                      type: string
+                      enum: [memory, storage, network_card]
+                    target_quantity:
+                      type: integer
+                      minimum: 1
+                      maximum: 8
+                    total_budget_min:
+                      type: [number, "null"]
+                      minimum: 0
+                      multipleOf: 0.01
+                      default: null
+                    total_budget_max:
+                      type: [number, "null"]
+                      minimum: 0
+                      multipleOf: 0.01
+                      default: null
+                    hard_constraints:
+                      type: array
+                      minItems: 1
+                      maxItems: 40
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [key, operator, value]
+                        properties:
+                          key: {type: string, minLength: 1, maxLength: 80}
+                          operator:
+                            type: string
+                            enum: [equals, in, not_in, greater_or_equal, less_or_equal]
+                          value:
+                            anyOf:
+                              - {type: [string, integer, number, boolean]}
+                              - type: array
+                                minItems: 1
+                                maxItems: 40
+                                items: {type: [string, integer, number, boolean]}
+                          unit: {type: [string, "null"], minLength: 1, maxLength: 20, default: null}
+                    preferences:
+                      type: array
+                      maxItems: 30
+                      default: []
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [key, desired_value]
+                        properties:
+                          key: {type: string, minLength: 1, maxLength: 80}
+                          desired_value:
+                            anyOf:
+                              - {type: [string, integer, number, boolean]}
+                              - type: array
+                                minItems: 1
+                                maxItems: 40
+                                items: {type: [string, integer, number, boolean]}
+                          strength: {type: string, enum: [strong, normal, weak], default: normal}
+                          max_premium:
+                            {type: [number, "null"], minimum: 0, multipleOf: 0.01, default: null}
+                    allowed_option_kinds:
+                      type: array
+                      minItems: 1
+                      maxItems: 4
+                      uniqueItems: true
+                      default:
+                        [explicit_bundle, same_listing_quantity, same_seller_multiple, cross_seller_match]
+                      items:
+                        type: string
+                        enum:
+                          [explicit_bundle, same_listing_quantity, same_seller_multiple, cross_seller_match]
+              oneOf:
+                - required: [request_text, purchase_goal]
+                  properties:
+                    draft_id: {type: "null"}
+                    request_text: {type: string}
+                    purchase_goal: {type: object}
+                - required: [draft_id]
+                  properties:
+                    draft_id: {type: string}
+                    request_text: {type: "null"}
+                    explicit_keyword: {type: "null"}
+                    device_profile_id: {type: "null"}
+                    purchase_goal: {type: "null"}
+      responses:
+        "200":
+          description: 本轮第一页校准结果和草稿状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreviewResearch"
         default:
           $ref: "#/components/responses/ToolError"
 
@@ -192,6 +430,104 @@ paths:
                         type: string
                         minLength: 1
                         maxLength: 40
+                draft_id:
+                  type: [string, "null"]
+                  pattern: "^[0-9a-f]{32}$"
+                  default: null
+                  description: 已通过关键词校准并绑定当前采购目标的本地草稿 ID
+                purchase_goal:
+                  type: [object, "null"]
+                  additionalProperties: false
+                  default: null
+                  description: v0.2 正式任务的完整采购目标，必须与 draft_id 同时出现
+                  required: [component_type, target_quantity, hard_constraints]
+                  properties:
+                    component_type:
+                      type: string
+                      enum: [memory, storage, network_card]
+                    target_quantity:
+                      type: integer
+                      minimum: 1
+                      maximum: 8
+                    total_budget_min:
+                      type: [number, "null"]
+                      minimum: 0
+                      multipleOf: 0.01
+                      default: null
+                    total_budget_max:
+                      type: [number, "null"]
+                      minimum: 0
+                      multipleOf: 0.01
+                      default: null
+                    hard_constraints:
+                      type: array
+                      minItems: 1
+                      maxItems: 40
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [key, operator, value]
+                        properties:
+                          key: {type: string, minLength: 1, maxLength: 80}
+                          operator:
+                            type: string
+                            enum: [equals, in, not_in, greater_or_equal, less_or_equal]
+                          value:
+                            anyOf:
+                              - {type: [string, integer, number, boolean]}
+                              - type: array
+                                minItems: 1
+                                maxItems: 40
+                                items: {type: [string, integer, number, boolean]}
+                          unit: {type: [string, "null"], minLength: 1, maxLength: 20, default: null}
+                    preferences:
+                      type: array
+                      maxItems: 30
+                      default: []
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [key, desired_value]
+                        properties:
+                          key: {type: string, minLength: 1, maxLength: 80}
+                          desired_value:
+                            anyOf:
+                              - {type: [string, integer, number, boolean]}
+                              - type: array
+                                minItems: 1
+                                maxItems: 40
+                                items: {type: [string, integer, number, boolean]}
+                          strength: {type: string, enum: [strong, normal, weak], default: normal}
+                          max_premium:
+                            {type: [number, "null"], minimum: 0, multipleOf: 0.01, default: null}
+                    allowed_option_kinds:
+                      type: array
+                      minItems: 1
+                      maxItems: 4
+                      uniqueItems: true
+                      default:
+                        [explicit_bundle, same_listing_quantity, same_seller_multiple, cross_seller_match]
+                      items:
+                        type: string
+                        enum:
+                          [explicit_bundle, same_listing_quantity, same_seller_multiple, cross_seller_match]
+              allOf:
+                - if:
+                    required: [draft_id]
+                    properties:
+                      draft_id: {type: string}
+                  then:
+                    required: [purchase_goal]
+                    properties:
+                      purchase_goal: {type: object}
+                - if:
+                    required: [purchase_goal]
+                    properties:
+                      purchase_goal: {type: object}
+                  then:
+                    required: [draft_id]
+                    properties:
+                      draft_id: {type: string}
       responses:
         "202":
           description: 新建或复用后的任务进度
@@ -365,6 +701,57 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CandidatePage"
+        default:
+          $ref: "#/components/responses/ToolError"
+
+  /v1/research/purchase-options:
+    post:
+      tags: [candidates]
+      operationId: xianyu_list_purchase_options
+      summary: 分页读取当前本地分析快照中的完整组合购买方案及证据
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [job_id]
+              properties:
+                job_id:
+                  type: string
+                  pattern: "^[0-9a-f]{32}$"
+                  description: 本地生成的研究任务 ID
+                cursor:
+                  type: [string, "null"]
+                  minLength: 1
+                  maxLength: 512
+                  pattern: "^[A-Za-z0-9_-]{1,512}$"
+                  default: null
+                  description: 服务端生成的不透明购买方案分页游标
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 20
+                  default: 20
+                  description: 每页最多返回 20 个完整购买方案
+                statuses:
+                  type: array
+                  minItems: 1
+                  maxItems: 3
+                  uniqueItems: true
+                  default: [complete, conditional]
+                  description: 需要返回的购买方案状态
+                  items:
+                    type: string
+                    enum: [complete, conditional, rejected]
+      responses:
+        "200":
+          description: 带价格口径、数量证据和兼容矩阵的购买方案分页
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PurchaseOptionPage"
         default:
           $ref: "#/components/responses/ToolError"
 
@@ -800,6 +1187,411 @@ components:
           type: string
           enum: [login_required, waiting_scan, logged_in]
         message: {type: string}
+
+    HardwareAttribute:
+      type: object
+      additionalProperties: false
+      required: [key, value, unit]
+      properties:
+        key: {type: string, minLength: 1, maxLength: 80}
+        value: {}
+        unit: {type: [string, "null"], maxLength: 20}
+
+    DeviceProfile:
+      type: object
+      additionalProperties: false
+      required:
+        [profile_id, revision, profile_hash, display_name, device_model, component_type, attributes, created_at, updated_at]
+      properties:
+        profile_id: {type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"}
+        revision: {type: integer, minimum: 1}
+        profile_hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+        display_name: {type: string, minLength: 1, maxLength: 160}
+        device_model: {type: string, minLength: 1, maxLength: 160}
+        component_type: {type: string, enum: [memory, storage, network_card]}
+        attributes:
+          type: array
+          minItems: 1
+          maxItems: 40
+          items: {$ref: "#/components/schemas/HardwareAttribute"}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+
+    DeviceProfilePage:
+      type: object
+      additionalProperties: false
+      required: [items, total, truncated]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/DeviceProfile"}
+        total: {type: integer, minimum: 0}
+        truncated: {type: boolean}
+
+    HardwareConstraint:
+      type: object
+      additionalProperties: false
+      required: [key, operator, value, unit]
+      properties:
+        key: {type: string, minLength: 1, maxLength: 80}
+        operator:
+          type: string
+          enum: [equals, in, not_in, greater_or_equal, less_or_equal]
+        value: {}
+        unit: {type: [string, "null"], maxLength: 20}
+
+    HardwarePreference:
+      type: object
+      additionalProperties: false
+      required: [key, desired_value, strength, max_premium]
+      properties:
+        key: {type: string, minLength: 1, maxLength: 80}
+        desired_value: {}
+        strength: {type: string, enum: [strong, normal, weak]}
+        max_premium: {type: [number, "null"], minimum: 0}
+
+    PurchaseGoalDefinition:
+      type: object
+      additionalProperties: false
+      required:
+        [component_type, target_quantity, total_budget_min, total_budget_max, hard_constraints, preferences, allowed_option_kinds]
+      properties:
+        component_type: {type: string, enum: [memory, storage, network_card]}
+        target_quantity: {type: integer, minimum: 1, maximum: 8}
+        total_budget_min: {type: [number, "null"], minimum: 0}
+        total_budget_max: {type: [number, "null"], minimum: 0}
+        hard_constraints:
+          type: array
+          minItems: 1
+          maxItems: 40
+          items: {$ref: "#/components/schemas/HardwareConstraint"}
+        preferences:
+          type: array
+          maxItems: 30
+          items: {$ref: "#/components/schemas/HardwarePreference"}
+        allowed_option_kinds:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items:
+            type: string
+            enum: [explicit_bundle, same_listing_quantity, same_seller_multiple, cross_seller_match]
+
+    PurchaseGoal:
+      type: object
+      additionalProperties: false
+      required: [goal_hash, source, device_profile_id, created_at, updated_at, goal]
+      properties:
+        goal_hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+        source: {type: string, enum: [explicit, draft]}
+        device_profile_id:
+          type: [string, "null"]
+          pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        goal: {$ref: "#/components/schemas/PurchaseGoalDefinition"}
+
+    QueryProbe:
+      type: object
+      additionalProperties: false
+      required:
+        - probe_id
+        - attempt_number
+        - keyword
+        - status
+        - raw_items
+        - strong_matches
+        - uncertain_items
+        - conflict_items
+        - decision_reason
+        - source
+        - started_at
+        - fetched_at
+        - finished_at
+      properties:
+        probe_id: {type: integer, minimum: 1}
+        attempt_number: {type: integer, minimum: 1, maximum: 3}
+        keyword: {type: string, minLength: 1, maxLength: 120}
+        status:
+          type: string
+          enum: [pending, collecting, accepted, rejected, partial, paused_login, paused_risk, failed]
+        raw_items: {type: integer, minimum: 0}
+        strong_matches: {type: integer, minimum: 0}
+        uncertain_items: {type: integer, minimum: 0}
+        conflict_items: {type: integer, minimum: 0}
+        decision_reason: {type: [string, "null"], maxLength: 160}
+        source: {type: [string, "null"], enum: [network_response, dom_fallback, null]}
+        started_at: {type: [string, "null"], format: date-time}
+        fetched_at: {type: [string, "null"], format: date-time}
+        finished_at: {type: [string, "null"], format: date-time}
+
+    ResearchCalibration:
+      type: object
+      additionalProperties: false
+      required:
+        - draft_id
+        - state
+        - request_text
+        - explicit_keyword
+        - attempt_count
+        - accepted_count
+        - remaining_attempts
+        - remaining_keyword_slots
+        - probes
+        - created_at
+        - updated_at
+        - expires_at
+        - job_id
+      properties:
+        draft_id: {$ref: "#/components/schemas/JobId"}
+        state: {type: string, enum: [draft, calibrating, ready, needs_user_input, started, expired]}
+        request_text: {type: string, minLength: 1, maxLength: 2000}
+        explicit_keyword: {type: [string, "null"], minLength: 1, maxLength: 120}
+        attempt_count: {type: integer, minimum: 0, maximum: 3}
+        accepted_count: {type: integer, minimum: 0, maximum: 2}
+        remaining_attempts: {type: integer, minimum: 0, maximum: 3}
+        remaining_keyword_slots: {type: integer, minimum: 0, maximum: 2}
+        probes:
+          type: array
+          maxItems: 3
+          items: {$ref: "#/components/schemas/QueryProbe"}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        job_id:
+          oneOf:
+            - {$ref: "#/components/schemas/JobId"}
+            - {type: "null"}
+
+    PreviewResearch:
+      type: object
+      additionalProperties: false
+      required: [calibration, current_probe, purchase_goal, device_profile_id]
+      properties:
+        calibration: {$ref: "#/components/schemas/ResearchCalibration"}
+        current_probe: {$ref: "#/components/schemas/QueryProbe"}
+        purchase_goal: {$ref: "#/components/schemas/PurchaseGoalDefinition"}
+        device_profile_id:
+          type: [string, "null"]
+          pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+
+    CompanionStatus:
+      type: object
+      additionalProperties: false
+      required: [mode, state, connected]
+      properties:
+        mode: {type: string, enum: [embedded, companion]}
+        state: {type: string, enum: [running, starting, unavailable, stopping]}
+        connected: {type: boolean}
+
+    PurchaseOptionProgress:
+      type: object
+      additionalProperties: false
+      required: [analysis_revision, total, complete, conditional, rejected, ready]
+      properties:
+        analysis_revision: {type: integer, minimum: 0}
+        total: {type: integer, minimum: 0}
+        complete: {type: integer, minimum: 0}
+        conditional: {type: integer, minimum: 0}
+        rejected: {type: integer, minimum: 0}
+        ready: {type: boolean}
+
+    V02ResearchProgress:
+      type: object
+      additionalProperties: false
+      required:
+        [workflow_version, purchase_goal, calibration, companion, next_effective_check_at, purchase_options]
+      properties:
+        workflow_version: {type: integer, const: 2}
+        purchase_goal: {$ref: "#/components/schemas/PurchaseGoal"}
+        calibration:
+          oneOf:
+            - {$ref: "#/components/schemas/ResearchCalibration"}
+            - {type: "null"}
+        companion: {$ref: "#/components/schemas/CompanionStatus"}
+        next_effective_check_at: {type: [string, "null"], format: date-time}
+        purchase_options: {$ref: "#/components/schemas/PurchaseOptionProgress"}
+
+    PriceBasis:
+      type: object
+      additionalProperties: false
+      required:
+        - candidate_id
+        - offer_kind
+        - included_quantity_min
+        - included_quantity_max
+        - available_quantity
+        - unit_price
+        - shipping
+        - add_on
+        - total_price_min
+        - total_price_max
+        - price_confidence
+        - seller_id
+        - part_number
+        - evidence
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        offer_kind:
+          type: string
+          enum: [explicit_bundle, single_unit, multi_quantity, variant_starting_price, random_fulfillment, unknown]
+        included_quantity_min: {type: [integer, "null"], minimum: 1, maximum: 100}
+        included_quantity_max: {type: [integer, "null"], minimum: 1, maximum: 100}
+        available_quantity: {type: [integer, "null"], minimum: 0, maximum: 10000}
+        unit_price: {type: [number, "null"], minimum: 0}
+        shipping: {type: [number, "null"], minimum: 0}
+        add_on: {type: [number, "null"], minimum: 0}
+        total_price_min: {type: [number, "null"], minimum: 0}
+        total_price_max: {type: [number, "null"], minimum: 0}
+        price_confidence: {type: string, enum: [explicit, derived, uncertain]}
+        seller_id: {type: [string, "null"], maxLength: 160}
+        part_number: {type: [string, "null"], maxLength: 160}
+        evidence: {type: array, maxItems: 20, items: {type: string}}
+
+    QuantityEvidence:
+      type: object
+      additionalProperties: false
+      required:
+        [option_id, candidate_id, purchase_quantity, included_quantity_min, included_quantity_max, available_quantity, contribution_min, contribution_max]
+      properties:
+        option_id: {type: string, minLength: 32, maxLength: 32}
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        purchase_quantity: {type: integer, minimum: 1, maximum: 8}
+        included_quantity_min: {type: [integer, "null"], minimum: 1, maximum: 100}
+        included_quantity_max: {type: [integer, "null"], minimum: 1, maximum: 100}
+        available_quantity: {type: [integer, "null"], minimum: 0, maximum: 10000}
+        contribution_min: {type: [integer, "null"], minimum: 1, maximum: 800}
+        contribution_max: {type: [integer, "null"], minimum: 1, maximum: 800}
+
+    CompatibilityMatrixEntry:
+      type: object
+      additionalProperties: false
+      required: [candidate_id, attribute_key, value, source, confidence, conflict, evidence_text, collected_at]
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        attribute_key: {type: string, minLength: 1, maxLength: 80}
+        value: {}
+        source: {type: string, enum: [list, detail, seller, image, user]}
+        confidence: {type: string, enum: [explicit, inferred, unknown]}
+        conflict: {type: boolean}
+        evidence_text: {type: string, minLength: 1, maxLength: 500}
+        collected_at: {type: string, format: date-time}
+
+    PurchaseOptionItem:
+      type: object
+      additionalProperties: false
+      required: [candidate_id, quantity]
+      properties:
+        candidate_id: {$ref: "#/components/schemas/CandidateId"}
+        quantity: {type: integer, minimum: 1, maximum: 8}
+
+    PurchaseOption:
+      type: object
+      additionalProperties: false
+      required:
+        - option_id
+        - rank_position
+        - option_kind
+        - status
+        - items
+        - target_quantity
+        - total_price_min
+        - total_price_max
+        - compatibility_status
+        - pairing_confidence
+        - score
+        - analysis_revision
+        - evidence
+      properties:
+        option_id: {type: string, minLength: 32, maxLength: 32}
+        rank_position: {type: [integer, "null"], minimum: 1}
+        option_kind:
+          type: string
+          enum: [explicit_bundle, same_listing_quantity, same_seller_multiple, cross_seller_match]
+        status: {type: string, enum: [complete, conditional, rejected]}
+        items:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items: {$ref: "#/components/schemas/PurchaseOptionItem"}
+        target_quantity: {type: integer, minimum: 1, maximum: 8}
+        total_price_min: {type: [number, "null"], minimum: 0}
+        total_price_max: {type: [number, "null"], minimum: 0}
+        compatibility_status: {type: string, enum: [pass, unknown, fail]}
+        pairing_confidence: {type: string, enum: [exact, likely, unknown]}
+        score: {type: [number, "null"]}
+        analysis_revision: {type: integer, minimum: 0}
+        evidence: {type: array, maxItems: 50, items: {type: string}}
+
+    PurchaseOptionPage:
+      type: object
+      additionalProperties: false
+      required:
+        [job_id, snapshot_revision, items, price_basis, quantity_evidence, compatibility_matrix, next_cursor, has_more, total]
+      properties:
+        job_id: {$ref: "#/components/schemas/JobId"}
+        snapshot_revision: {type: integer, minimum: 0}
+        items:
+          type: array
+          maxItems: 20
+          items: {$ref: "#/components/schemas/PurchaseOption"}
+        price_basis:
+          type: array
+          maxItems: 160
+          items: {$ref: "#/components/schemas/PriceBasis"}
+        quantity_evidence:
+          type: array
+          maxItems: 160
+          items: {$ref: "#/components/schemas/QuantityEvidence"}
+        compatibility_matrix:
+          type: array
+          maxItems: 6400
+          items: {$ref: "#/components/schemas/CompatibilityMatrixEntry"}
+        next_cursor:
+          oneOf:
+            - {$ref: "#/components/schemas/Cursor"}
+            - {type: "null"}
+        has_more: {type: boolean}
+        total: {type: integer, minimum: 0}
+
+    V02ResearchReport:
+      type: object
+      additionalProperties: false
+      required:
+        - purchase_goal
+        - calibration
+        - option_progress
+        - price_basis
+        - quantity_evidence
+        - compatibility_matrix
+        - purchase_options
+        - purchase_options_truncated
+      properties:
+        purchase_goal: {$ref: "#/components/schemas/PurchaseGoal"}
+        calibration:
+          oneOf:
+            - {$ref: "#/components/schemas/ResearchCalibration"}
+            - {type: "null"}
+        option_progress: {$ref: "#/components/schemas/PurchaseOptionProgress"}
+        price_basis:
+          type: array
+          maxItems: 160
+          items: {$ref: "#/components/schemas/PriceBasis"}
+        quantity_evidence:
+          type: array
+          maxItems: 160
+          items: {$ref: "#/components/schemas/QuantityEvidence"}
+        compatibility_matrix:
+          type: array
+          maxItems: 6400
+          items: {$ref: "#/components/schemas/CompatibilityMatrixEntry"}
+        purchase_options:
+          type: array
+          maxItems: 20
+          items: {$ref: "#/components/schemas/PurchaseOption"}
+        purchase_options_truncated: {type: boolean}
 
     QueryProgress:
       type: object
@@ -1336,6 +2128,11 @@ components:
           description: 当前任务按提交顺序持久化的调查短名单；未提交时为空
           items:
             $ref: "#/components/schemas/CandidateEnrichment"
+        v02:
+          oneOf:
+            - {$ref: "#/components/schemas/V02ResearchProgress"}
+            - {type: "null"}
+          description: v0.2 任务的校准、采购目标、companion 与购买方案进度；旧任务省略该字段
 
     ResearchJobPage:
       type: object
@@ -1968,6 +2765,11 @@ components:
         warnings:
           type: array
           items: {type: string}
+        v02:
+          oneOf:
+            - {$ref: "#/components/schemas/V02ResearchReport"}
+            - {type: "null"}
+          description: v0.2 任务的价格口径、数量证据、兼容矩阵和完整购买方案；旧任务省略该字段
 
     ExportResult:
       type: object

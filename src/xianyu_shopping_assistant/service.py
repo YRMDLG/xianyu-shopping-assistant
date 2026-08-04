@@ -1374,14 +1374,18 @@ class AssistantService:
         return self._registry
 
     def build_handlers(self) -> Mapping[str, ToolHandler]:
-        """显式构造 12 个只读工具处理器，不扫描模块或上游命令。"""
+        """显式构造 16 个受限工具处理器，不扫描模块或上游命令。"""
         handlers: dict[str, ToolHandler] = {
             "xianyu_get_status": self._handle_get_status,
             "xianyu_open_login": self._handle_open_login,
+            "xianyu_upsert_device_profile": self._handle_upsert_device_profile,
+            "xianyu_list_device_profiles": self._handle_list_device_profiles,
+            "xianyu_preview_research": self._handle_preview_research,
             "xianyu_start_research": self._handle_start_research,
             "xianyu_get_research_progress": self._handle_get_research_progress,
             "xianyu_list_research_jobs": self._handle_list_research_jobs,
             "xianyu_list_candidates": self._handle_list_candidates,
+            "xianyu_list_purchase_options": self._handle_list_purchase_options,
             "xianyu_enrich_candidates": self._handle_enrich_candidates,
             "xianyu_get_candidate_details": self._handle_get_candidate_details,
             "xianyu_get_candidate_images": self._handle_get_candidate_images,

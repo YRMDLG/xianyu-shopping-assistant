@@ -79,10 +79,23 @@ def test_mcp_read_only_annotations_exclude_local_analysis_rebuilds() -> None:
     }
     assert read_only_tools == {
         "xianyu_get_status",
+        "xianyu_list_device_profiles",
         "xianyu_get_research_progress",
         "xianyu_list_research_jobs",
+        "xianyu_list_purchase_options",
         "xianyu_get_candidate_images",
     }
+
+    preview_annotations = annotations["xianyu_preview_research"]
+    profile_annotations = annotations["xianyu_upsert_device_profile"]
+    assert preview_annotations is not None
+    assert profile_annotations is not None
+    assert preview_annotations.openWorldHint is True
+    assert preview_annotations.readOnlyHint is False
+    assert preview_annotations.idempotentHint is False
+    assert profile_annotations.openWorldHint is False
+    assert profile_annotations.readOnlyHint is False
+    assert profile_annotations.idempotentHint is True
     # 这两个读取工具只可能在本地重算旧分析，不访问平台，但重算会写 SQLite。
     details_annotations = annotations["xianyu_get_candidate_details"]
     report_annotations = annotations["xianyu_get_research_report"]

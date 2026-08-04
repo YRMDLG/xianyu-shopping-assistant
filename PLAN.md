@@ -122,9 +122,9 @@
 | 完成时间 | 2026-08-05 03:47:00 |
 | 备注 | 计划内 7 项和完整 23 项行为测试通过；重试 1 修正 Ruff/Pyright 静态问题后全部质量门通过。 |
 
-## Phase 2: 查询校准与 MCP [进行中]
+## Phase 2: 查询校准与 MCP [已完成]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 在正式全量任务前验证关键词，并公开兼容的 v0.2 工具契约
 
 ### Action 2.1: 实现关键词校准判定器 [✅]
@@ -183,19 +183,19 @@
 | 完成时间 | 2026-08-05 06:08:43 |
 | 备注 | 重试 1：首次固定验收发现新增服务测试未遵守既有 `XianyuShoppingAssistant/exports` 固定目录约束，已修正隔离运行根目录。重试 2：质量门发现 service.py 新增导入顺序不符合 Ruff，执行机械整理后复验。重试 3：严格 Pyright 发现一个无类型空列表工厂及 12 个多余 cast，保持严格规则并收紧标注。重试 4：快照错误分支存在未使用异常变量，删除绑定并保持固定脱敏错误。最终固定验收 4 passed；相关回归 182 passed；严格 Pyright 0 errors；Ruff、格式及敏感文件检查通过；新 handler 保持未公开，留待 Action 2.5 同步契约白名单。 |
 
-### Action 2.5: 发布 16 个显式白名单工具契约 [⭕]
+### Action 2.5: 发布 16 个显式白名单工具契约 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.4 |
 | 描述 | 更新 OpenAPI、生成清单和 Registry 白名单，保留原 12 个工具并新增 4 个工具 |
-| 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `tests/contract/test_openapi_contract.py` |
+| 涉及文件 | `contracts/openapi.yaml` `generated/tool_manifest.json` `src/xianyu_shopping_assistant/registry.py` `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/mcp_server.py` `tests/contract/test_openapi_contract.py` `tests/contract/test_registry.py` `tests/integration/test_mcp_server.py` |
 | 验证命令 | `.runtime\python.exe scripts\generate_tool_manifest.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\contract\test_openapi_contract.py tests\contract\test_registry.py` |
 | 验证预期 | 清单严格等于 16 个允许工具，发布/聊天/收藏/任意 URL 等工具仍不存在 |
 | 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 完成时间 | 2026-08-05 06:31:09 |
+| 备注 | OpenAPI 升级为 0.2.0 并严格发布 16 个工具；新增设备档案、关键词预览和购买方案 schema，start 的 draft_id/purchase_goal 成对约束及 preview 新建/继续形状均经 Draft 2020-12 验证。固定验收 21 passed；MCP 发布集成 2 passed、相关 handler 回归 5 passed；Ruff、格式、严格 Pyright 与差异检查通过。 |
 
 ## Phase 3: 按需后台 Companion [⭕]
 

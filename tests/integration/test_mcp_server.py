@@ -246,7 +246,7 @@ async def test_server_exposes_exact_manifest_allowlist_and_input_schemas(mcp_con
     assert {tool.name: tool.inputSchema for tool in listed_tools} == {
         str(tool["name"]): tool["inputSchema"] for tool in manifest_tools
     }
-    assert len(expected_names) == 12
+    assert len(expected_names) == 16
     assert all(tool.inputSchema.get("additionalProperties") is False for tool in listed_tools)
     by_name = {tool.name: tool for tool in listed_tools}
     assert by_name["xianyu_cancel_research"].annotations is not None
@@ -263,22 +263,22 @@ async def test_server_exposes_exact_manifest_allowlist_and_input_schemas(mcp_con
 
 
 @pytest.mark.asyncio
-async def test_preview_research_and_purchase_option_handlers_are_staged_before_contract_publication(
+async def test_v02_handlers_are_published_through_the_explicit_contract(
     mcp_context: McpContext,
 ) -> None:
-    staged_handlers = (
-        "_handle_upsert_device_profile",
-        "_handle_list_device_profiles",
-        "_handle_preview_research",
-        "_handle_list_purchase_options",
-    )
+    expected = {
+        "xianyu_upsert_device_profile",
+        "xianyu_list_device_profiles",
+        "xianyu_preview_research",
+        "xianyu_list_purchase_options",
+    }
 
-    assert all(callable(getattr(mcp_context.service, name)) for name in staged_handlers)
-    assert len(mcp_context.service.registry.names) == 12
-    assert "xianyu_preview_research" not in mcp_context.service.registry.names
+    assert expected <= set(mcp_context.service.registry.names)
+    listed = {tool.name for tool in await mcp_context.server.list_tools()}
+    assert expected <= listed
 
     rejected = _error_payload(await mcp_context.server.call_tool("xianyu_preview_research", {}))
-    assert rejected["code"] == "tool_not_allowed"
+    assert rejected["code"] == "invalid_tool_arguments"
 
 
 @pytest.mark.asyncio

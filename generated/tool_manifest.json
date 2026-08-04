@@ -44,6 +44,433 @@
       }
     },
     {
+      "name": "xianyu_upsert_device_profile",
+      "description": "\u7ecf\u7528\u6237\u786e\u8ba4\u540e\u65b0\u589e\u6216\u66f4\u65b0\u5f53\u524d\u7528\u6237\u7684\u672c\u5730\u786c\u4ef6\u8bbe\u5907\u6863\u6848",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "attributes",
+          "component_type",
+          "confirm",
+          "device_model",
+          "display_name",
+          "profile_id"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "const": true,
+            "description": "\u5fc5\u987b\u4e3a true\uff0c\u8868\u793a\u7528\u6237\u660e\u786e\u786e\u8ba4\u5199\u5165\u672c\u5730\u8bbe\u5907\u6863\u6848"
+          },
+          "profile_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "description": "\u5f53\u524d\u7528\u6237\u81ea\u5b9a\u4e49\u7684\u7a33\u5b9a\u8bbe\u5907\u6863\u6848 ID"
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "\u4f9b\u540e\u7eed\u91c7\u8d2d\u8bf7\u6c42\u8bc6\u522b\u7684\u8bbe\u5907\u6863\u6848\u540d\u79f0"
+          },
+          "device_model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "\u7ecf\u8fc7\u7528\u6237\u786e\u8ba4\u7684\u8bbe\u5907\u578b\u53f7"
+          },
+          "component_type": {
+            "type": "string",
+            "enum": [
+              "memory",
+              "storage",
+              "network_card"
+            ],
+            "description": "\u8be5\u6863\u6848\u63cf\u8ff0\u7684\u53ef\u91c7\u8d2d\u90e8\u4ef6\u7c7b\u578b"
+          },
+          "attributes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 40,
+            "description": "\u7ecf\u8fc7\u7528\u6237\u786e\u8ba4\u4e14\u952e\u540d\u552f\u4e00\u7684\u517c\u5bb9\u5c5e\u6027",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "key",
+                "value"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "integer",
+                    "number",
+                    "boolean"
+                  ]
+                },
+                "unit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "minLength": 1,
+                  "maxLength": 20,
+                  "default": null
+                }
+              }
+            }
+          }
+        }
+      },
+      "x-openapi": {
+        "path": "/v1/device-profiles/upsert",
+        "method": "post"
+      }
+    },
+    {
+      "name": "xianyu_list_device_profiles",
+      "description": "\u8bfb\u53d6\u5f53\u524d\u7528\u6237\u5df2\u4fdd\u5b58\u7684\u672c\u5730\u786c\u4ef6\u8bbe\u5907\u6863\u6848\u4e14\u4e0d\u8bbf\u95ee\u5e73\u53f0",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "component_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "memory",
+              "storage",
+              "network_card",
+              null
+            ],
+            "default": null,
+            "description": "\u53ef\u9009\u7684\u90e8\u4ef6\u7c7b\u578b\u8fc7\u6ee4\u6761\u4ef6"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 50,
+            "description": "\u6700\u591a\u8fd4\u56de 100 \u4e2a\u672c\u5730\u8bbe\u5907\u6863\u6848"
+          }
+        },
+        "required": []
+      },
+      "x-openapi": {
+        "path": "/v1/device-profiles/list",
+        "method": "post"
+      }
+    },
+    {
+      "name": "xianyu_preview_research",
+      "description": "\u521b\u5efa\u6216\u7ee7\u7eed\u7814\u7a76\u8349\u7a3f\u5e76\u53ea\u91c7\u96c6\u4e00\u4e2a\u5173\u952e\u8bcd\u7684\u7b2c\u4e00\u9875\u6837\u672c",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "keyword"
+        ],
+        "properties": {
+          "draft_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{32}$",
+            "default": null,
+            "description": "\u7ee7\u7eed\u65e2\u6709\u8349\u7a3f\u65f6\u4f7f\u7528\u7684\u672c\u5730\u8349\u7a3f ID"
+          },
+          "request_text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 2000,
+            "default": null,
+            "description": "\u65b0\u8349\u7a3f\u4fdd\u5b58\u7684\u7528\u6237\u81ea\u7136\u8bed\u8a00\u91c7\u8d2d\u9700\u6c42"
+          },
+          "keyword": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": ".*\\S.*",
+            "description": "\u672c\u8f6e\u53ea\u8bbf\u95ee\u7b2c\u4e00\u9875\u7684\u5019\u9009\u5173\u952e\u8bcd"
+          },
+          "explicit_keyword": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": ".*\\S.*",
+            "default": null,
+            "description": "\u7528\u6237\u660e\u786e\u6307\u5b9a\u7684\u641c\u7d22\u8bcd\uff1b\u82e5\u63d0\u4f9b\uff0c\u5fc5\u987b\u7b49\u4e8e\u7b2c\u4e00\u6b21\u9884\u89c8\u5173\u952e\u8bcd"
+          },
+          "device_profile_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "default": null,
+            "description": "\u53ef\u9009\u7684\u5df2\u786e\u8ba4\u672c\u5730\u8bbe\u5907\u6863\u6848 ID"
+          },
+          "purchase_goal": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "default": null,
+            "description": "\u65b0\u8349\u7a3f\u7684\u5b8c\u6574\u91c7\u8d2d\u76ee\u6807\uff1b\u7ee7\u7eed\u65e2\u6709\u8349\u7a3f\u65f6\u5fc5\u987b\u7701\u7565",
+            "required": [
+              "component_type",
+              "target_quantity",
+              "hard_constraints"
+            ],
+            "properties": {
+              "component_type": {
+                "type": "string",
+                "enum": [
+                  "memory",
+                  "storage",
+                  "network_card"
+                ]
+              },
+              "target_quantity": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8
+              },
+              "total_budget_min": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "multipleOf": 0.01,
+                "default": null
+              },
+              "total_budget_max": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "multipleOf": 0.01,
+                "default": null
+              },
+              "hard_constraints": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 40,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "key",
+                    "operator",
+                    "value"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80
+                    },
+                    "operator": {
+                      "type": "string",
+                      "enum": [
+                        "equals",
+                        "in",
+                        "not_in",
+                        "greater_or_equal",
+                        "less_or_equal"
+                      ]
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean"
+                          ]
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 40,
+                          "items": {
+                            "type": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean"
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    "unit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 20,
+                      "default": null
+                    }
+                  }
+                }
+              },
+              "preferences": {
+                "type": "array",
+                "maxItems": 30,
+                "default": [],
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "key",
+                    "desired_value"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80
+                    },
+                    "desired_value": {
+                      "anyOf": [
+                        {
+                          "type": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean"
+                          ]
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 40,
+                          "items": {
+                            "type": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean"
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    "strength": {
+                      "type": "string",
+                      "enum": [
+                        "strong",
+                        "normal",
+                        "weak"
+                      ],
+                      "default": "normal"
+                    },
+                    "max_premium": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "multipleOf": 0.01,
+                      "default": null
+                    }
+                  }
+                }
+              },
+              "allowed_option_kinds": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "default": [
+                  "explicit_bundle",
+                  "same_listing_quantity",
+                  "same_seller_multiple",
+                  "cross_seller_match"
+                ],
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "explicit_bundle",
+                    "same_listing_quantity",
+                    "same_seller_multiple",
+                    "cross_seller_match"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "request_text",
+              "purchase_goal"
+            ],
+            "properties": {
+              "draft_id": {
+                "type": "null"
+              },
+              "request_text": {
+                "type": "string"
+              },
+              "purchase_goal": {
+                "type": "object"
+              }
+            }
+          },
+          {
+            "required": [
+              "draft_id"
+            ],
+            "properties": {
+              "draft_id": {
+                "type": "string"
+              },
+              "request_text": {
+                "type": "null"
+              },
+              "explicit_keyword": {
+                "type": "null"
+              },
+              "device_profile_id": {
+                "type": "null"
+              },
+              "purchase_goal": {
+                "type": "null"
+              }
+            }
+          }
+        ]
+      },
+      "x-openapi": {
+        "path": "/v1/research/preview",
+        "method": "post"
+      }
+    },
+    {
       "name": "xianyu_start_research",
       "description": "\u521b\u5efa\u6216\u590d\u7528\u4e00\u4e2a\u6700\u591a\u5305\u542b\u4e24\u4e2a\u5173\u952e\u8bcd\u7684\u53ea\u8bfb\u7814\u7a76\u4efb\u52a1",
       "inputSchema": {
@@ -212,8 +639,259 @@
                 }
               }
             }
+          },
+          "draft_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{32}$",
+            "default": null,
+            "description": "\u5df2\u901a\u8fc7\u5173\u952e\u8bcd\u6821\u51c6\u5e76\u7ed1\u5b9a\u5f53\u524d\u91c7\u8d2d\u76ee\u6807\u7684\u672c\u5730\u8349\u7a3f ID"
+          },
+          "purchase_goal": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "default": null,
+            "description": "v0.2 \u6b63\u5f0f\u4efb\u52a1\u7684\u5b8c\u6574\u91c7\u8d2d\u76ee\u6807\uff0c\u5fc5\u987b\u4e0e draft_id \u540c\u65f6\u51fa\u73b0",
+            "required": [
+              "component_type",
+              "target_quantity",
+              "hard_constraints"
+            ],
+            "properties": {
+              "component_type": {
+                "type": "string",
+                "enum": [
+                  "memory",
+                  "storage",
+                  "network_card"
+                ]
+              },
+              "target_quantity": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8
+              },
+              "total_budget_min": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "multipleOf": 0.01,
+                "default": null
+              },
+              "total_budget_max": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "multipleOf": 0.01,
+                "default": null
+              },
+              "hard_constraints": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 40,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "key",
+                    "operator",
+                    "value"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80
+                    },
+                    "operator": {
+                      "type": "string",
+                      "enum": [
+                        "equals",
+                        "in",
+                        "not_in",
+                        "greater_or_equal",
+                        "less_or_equal"
+                      ]
+                    },
+                    "value": {
+                      "anyOf": [
+                        {
+                          "type": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean"
+                          ]
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 40,
+                          "items": {
+                            "type": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean"
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    "unit": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "minLength": 1,
+                      "maxLength": 20,
+                      "default": null
+                    }
+                  }
+                }
+              },
+              "preferences": {
+                "type": "array",
+                "maxItems": 30,
+                "default": [],
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "key",
+                    "desired_value"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 80
+                    },
+                    "desired_value": {
+                      "anyOf": [
+                        {
+                          "type": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean"
+                          ]
+                        },
+                        {
+                          "type": "array",
+                          "minItems": 1,
+                          "maxItems": 40,
+                          "items": {
+                            "type": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean"
+                            ]
+                          }
+                        }
+                      ]
+                    },
+                    "strength": {
+                      "type": "string",
+                      "enum": [
+                        "strong",
+                        "normal",
+                        "weak"
+                      ],
+                      "default": "normal"
+                    },
+                    "max_premium": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "multipleOf": 0.01,
+                      "default": null
+                    }
+                  }
+                }
+              },
+              "allowed_option_kinds": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": true,
+                "default": [
+                  "explicit_bundle",
+                  "same_listing_quantity",
+                  "same_seller_multiple",
+                  "cross_seller_match"
+                ],
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "explicit_bundle",
+                    "same_listing_quantity",
+                    "same_seller_multiple",
+                    "cross_seller_match"
+                  ]
+                }
+              }
+            }
           }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "required": [
+                "draft_id"
+              ],
+              "properties": {
+                "draft_id": {
+                  "type": "string"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "purchase_goal"
+              ],
+              "properties": {
+                "purchase_goal": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "required": [
+                "purchase_goal"
+              ],
+              "properties": {
+                "purchase_goal": {
+                  "type": "object"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "draft_id"
+              ],
+              "properties": {
+                "draft_id": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ]
       },
       "x-openapi": {
         "path": "/v1/research/start",
@@ -427,6 +1105,65 @@
       },
       "x-openapi": {
         "path": "/v1/research/candidates",
+        "method": "post"
+      }
+    },
+    {
+      "name": "xianyu_list_purchase_options",
+      "description": "\u5206\u9875\u8bfb\u53d6\u5f53\u524d\u672c\u5730\u5206\u6790\u5feb\u7167\u4e2d\u7684\u5b8c\u6574\u7ec4\u5408\u8d2d\u4e70\u65b9\u6848\u53ca\u8bc1\u636e",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "job_id"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "\u672c\u5730\u751f\u6210\u7684\u7814\u7a76\u4efb\u52a1 ID"
+          },
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^[A-Za-z0-9_-]{1,512}$",
+            "default": null,
+            "description": "\u670d\u52a1\u7aef\u751f\u6210\u7684\u4e0d\u900f\u660e\u8d2d\u4e70\u65b9\u6848\u5206\u9875\u6e38\u6807"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 20,
+            "description": "\u6bcf\u9875\u6700\u591a\u8fd4\u56de 20 \u4e2a\u5b8c\u6574\u8d2d\u4e70\u65b9\u6848"
+          },
+          "statuses": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 3,
+            "uniqueItems": true,
+            "default": [
+              "complete",
+              "conditional"
+            ],
+            "description": "\u9700\u8981\u8fd4\u56de\u7684\u8d2d\u4e70\u65b9\u6848\u72b6\u6001",
+            "items": {
+              "type": "string",
+              "enum": [
+                "complete",
+                "conditional",
+                "rejected"
+              ]
+            }
+          }
+        }
+      },
+      "x-openapi": {
+        "path": "/v1/research/purchase-options",
         "method": "post"
       }
     },
