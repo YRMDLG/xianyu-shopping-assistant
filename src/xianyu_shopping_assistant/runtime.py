@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -86,6 +86,21 @@ class RuntimeDependencies:
             raise RuntimeStateError("worker 轮询间隔必须大于零。")
 
 
+@dataclass(frozen=True, slots=True)
+class RuntimeActivitySnapshot:
+    """供 companion 判断空闲退出和预算等待资源释放的本地快照。"""
+
+    nonterminal_jobs: int
+    waiting_budget_jobs: int
+    next_resume_at: datetime | None
+    platform_operation_active: bool
+
+    @property
+    def all_jobs_waiting_budget(self) -> bool:
+        """仅在至少一个非终态任务且全部等待预算时返回真。"""
+        return self.nonterminal_jobs > 0 and self.nonterminal_jobs == self.waiting_budget_jobs
+
+
 class AssistantRuntime:
     """统一管理一个 MCP 服务连接、一个 worker 连接及其前台协程。"""
 
@@ -161,6 +176,41 @@ class AssistantRuntime:
         if self._stop_event.is_set():
             return
         raise RuntimeWorkerError("后台 worker 意外退出，MCP 已停止继续接收任务。") from None
+
+    def companion_activity(self) -> RuntimeActivitySnapshot:
+        """读取 companion 生命周期所需的最小本地状态，不产生平台访问。"""
+        row = self._service_connection.execute(
+            """
+            SELECT
+                count(*) AS nonterminal_jobs,
+                coalesce(sum(CASE WHEN state = 'waiting_budget' THEN 1 ELSE 0 END), 0) AS waiting_budget_jobs,
+                min(CASE WHEN state = 'waiting_budget' THEN resume_at END) AS next_resume_at
+            FROM research_job
+            WHERE state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+            """
+        ).fetchone()
+        if row is None:
+            raise RuntimeStateError("无法读取 companion 任务活动状态。")
+        gate = self._service_connection.execute(
+            "SELECT active_operation_id FROM platform_gate WHERE singleton_id = 1"
+        ).fetchone()
+        resume_value = row["next_resume_at"]
+        next_resume_at = None if resume_value is None else _parse_runtime_utc(str(resume_value))
+        return RuntimeActivitySnapshot(
+            nonterminal_jobs=int(row["nonterminal_jobs"]),
+            waiting_budget_jobs=int(row["waiting_budget_jobs"]),
+            next_resume_at=next_resume_at,
+            platform_operation_active=gate is not None and gate["active_operation_id"] is not None,
+        )
+
+    async def release_idle_platform(self) -> None:
+        """在 runtime 保持可恢复的前提下临时关闭空闲页面资源。"""
+        async with self._lifecycle_lock:
+            if self._closed or self._stop_event.is_set():
+                return
+            release = getattr(self._platform, "release_idle_page", None)
+            if callable(release):
+                await cast(Callable[[], Awaitable[None]], release)()
 
     async def stop(self) -> None:
         """幂等停止 worker，等待页面清理后依次关闭两个数据库连接。"""
@@ -446,3 +496,13 @@ def _create_sessions(
         else:
             login_session = create_chrome_login_session(config, SafetyRepository(service_connection))
     return login_session, page_session
+
+
+def _parse_runtime_utc(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise RuntimeStateError("任务预算恢复时间格式无效。") from None
+    if parsed.tzinfo is None:
+        raise RuntimeStateError("任务预算恢复时间缺少时区。")
+    return parsed.astimezone(UTC)

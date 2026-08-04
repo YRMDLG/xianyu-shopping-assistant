@@ -112,6 +112,7 @@ class RuntimePaths:
     images_dir: Path
     database_path: Path
     encrypted_session_path: Path
+    companion_auth_path: Path
     log_file: Path
     lifecycle_lock_path: Path
 
@@ -135,6 +136,7 @@ class RuntimePaths:
             images_dir=images_dir,
             database_path=data_dir / "research.sqlite3",
             encrypted_session_path=data_dir / "storage-state.dpapi",
+            companion_auth_path=data_dir / "companion-auth.dpapi",
             log_file=logs_dir / "assistant.log",
             lifecycle_lock_path=base / f"{APP_DIRECTORY_NAME}.lifecycle.lock",
         )

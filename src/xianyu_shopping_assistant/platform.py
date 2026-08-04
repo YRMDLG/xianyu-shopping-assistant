@@ -672,6 +672,14 @@ class GoofishPagePlatform:
         if callable(close):
             await cast(Callable[[], Awaitable[None]], close)()
 
+    async def release_idle_page(self) -> None:
+        """在预算等待期间释放页面会话，并丢弃只属于旧页面的连续性缓存。"""
+        async with self._operation_lock:
+            self._clear_search_context()
+            release = getattr(self._page_session, "release_idle_page", None)
+            if callable(release):
+                await cast(Callable[[], Awaitable[None]], release)()
+
     def _clear_search_context(self) -> None:
         self._search_keyword = None
         self._search_page_number = 0

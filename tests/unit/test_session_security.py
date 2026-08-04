@@ -1115,6 +1115,27 @@ async def test_authenticated_page_session_reuses_page_for_unchanged_encrypted_st
 
 
 @pytest.mark.asyncio
+async def test_authenticated_page_session_release_idle_page_reopens_on_next_operation(
+    tmp_path: Path,
+) -> None:
+    _, backend, session = _create_authenticated_page_session(tmp_path)
+
+    await session.run_authenticated(lambda _page: asyncio.sleep(0))
+    first_context = backend.contexts[0]
+    await session.release_idle_page()
+
+    assert first_context.closed is True
+    assert backend.force_close_calls == 0
+
+    await session.run_authenticated(lambda _page: asyncio.sleep(0))
+    assert len(backend.contexts) == 2
+    assert backend.contexts[1].closed is False
+
+    await session.aclose()
+    assert backend.contexts[1].closed is True
+
+
+@pytest.mark.asyncio
 async def test_authenticated_page_session_rebuilds_for_state_change_or_closed_page(
     tmp_path: Path,
 ) -> None:

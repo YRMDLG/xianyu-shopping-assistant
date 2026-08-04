@@ -43,6 +43,7 @@ def test_runtime_paths_are_fixed_under_local_app_data(tmp_path: Path) -> None:
     assert config.paths.root == expected_root
     assert config.paths.database_path == expected_root / "data" / "research.sqlite3"
     assert config.paths.encrypted_session_path == expected_root / "data" / "storage-state.dpapi"
+    assert config.paths.companion_auth_path == expected_root / "data" / "companion-auth.dpapi"
     assert config.paths.log_file == expected_root / "logs" / "assistant.log"
     assert config.paths.lifecycle_lock_path == tmp_path / "XianyuShoppingAssistant.lifecycle.lock"
     for path in (
@@ -52,6 +53,7 @@ def test_runtime_paths_are_fixed_under_local_app_data(tmp_path: Path) -> None:
         config.paths.images_dir,
         config.paths.database_path,
         config.paths.encrypted_session_path,
+        config.paths.companion_auth_path,
         config.paths.log_file,
     ):
         assert path.is_relative_to(expected_root)

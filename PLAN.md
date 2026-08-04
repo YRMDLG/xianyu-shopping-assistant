@@ -216,19 +216,19 @@
 | 完成时间 | 2026-08-05 06:47:22 |
 | 备注 | 重试 1：固定验收发现脱敏提示断言过宽，且主动关闭监听句柄返回的断管码被误归类为协议拒绝；已改为只禁止真实异常内容，并在服务端已关闭时统一返回 closed。重试 2：补充 Ruff 门发现 3 处预期忽略关闭/取消异常的 SIM105，改用 contextlib.suppress，并显式初始化认证请求载荷。重试 3：严格 Pyright 发现动态 Win32 返回值未在适配层立即收窄；已显式 cast 读写/连接/overlapped 结果，并将必抛错误函数标记为 NoReturn。最终固定验收 12 passed；生命周期与真实 stdio 回归 6 passed；全仓严格 Pyright 0 errors；Ruff、格式、依赖锁及敏感文件检查通过。 |
 
-### Action 3.2: 实现单实例 Companion 进程 [⭕]
+### Action 3.2: 实现单实例 Companion 进程 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.1 |
 | 描述 | companion 独占平台 worker 和 Chrome，按需启动、预算到期恢复并在无任务空闲 10 分钟后退出 |
 | 涉及文件 | `src/xianyu_shopping_assistant/companion.py` `src/xianyu_shopping_assistant/runtime.py` `tests/integration/test_companion.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\integration\test_companion.py -k "singleton or resume or idle"` |
 | 验证预期 | 无双 worker/双 Chrome，MCP 客户端退出不停止任务，等待预算期间关闭页面会话 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 3/10 |
+| 完成时间 | 2026-08-05 07:09:36 |
+| 备注 | 重试 1：Action 级回归发现既有 IPC 安全测试仍使用 Action 3.1 的私有 DACL helper；公开该能力供 mutex 复用时保留内部兼容转发，避免无关测试/API 断裂。重试 2：Ruff 发现 companion 模块残留未使用的 `cast` 导入，已删除。重试 3：严格 Pyright 要求兼容 helper 也必须被生产路径引用；Named Pipe 保持调用旧 helper，mutex 调用公开 helper。最终固定验收 4 passed；相关 runtime/session/IPC 回归 138 passed；严格 Pyright 0 errors；变更范围 Ruff、格式与敏感文件检查通过。扩展全仓 Ruff 另发现既有 `tests/contract/test_v02_compatibility.py` 两处 SIM300，未归因于本 Action，留待 Phase 5 全量质量门收敛。 |
 
 ### Action 3.3: 将 MCP stdio 改为 Companion 代理 [⭕]
 

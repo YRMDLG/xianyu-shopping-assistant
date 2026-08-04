@@ -981,6 +981,13 @@ class AuthenticatedPageSession:
             self._closed = True
             self._poisoned = False
 
+    async def release_idle_page(self) -> None:
+        """临时释放空闲页面与浏览器，后续授权操作仍可按登录态重建。"""
+        async with self._operation_lock:
+            if self._closed:
+                return
+            await self._close_page_protected()
+
     async def _close_page(self, *, clear_on_success: bool = True) -> None:
         context = self._page_context
         if context is not None:

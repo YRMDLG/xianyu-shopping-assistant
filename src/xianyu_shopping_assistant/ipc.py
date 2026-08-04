@@ -566,14 +566,19 @@ def _current_user_sid_string() -> str:
     return sid_string
 
 
+def current_user_namespace_digest() -> str:
+    """返回当前用户 SID 的不可逆固定摘要，供本地内核对象命名。"""
+    return hashlib.sha256(_current_user_sid_string().encode("ascii")).hexdigest()[:24]
+
+
 def _pipe_value_for_current_user(instance: str) -> str:
     if _PIPE_INSTANCE_PATTERN.fullmatch(instance) is None:
         raise ValueError("Named Pipe 实例名不符合固定格式。")
-    sid_digest = hashlib.sha256(_current_user_sid_string().encode("ascii")).hexdigest()[:24]
-    return rf"\\.\pipe\{APP_DIRECTORY_NAME}-{sid_digest}-{instance}"
+    return rf"\\.\pipe\{APP_DIRECTORY_NAME}-{current_user_namespace_digest()}-{instance}"
 
 
-def _current_user_security_attributes() -> object:
+def current_user_security_attributes() -> object:
+    """建立只允许当前 Windows 用户访问且不继承的安全属性。"""
     modules = _windows_modules()
     sid_string = _current_user_sid_string()
     descriptor = modules.win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
@@ -584,6 +589,11 @@ def _current_user_security_attributes() -> object:
     attributes.SECURITY_DESCRIPTOR = descriptor
     attributes.bInheritHandle = False
     return attributes
+
+
+def _current_user_security_attributes() -> object:
+    """保留 Action 3.1 内部调用兼容性。"""
+    return current_user_security_attributes()
 
 
 def _create_server_pipe(address: PipeAddress) -> object:
