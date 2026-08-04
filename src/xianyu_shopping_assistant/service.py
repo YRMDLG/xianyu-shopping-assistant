@@ -18,7 +18,19 @@ from typing import Annotated, Final, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
 from PIL import Image, UnidentifiedImageError
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from xianyu_shopping_assistant.analysis import (
     FRONTIER_CANDIDATE_LIMIT,
@@ -35,6 +47,19 @@ from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM
 from xianyu_shopping_assistant.enrichment import CandidateScanIncompleteError, EnrichmentError
 from xianyu_shopping_assistant.export import DatasetExporter, ExportError, ExportFormat
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, ErrorEnvelope, TaskState, ToolError
+from xianyu_shopping_assistant.purchase import (
+    ComponentType,
+    ConstraintOperator,
+    ConstraintValue,
+    DeviceProfile,
+    HardwareAttribute,
+    HardwareConstraint,
+    HardwarePreference,
+    PreferenceStrength,
+    PurchaseGoal,
+    PurchaseOptionKind,
+    PurchaseOptionStatus,
+)
 from xianyu_shopping_assistant.registry import (
     MAX_TOOL_ATTACHMENT_BYTES,
     BinaryAttachment,
@@ -46,9 +71,15 @@ from xianyu_shopping_assistant.repository import (
     CandidateRecord,
     CandidateScanRecord,
     CandidateSnapshotChangedError,
+    DeviceProfileRecord,
     JobRecord,
+    Page,
+    PurchaseGoalRecord,
+    PurchaseOptionRecord,
     QueryCheckpoint,
+    QueryProbeRecord,
     RepositoryError,
+    ResearchDraftRecord,
     ResearchRepository,
     ResearchRequest,
     SelectionProfileRecord,
@@ -133,7 +164,11 @@ _DOMAIN_ERROR_MESSAGES: Final = {
     "risk_paused": "平台风险已持久暂停；请运行 doctor 并人工确认，不能自动重试。",
     "invalid_research_request": "研究条件不符合本地只读规则。",
     "research_start_failed": "研究任务无法安全创建或复用。",
+    "device_profile_failed": "设备档案无法安全保存或读取。",
+    "preview_unavailable": "关键词预览采集器尚未连接，请稍后重试。",
+    "preview_failed": "关键词预览无法安全完成。",
     "jobs_page_invalid": "研究任务分页参数或游标无效。",
+    "purchase_options_unavailable": "购买方案无法从当前本地快照安全读取。",
     "candidate_page_invalid": "候选分页参数、游标或本地快照无效。",
     "candidate_scan_incomplete": "完整候选扫描尚未形成可验证闭包。",
     "candidate_details_unavailable": "候选详情无法从当前本地分析快照安全读取。",
@@ -204,6 +239,17 @@ type AvailabilityStatusValue = Literal["available", "unavailable", "unknown"]
 type AnalysisScopeValue = Literal["final", "provisional"]
 type PublicMetric = str | int | float | bool
 type PriceInput = Annotated[int | float, Field(ge=0)]
+type HardwareScalarInput = StrictStr | StrictInt | StrictFloat | StrictBool
+type ComponentTypeValue = Literal["memory", "storage", "network_card"]
+type ConstraintOperatorValue = Literal["equals", "in", "not_in", "greater_or_equal", "less_or_equal"]
+type PreferenceStrengthValue = Literal["strong", "normal", "weak"]
+type PurchaseOptionKindValue = Literal[
+    "explicit_bundle",
+    "same_listing_quantity",
+    "same_seller_multiple",
+    "cross_seller_match",
+]
+type PurchaseOptionStatusValue = Literal["complete", "conditional", "rejected"]
 
 
 def _empty_task_states() -> list[TaskStateValue]:
@@ -211,6 +257,18 @@ def _empty_task_states() -> list[TaskStateValue]:
 
 
 def _empty_credit_levels() -> list[PublicCreditLevelValue]:
+    return []
+
+
+def _default_purchase_option_kinds() -> list[PurchaseOptionKindValue]:
+    return [kind.value for kind in PurchaseOptionKind]
+
+
+def _default_purchase_option_statuses() -> list[PurchaseOptionStatusValue]:
+    return [PurchaseOptionStatus.COMPLETE.value, PurchaseOptionStatus.CONDITIONAL.value]
+
+
+def _empty_hardware_preferences() -> list[HardwarePreferenceInput]:
     return []
 
 
@@ -235,6 +293,12 @@ class EnrichmentSubmitter(Protocol):
         retry_failed: bool = False,
         confirm_retry: bool = False,
     ) -> JobRecord: ...
+
+
+class PreviewResearchSubmitter(Protocol):
+    """关键词预览采集端口；服务层不直接持有浏览器或 worker fence。"""
+
+    async def run_query_probe(self, draft_id: str, keyword: str) -> QueryProbeRecord: ...
 
 
 class _RequestModel(BaseModel):
@@ -308,6 +372,156 @@ class SelectionProfileInput(_RequestModel):
         return self
 
 
+class HardwareAttributeInput(_RequestModel):
+    key: str = Field(min_length=1, max_length=80)
+    value: HardwareScalarInput
+    unit: str | None = Field(default=None, min_length=1, max_length=20)
+
+
+class HardwareConstraintInput(_RequestModel):
+    key: str = Field(min_length=1, max_length=80)
+    operator: ConstraintOperatorValue
+    value: HardwareScalarInput | list[HardwareScalarInput]
+    unit: str | None = Field(default=None, min_length=1, max_length=20)
+
+    @field_validator("value")
+    @classmethod
+    def require_non_empty_constraint_values(
+        cls,
+        value: HardwareScalarInput | list[HardwareScalarInput],
+    ) -> HardwareScalarInput | list[HardwareScalarInput]:
+        if isinstance(value, list) and (not value or len(value) > 40):
+            raise ValueError("硬条件值数组必须包含 1 至 40 项")
+        return value
+
+
+class HardwarePreferenceInput(_RequestModel):
+    key: str = Field(min_length=1, max_length=80)
+    desired_value: HardwareScalarInput | list[HardwareScalarInput]
+    strength: PreferenceStrengthValue = "normal"
+    max_premium: PriceInput | None = None
+
+    @field_validator("desired_value")
+    @classmethod
+    def require_non_empty_preference_values(
+        cls,
+        value: HardwareScalarInput | list[HardwareScalarInput],
+    ) -> HardwareScalarInput | list[HardwareScalarInput]:
+        if isinstance(value, list) and (not value or len(value) > 40):
+            raise ValueError("偏好值数组必须包含 1 至 40 项")
+        return value
+
+
+class DeviceProfileInput(_RequestModel):
+    confirm: Literal[True]
+    profile_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    display_name: str = Field(min_length=1, max_length=160)
+    device_model: str = Field(min_length=1, max_length=160)
+    component_type: ComponentTypeValue
+    attributes: list[HardwareAttributeInput] = Field(min_length=1, max_length=40)
+
+    @field_validator("attributes")
+    @classmethod
+    def require_unique_attribute_keys(cls, values: list[HardwareAttributeInput]) -> list[HardwareAttributeInput]:
+        if len({value.key for value in values}) != len(values):
+            raise ValueError("设备档案属性不能重复")
+        return values
+
+
+class ListDeviceProfilesRequest(_RequestModel):
+    component_type: ComponentTypeValue | None = None
+    limit: int = Field(default=50, ge=1, le=100)
+
+
+class PurchaseGoalInput(_RequestModel):
+    component_type: ComponentTypeValue
+    target_quantity: int = Field(ge=1, le=8)
+    total_budget_min: PriceInput | None = None
+    total_budget_max: PriceInput | None = None
+    hard_constraints: list[HardwareConstraintInput] = Field(min_length=1, max_length=40)
+    preferences: list[HardwarePreferenceInput] = Field(default_factory=_empty_hardware_preferences, max_length=30)
+    allowed_option_kinds: list[PurchaseOptionKindValue] = Field(
+        default_factory=_default_purchase_option_kinds,
+        min_length=1,
+        max_length=4,
+    )
+
+    @field_validator("hard_constraints")
+    @classmethod
+    def require_unique_constraints(cls, values: list[HardwareConstraintInput]) -> list[HardwareConstraintInput]:
+        identities = {(value.key, value.operator) for value in values}
+        if len(identities) != len(values):
+            raise ValueError("同一属性和运算符的硬条件不能重复")
+        return values
+
+    @field_validator("preferences")
+    @classmethod
+    def require_unique_preferences(cls, values: list[HardwarePreferenceInput]) -> list[HardwarePreferenceInput]:
+        if len({value.key for value in values}) != len(values):
+            raise ValueError("同一属性不能设置多个偏好")
+        return values
+
+    @field_validator("allowed_option_kinds")
+    @classmethod
+    def require_unique_option_kinds(cls, values: list[PurchaseOptionKindValue]) -> list[PurchaseOptionKindValue]:
+        if len(set(values)) != len(values):
+            raise ValueError("购买方案类型不能重复")
+        return values
+
+    @model_validator(mode="after")
+    def require_ordered_budget(self) -> PurchaseGoalInput:
+        if (
+            self.total_budget_min is not None
+            and self.total_budget_max is not None
+            and Decimal(str(self.total_budget_max)) < Decimal(str(self.total_budget_min))
+        ):
+            raise ValueError("最高总预算不能小于最低总预算")
+        return self
+
+
+class PreviewResearchRequest(_RequestModel):
+    draft_id: str | None = Field(default=None, pattern=_JOB_ID_PATTERN)
+    request_text: str | None = Field(default=None, min_length=1, max_length=2000)
+    keyword: str = Field(min_length=1, max_length=120, pattern=r"\S")
+    explicit_keyword: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"\S")
+    device_profile_id: str | None = Field(
+        default=None,
+        pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$",
+    )
+    purchase_goal: PurchaseGoalInput | None = None
+
+    @model_validator(mode="after")
+    def require_create_or_continue_shape(self) -> PreviewResearchRequest:
+        if self.draft_id is None:
+            if self.request_text is None or self.purchase_goal is None:
+                raise ValueError("新研究草稿必须包含自然语言需求和购买目标")
+            if self.explicit_keyword is not None and self.explicit_keyword != self.keyword:
+                raise ValueError("用户明确关键词必须作为第一次预览关键词")
+        elif any(
+            value is not None
+            for value in (self.request_text, self.explicit_keyword, self.device_profile_id, self.purchase_goal)
+        ):
+            raise ValueError("继续研究草稿时只能提交 draft_id 和新关键词")
+        return self
+
+
+class ListPurchaseOptionsRequest(JobRequest):
+    cursor: str | None = Field(default=None, min_length=1, max_length=512, pattern=_CURSOR_PATTERN)
+    limit: int = Field(default=20, ge=1, le=20)
+    statuses: list[PurchaseOptionStatusValue] = Field(
+        default_factory=_default_purchase_option_statuses,
+        min_length=1,
+        max_length=3,
+    )
+
+    @field_validator("statuses")
+    @classmethod
+    def require_unique_statuses(cls, values: list[PurchaseOptionStatusValue]) -> list[PurchaseOptionStatusValue]:
+        if len(set(values)) != len(values):
+            raise ValueError("购买方案状态不能重复")
+        return values
+
+
 class StartResearchRequest(_RequestModel):
     original_keyword: str = Field(min_length=1, max_length=120)
     alias_keyword: str | None = Field(default=None, min_length=1, max_length=120, pattern=r"\S")
@@ -328,6 +542,8 @@ class StartResearchRequest(_RequestModel):
         max_length=30,
     )
     selection_profile: SelectionProfileInput | None = None
+    draft_id: str | None = Field(default=None, pattern=_JOB_ID_PATTERN)
+    purchase_goal: PurchaseGoalInput | None = None
 
     @field_validator("condition_terms", "include_terms", "exclude_terms")
     @classmethod
@@ -344,6 +560,8 @@ class StartResearchRequest(_RequestModel):
             and Decimal(str(self.max_price)) < Decimal(str(self.min_price))
         ):
             raise ValueError("最高价格不能小于最低价格")
+        if (self.draft_id is None) != (self.purchase_goal is None):
+            raise ValueError("v0.2 正式任务必须同时提供 draft_id 和 purchase_goal")
         return self
 
 
@@ -542,6 +760,135 @@ class ResearchRequestOutput(_OutputModel):
     exclude_terms: list[Annotated[str, Field(min_length=1, max_length=40)]] = Field(max_length=30)
 
 
+class HardwareAttributeOutput(_OutputModel):
+    key: str = Field(min_length=1, max_length=80)
+    value: JsonValue
+    unit: str | None = Field(default=None, max_length=20)
+
+
+class DeviceProfileOutput(_OutputModel):
+    profile_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    revision: int = Field(ge=1)
+    profile_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    display_name: str = Field(min_length=1, max_length=160)
+    device_model: str = Field(min_length=1, max_length=160)
+    component_type: ComponentTypeValue
+    attributes: list[HardwareAttributeOutput] = Field(min_length=1, max_length=40)
+    created_at: datetime
+    updated_at: datetime
+
+
+class DeviceProfilePageOutput(_OutputModel):
+    items: list[DeviceProfileOutput] = Field(max_length=100)
+    total: int = Field(ge=0)
+    truncated: bool
+
+
+class HardwareConstraintOutput(_OutputModel):
+    key: str = Field(min_length=1, max_length=80)
+    operator: ConstraintOperatorValue
+    value: JsonValue
+    unit: str | None = Field(default=None, max_length=20)
+
+
+class HardwarePreferenceOutput(_OutputModel):
+    key: str = Field(min_length=1, max_length=80)
+    desired_value: JsonValue
+    strength: PreferenceStrengthValue
+    max_premium: float | int | None = Field(default=None, ge=0)
+
+
+class PurchaseGoalDefinitionOutput(_OutputModel):
+    component_type: ComponentTypeValue
+    target_quantity: int = Field(ge=1, le=8)
+    total_budget_min: float | int | None = Field(default=None, ge=0)
+    total_budget_max: float | int | None = Field(default=None, ge=0)
+    hard_constraints: list[HardwareConstraintOutput] = Field(min_length=1, max_length=40)
+    preferences: list[HardwarePreferenceOutput] = Field(max_length=30)
+    allowed_option_kinds: list[PurchaseOptionKindValue] = Field(min_length=1, max_length=4)
+
+
+class PurchaseGoalOutput(_OutputModel):
+    goal_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source: Literal["explicit", "draft"]
+    device_profile_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    created_at: datetime
+    updated_at: datetime
+    goal: PurchaseGoalDefinitionOutput
+
+
+class QueryProbeOutput(_OutputModel):
+    probe_id: int = Field(ge=1)
+    attempt_number: int = Field(ge=1, le=3)
+    keyword: str = Field(min_length=1, max_length=120)
+    status: Literal[
+        "pending",
+        "collecting",
+        "accepted",
+        "rejected",
+        "partial",
+        "paused_login",
+        "paused_risk",
+        "failed",
+    ]
+    raw_items: int = Field(ge=0)
+    strong_matches: int = Field(ge=0)
+    uncertain_items: int = Field(ge=0)
+    conflict_items: int = Field(ge=0)
+    decision_reason: str | None = Field(default=None, max_length=160)
+    source: Literal["network_response", "dom_fallback"] | None = None
+    started_at: datetime | None = None
+    fetched_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class ResearchCalibrationOutput(_OutputModel):
+    draft_id: str = Field(pattern=_JOB_ID_PATTERN)
+    state: Literal["draft", "calibrating", "ready", "needs_user_input", "started", "expired"]
+    request_text: str = Field(min_length=1, max_length=2000)
+    explicit_keyword: str | None = Field(default=None, min_length=1, max_length=120)
+    attempt_count: int = Field(ge=0, le=3)
+    accepted_count: int = Field(ge=0, le=2)
+    remaining_attempts: int = Field(ge=0, le=3)
+    remaining_keyword_slots: int = Field(ge=0, le=2)
+    probes: list[QueryProbeOutput] = Field(max_length=3)
+    created_at: datetime
+    updated_at: datetime
+    expires_at: datetime
+    job_id: str | None = Field(default=None, pattern=_JOB_ID_PATTERN)
+
+
+class PreviewResearchOutput(_OutputModel):
+    calibration: ResearchCalibrationOutput
+    current_probe: QueryProbeOutput
+    purchase_goal: PurchaseGoalDefinitionOutput
+    device_profile_id: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+class CompanionStatusOutput(_OutputModel):
+    mode: Literal["embedded", "companion"]
+    state: Literal["running", "starting", "unavailable", "stopping"]
+    connected: bool
+
+
+class PurchaseOptionProgressOutput(_OutputModel):
+    analysis_revision: int = Field(ge=0)
+    total: int = Field(ge=0)
+    complete: int = Field(ge=0)
+    conditional: int = Field(ge=0)
+    rejected: int = Field(ge=0)
+    ready: bool
+
+
+class V02ResearchProgressOutput(_OutputModel):
+    workflow_version: Literal[2]
+    purchase_goal: PurchaseGoalOutput
+    calibration: ResearchCalibrationOutput | None = None
+    companion: CompanionStatusOutput
+    next_effective_check_at: datetime | None = None
+    purchase_options: PurchaseOptionProgressOutput
+
+
 class SelectionProfileDefinitionOutput(_OutputModel):
     min_price: float | int | None = Field(default=None, ge=0)
     max_price: float | int | None = Field(default=None, ge=0)
@@ -655,6 +1002,7 @@ class ResearchProgressOutput(_OutputModel):
     candidate_scan: CandidateScanProofOutput | None = None
     first_page_snapshot: FirstPageSnapshotOutput
     provisional_preview: ProvisionalPreviewOutput
+    v02: V02ResearchProgressOutput | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ResearchJobPageOutput(_OutputModel):
@@ -852,6 +1200,96 @@ class PriceStatisticsOutput(_OutputModel):
     low_outlier_threshold: float | None
 
 
+class PriceBasisOutput(_OutputModel):
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    offer_kind: Literal[
+        "explicit_bundle",
+        "single_unit",
+        "multi_quantity",
+        "variant_starting_price",
+        "random_fulfillment",
+        "unknown",
+    ]
+    included_quantity_min: int | None = Field(default=None, ge=1, le=100)
+    included_quantity_max: int | None = Field(default=None, ge=1, le=100)
+    available_quantity: int | None = Field(default=None, ge=0, le=10_000)
+    unit_price: float | int | None = Field(default=None, ge=0)
+    shipping: float | int | None = Field(default=None, ge=0)
+    add_on: float | int | None = Field(default=None, ge=0)
+    total_price_min: float | int | None = Field(default=None, ge=0)
+    total_price_max: float | int | None = Field(default=None, ge=0)
+    price_confidence: Literal["explicit", "derived", "uncertain"]
+    seller_id: str | None = Field(default=None, max_length=160)
+    part_number: str | None = Field(default=None, max_length=160)
+    evidence: list[str] = Field(max_length=20)
+
+
+class QuantityEvidenceOutput(_OutputModel):
+    option_id: str = Field(min_length=32, max_length=32)
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    purchase_quantity: int = Field(ge=1, le=8)
+    included_quantity_min: int | None = Field(default=None, ge=1, le=100)
+    included_quantity_max: int | None = Field(default=None, ge=1, le=100)
+    available_quantity: int | None = Field(default=None, ge=0, le=10_000)
+    contribution_min: int | None = Field(default=None, ge=1, le=800)
+    contribution_max: int | None = Field(default=None, ge=1, le=800)
+
+
+class CompatibilityMatrixEntryOutput(_OutputModel):
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    attribute_key: str = Field(min_length=1, max_length=80)
+    value: JsonValue
+    source: Literal["list", "detail", "seller", "image", "user"]
+    confidence: Literal["explicit", "inferred", "unknown"]
+    conflict: bool
+    evidence_text: str = Field(min_length=1, max_length=500)
+    collected_at: datetime
+
+
+class PurchaseOptionItemOutput(_OutputModel):
+    candidate_id: str = Field(pattern=_CANDIDATE_ID_PATTERN)
+    quantity: int = Field(ge=1, le=8)
+
+
+class PurchaseOptionOutput(_OutputModel):
+    option_id: str = Field(min_length=32, max_length=32)
+    rank_position: int | None = Field(default=None, ge=1)
+    option_kind: PurchaseOptionKindValue
+    status: PurchaseOptionStatusValue
+    items: list[PurchaseOptionItemOutput] = Field(min_length=1, max_length=8)
+    target_quantity: int = Field(ge=1, le=8)
+    total_price_min: float | int | None = Field(default=None, ge=0)
+    total_price_max: float | int | None = Field(default=None, ge=0)
+    compatibility_status: Literal["pass", "unknown", "fail"]
+    pairing_confidence: Literal["exact", "likely", "unknown"]
+    score: float | None = None
+    analysis_revision: int = Field(ge=0)
+    evidence: list[str] = Field(max_length=50)
+
+
+class PurchaseOptionPageOutput(_OutputModel):
+    job_id: str = Field(pattern=_JOB_ID_PATTERN)
+    snapshot_revision: int = Field(ge=0)
+    items: list[PurchaseOptionOutput] = Field(max_length=20)
+    price_basis: list[PriceBasisOutput] = Field(max_length=160)
+    quantity_evidence: list[QuantityEvidenceOutput] = Field(max_length=160)
+    compatibility_matrix: list[CompatibilityMatrixEntryOutput] = Field(max_length=6400)
+    next_cursor: str | None = None
+    has_more: bool
+    total: int = Field(ge=0)
+
+
+class V02ResearchReportOutput(_OutputModel):
+    purchase_goal: PurchaseGoalOutput
+    calibration: ResearchCalibrationOutput | None = None
+    option_progress: PurchaseOptionProgressOutput
+    price_basis: list[PriceBasisOutput] = Field(max_length=160)
+    quantity_evidence: list[QuantityEvidenceOutput] = Field(max_length=160)
+    compatibility_matrix: list[CompatibilityMatrixEntryOutput] = Field(max_length=6400)
+    purchase_options: list[PurchaseOptionOutput] = Field(max_length=20)
+    purchase_options_truncated: bool
+
+
 class ResearchReportOutput(_OutputModel):
     job_id: str = Field(pattern=_JOB_ID_PATTERN)
     state: TaskStateValue
@@ -874,6 +1312,7 @@ class ResearchReportOutput(_OutputModel):
     price_statistics: PriceStatisticsOutput
     top_candidates: list[CandidateSummaryOutput] = Field(max_length=20)
     warnings: list[str]
+    v02: V02ResearchReportOutput | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ExportOutput(_OutputModel):
@@ -901,6 +1340,7 @@ class AssistantService:
         exports_dir: Path,
         images_dir: Path,
         enrichment_submitter: EnrichmentSubmitter | None = None,
+        preview_submitter: PreviewResearchSubmitter | None = None,
         progress_poll_interval_seconds: float = 1.0,
     ) -> None:
         if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
@@ -912,6 +1352,7 @@ class AssistantService:
         self._analyzer = ResearchAnalyzer(connection)
         self._exporter = DatasetExporter(connection, exports_dir)
         self._enrichment_submitter = enrichment_submitter
+        self._preview_submitter = preview_submitter
         self._configured_images_root = images_dir
         self._images_root = _validate_images_root(images_dir)
         if not 0 < progress_poll_interval_seconds <= 60:
@@ -1016,6 +1457,74 @@ class AssistantService:
             )
         )
 
+    async def _handle_upsert_device_profile(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(DeviceProfileInput, arguments, "xianyu_upsert_device_profile")
+        async with self._operation_lock:
+            try:
+                record = self._jobs.upsert_device_profile(_device_profile_from_input(request))
+                return _model_payload(_device_profile_output(record))
+            except (RepositoryError, TypeError, ValueError) as error:
+                raise _domain_error("device_profile_failed", error, retryable=False) from None
+
+    async def _handle_list_device_profiles(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ListDeviceProfilesRequest, arguments, "xianyu_list_device_profiles")
+        async with self._operation_lock:
+            try:
+                records = self._jobs.list_device_profiles(
+                    component_type=(None if request.component_type is None else ComponentType(request.component_type))
+                )
+                visible = records[: request.limit]
+                return _model_payload(
+                    DeviceProfilePageOutput(
+                        items=[_device_profile_output(record) for record in visible],
+                        total=len(records),
+                        truncated=len(visible) < len(records),
+                    )
+                )
+            except (RepositoryError, TypeError, ValueError) as error:
+                raise _domain_error("device_profile_failed", error, retryable=False) from None
+
+    async def _handle_preview_research(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(PreviewResearchRequest, arguments, "xianyu_preview_research")
+        if self._preview_submitter is None:
+            raise _tool_error(
+                "preview_unavailable",
+                _DOMAIN_ERROR_MESSAGES["preview_unavailable"],
+                retryable=True,
+                details={},
+            )
+        async with self._operation_lock:
+            try:
+                if request.draft_id is None:
+                    if request.request_text is None or request.purchase_goal is None:
+                        raise RepositoryError("新研究草稿缺少自然语言需求或购买目标。")
+                    draft = self._jobs.create_research_draft(
+                        request.request_text,
+                        _purchase_goal_from_input(request.purchase_goal),
+                        explicit_keyword=request.explicit_keyword,
+                        device_profile_id=request.device_profile_id,
+                    )
+                else:
+                    draft = self._jobs.get_research_draft(request.draft_id)
+                    if draft is None:
+                        raise RepositoryError("研究草稿不存在。")
+                probe = await self._preview_submitter.run_query_probe(draft.draft_id, request.keyword)
+                current = self._jobs.get_research_draft(draft.draft_id)
+                if current is None:
+                    raise RepositoryError("关键词预览完成后研究草稿不存在。")
+                return _model_payload(
+                    PreviewResearchOutput(
+                        calibration=self._research_calibration(current),
+                        current_probe=_query_probe_output(probe),
+                        purchase_goal=_purchase_goal_definition_output(current.purchase_goal),
+                        device_profile_id=current.device_profile_id,
+                    )
+                )
+            except RiskPausedError as error:
+                raise _domain_error("risk_paused", error, retryable=False) from None
+            except (RepositoryError, SafetyError, SessionError, TypeError, ValueError) as error:
+                raise _domain_error("preview_failed", error, retryable=False) from None
+
     async def _handle_start_research(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(StartResearchRequest, arguments, "xianyu_start_research")
         try:
@@ -1044,14 +1553,25 @@ class AssistantService:
                     gift_terms=tuple(request.selection_profile.gift_terms),
                 )
             )
+            purchase_goal = None if request.purchase_goal is None else _purchase_goal_from_input(request.purchase_goal)
         except (RepositoryError, TypeError, ValueError) as error:
             raise _domain_error("invalid_research_request", error, retryable=False) from None
         async with self._operation_lock:
             try:
-                created = self._jobs.create_or_reuse_job(
-                    research_request,
-                    selection_profile=selection_profile,
-                )
+                if request.draft_id is None:
+                    created = self._jobs.create_or_reuse_job(
+                        research_request,
+                        selection_profile=selection_profile,
+                    )
+                else:
+                    if purchase_goal is None:
+                        raise RepositoryError("v0.2 正式任务缺少购买目标。")
+                    created = self._jobs.create_or_reuse_purchase_job(
+                        research_request,
+                        purchase_goal,
+                        draft_id=request.draft_id,
+                        selection_profile=selection_profile,
+                    )
                 current = self._ensure_terminal_analysis_current(created.job)
                 _, progress = self._progress_snapshot(current.job_id)
                 return _model_payload(progress)
@@ -1102,6 +1622,39 @@ class AssistantService:
                     return _model_payload(output)
             except RepositoryError as error:
                 raise _domain_error("jobs_page_invalid", error, retryable=False) from None
+
+    async def _handle_list_purchase_options(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        request = _parse_request(ListPurchaseOptionsRequest, arguments, "xianyu_list_purchase_options")
+        async with self._operation_lock:
+            try:
+                with _read_snapshot(self._connection):
+                    job = self._require_job(request.job_id)
+                    page = self._jobs.list_purchase_options(
+                        request.job_id,
+                        cursor=request.cursor,
+                        limit=request.limit,
+                        statuses=tuple(PurchaseOptionStatus(status) for status in request.statuses),
+                    )
+                    output = self._purchase_option_page(job, page)
+                    snapshot_revision = job.revision
+                current = self._jobs.get_job(request.job_id)
+                if current is None or current.revision != snapshot_revision:
+                    raise _tool_error(
+                        "purchase_options_snapshot_changed",
+                        "购买方案在读取期间发生变化，请从第一页重新读取。",
+                        retryable=True,
+                        details={"job_id": request.job_id},
+                    )
+                return _model_payload(output)
+            except CandidateSnapshotChangedError:
+                raise _tool_error(
+                    "purchase_options_snapshot_changed",
+                    "购买方案数据已变化，请从第一页重新读取。",
+                    retryable=True,
+                    details={"job_id": request.job_id},
+                ) from None
+            except (RepositoryError, ValidationError) as error:
+                raise _domain_error("purchase_options_unavailable", error, retryable=False) from None
 
     async def _handle_list_candidates(self, arguments: Mapping[str, JsonValue]) -> Mapping[str, object]:
         request = _parse_request(ListCandidatesRequest, arguments, "xianyu_list_candidates")
@@ -1502,6 +2055,7 @@ class AssistantService:
             candidate_scan=_optional_candidate_scan_output(self._jobs.get_candidate_scan(job.job_id)),
             first_page_snapshot=self._first_page_snapshot(job),
             provisional_preview=self._provisional_preview(job),
+            v02=self._v02_progress(job),
         )
 
     def _research_request(self, job: JobRecord) -> ResearchRequestOutput:
@@ -1523,6 +2077,70 @@ class AssistantService:
         if record is None:
             raise RepositoryError("研究任务缺少独立筛选档案。")
         return _selection_profile_output(record)
+
+    def _research_calibration(self, draft: ResearchDraftRecord) -> ResearchCalibrationOutput:
+        probes = self._jobs.list_query_probes(draft.draft_id)
+        return ResearchCalibrationOutput(
+            draft_id=draft.draft_id,
+            state=cast(
+                Literal["draft", "calibrating", "ready", "needs_user_input", "started", "expired"],
+                draft.state,
+            ),
+            request_text=draft.request_text,
+            explicit_keyword=draft.explicit_keyword,
+            attempt_count=draft.attempt_count,
+            accepted_count=draft.accepted_count,
+            remaining_attempts=max(0, 3 - draft.attempt_count),
+            remaining_keyword_slots=max(0, 2 - draft.accepted_count),
+            probes=[_query_probe_output(probe) for probe in probes],
+            created_at=draft.created_at,
+            updated_at=draft.updated_at,
+            expires_at=draft.expires_at,
+            job_id=draft.job_id,
+        )
+
+    def _v02_progress(self, job: JobRecord) -> V02ResearchProgressOutput | None:
+        if job.workflow_version != 2:
+            return None
+        goal = self._jobs.get_purchase_goal(job.job_id)
+        draft = self._jobs.get_research_draft_for_job(job.job_id)
+        return V02ResearchProgressOutput(
+            workflow_version=2,
+            purchase_goal=_purchase_goal_output(goal),
+            calibration=None if draft is None else self._research_calibration(draft),
+            companion=CompanionStatusOutput(mode="embedded", state="running", connected=True),
+            next_effective_check_at=_next_effective_check_at(job),
+            purchase_options=self._purchase_option_progress(job),
+        )
+
+    def _purchase_option_progress(self, job: JobRecord) -> PurchaseOptionProgressOutput:
+        row = self._connection.execute(
+            """
+            SELECT count(*) AS total,
+                   sum(status = 'complete') AS complete_count,
+                   sum(status = 'conditional') AS conditional_count,
+                   sum(status = 'rejected') AS rejected_count
+            FROM purchase_option
+            WHERE job_id = ? AND analysis_revision = ?
+            """,
+            (job.job_id, job.revision),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("购买方案进度读取失败。")
+        total = int(row["total"] or 0)
+        complete = int(row["complete_count"] or 0)
+        conditional = int(row["conditional_count"] or 0)
+        rejected = int(row["rejected_count"] or 0)
+        if complete + conditional + rejected != total:
+            raise RepositoryError("购买方案状态计数不满足闭包约束。")
+        return PurchaseOptionProgressOutput(
+            analysis_revision=job.revision,
+            total=total,
+            complete=complete,
+            conditional=conditional,
+            rejected=rejected,
+            ready=total > 0,
+        )
 
     def _platform_navigation_counts(self, job_id: str) -> PlatformNavigationCountsOutput:
         row = self._connection.execute(
@@ -2282,6 +2900,162 @@ class AssistantService:
             ),
         )
 
+    def _purchase_option_page(
+        self,
+        job: JobRecord,
+        page: Page[PurchaseOptionRecord],
+    ) -> PurchaseOptionPageOutput:
+        if any(record.job_id != job.job_id or record.analysis_revision != job.revision for record in page.items):
+            raise RepositoryError("购买方案与当前研究任务快照不一致。")
+        candidate_ids = tuple(dict.fromkeys(item.item_id for record in page.items for item in record.items))
+        offers = self._price_basis(job.job_id, candidate_ids)
+        offer_by_id = {offer.candidate_id: offer for offer in offers}
+        if set(offer_by_id) != set(candidate_ids):
+            raise RepositoryError("购买方案缺少规范报价证据。")
+        quantity_evidence: list[QuantityEvidenceOutput] = []
+        for record in page.items:
+            for item in record.items:
+                offer = offer_by_id[item.item_id]
+                quantity_evidence.append(
+                    QuantityEvidenceOutput(
+                        option_id=record.option_id,
+                        candidate_id=item.item_id,
+                        purchase_quantity=item.quantity,
+                        included_quantity_min=offer.included_quantity_min,
+                        included_quantity_max=offer.included_quantity_max,
+                        available_quantity=offer.available_quantity,
+                        contribution_min=(
+                            None if offer.included_quantity_min is None else offer.included_quantity_min * item.quantity
+                        ),
+                        contribution_max=(
+                            None if offer.included_quantity_max is None else offer.included_quantity_max * item.quantity
+                        ),
+                    )
+                )
+        compatibility = self._compatibility_matrix(job.job_id, candidate_ids)
+        return PurchaseOptionPageOutput(
+            job_id=job.job_id,
+            snapshot_revision=job.revision,
+            items=[_purchase_option_output(record) for record in page.items],
+            price_basis=list(offers),
+            quantity_evidence=quantity_evidence,
+            compatibility_matrix=list(compatibility),
+            next_cursor=page.next_cursor,
+            has_more=page.has_more,
+            total=page.total,
+        )
+
+    def _price_basis(self, job_id: str, candidate_ids: Sequence[str]) -> tuple[PriceBasisOutput, ...]:
+        if not candidate_ids:
+            return ()
+        placeholders = ",".join("?" for _ in candidate_ids)
+        rows = self._connection.execute(
+            f"""
+            SELECT * FROM normalized_offer
+            WHERE job_id = ? AND item_id IN ({placeholders})
+            ORDER BY item_id
+            """,
+            (job_id, *candidate_ids),
+        ).fetchall()
+        return tuple(
+            PriceBasisOutput(
+                candidate_id=str(row["item_id"]),
+                offer_kind=cast(
+                    Literal[
+                        "explicit_bundle",
+                        "single_unit",
+                        "multi_quantity",
+                        "variant_starting_price",
+                        "random_fulfillment",
+                        "unknown",
+                    ],
+                    str(row["offer_kind"]),
+                ),
+                included_quantity_min=(
+                    None if row["included_quantity_min"] is None else int(row["included_quantity_min"])
+                ),
+                included_quantity_max=(
+                    None if row["included_quantity_max"] is None else int(row["included_quantity_max"])
+                ),
+                available_quantity=None if row["available_quantity"] is None else int(row["available_quantity"]),
+                unit_price=None if row["unit_price_cents"] is None else _cents_to_yuan(int(row["unit_price_cents"])),
+                shipping=None if row["shipping_cents"] is None else _cents_to_yuan(int(row["shipping_cents"])),
+                add_on=None if row["add_on_cents"] is None else _cents_to_yuan(int(row["add_on_cents"])),
+                total_price_min=(
+                    None if row["total_price_min_cents"] is None else _cents_to_yuan(int(row["total_price_min_cents"]))
+                ),
+                total_price_max=(
+                    None if row["total_price_max_cents"] is None else _cents_to_yuan(int(row["total_price_max_cents"]))
+                ),
+                price_confidence=cast(
+                    Literal["explicit", "derived", "uncertain"],
+                    str(row["price_confidence"]),
+                ),
+                seller_id=None if row["seller_id"] is None else _bounded_text(str(row["seller_id"]), 160),
+                part_number=(None if row["part_number"] is None else _bounded_text(str(row["part_number"]), 160)),
+                evidence=_bounded_string_list(
+                    _json_object(row["evidence_json"]).get("evidence"),
+                    maximum_count=20,
+                    maximum_length=200,
+                ),
+            )
+            for row in rows
+        )
+
+    def _compatibility_matrix(
+        self,
+        job_id: str,
+        candidate_ids: Sequence[str],
+    ) -> tuple[CompatibilityMatrixEntryOutput, ...]:
+        if not candidate_ids:
+            return ()
+        placeholders = ",".join("?" for _ in candidate_ids)
+        rows = self._connection.execute(
+            f"""
+            SELECT * FROM compatibility_evidence
+            WHERE job_id = ? AND item_id IN ({placeholders})
+            ORDER BY item_id, attribute_key, collected_at, evidence_id
+            """,
+            (job_id, *candidate_ids),
+        ).fetchall()
+        if len(rows) > 6400:
+            raise RepositoryError("购买方案兼容证据超过单页安全上限。")
+        return tuple(
+            CompatibilityMatrixEntryOutput(
+                candidate_id=str(row["item_id"]),
+                attribute_key=str(row["attribute_key"]),
+                value=_strict_json_value(row["value_json"]),
+                source=cast(Literal["list", "detail", "seller", "image", "user"], str(row["source"])),
+                confidence=cast(Literal["explicit", "inferred", "unknown"], str(row["confidence"])),
+                conflict=bool(row["conflict"]),
+                evidence_text=str(row["evidence_text"]),
+                collected_at=_parse_time(str(row["collected_at"])),
+            )
+            for row in rows
+        )
+
+    def _v02_report(self, job: JobRecord) -> V02ResearchReportOutput | None:
+        if job.workflow_version != 2:
+            return None
+        goal = self._jobs.get_purchase_goal(job.job_id)
+        draft = self._jobs.get_research_draft_for_job(job.job_id)
+        page = self._jobs.list_purchase_options(
+            job.job_id,
+            limit=20,
+            statuses=(PurchaseOptionStatus.COMPLETE, PurchaseOptionStatus.CONDITIONAL),
+        )
+        evidence_page = self._purchase_option_page(job, page)
+        return V02ResearchReportOutput(
+            purchase_goal=_purchase_goal_output(goal),
+            calibration=None if draft is None else self._research_calibration(draft),
+            option_progress=self._purchase_option_progress(job),
+            price_basis=evidence_page.price_basis,
+            quantity_evidence=evidence_page.quantity_evidence,
+            compatibility_matrix=evidence_page.compatibility_matrix,
+            purchase_options=evidence_page.items,
+            purchase_options_truncated=evidence_page.has_more,
+        )
+
     def _report(
         self,
         report: ResearchReport,
@@ -2377,6 +3151,7 @@ class AssistantService:
             ),
             top_candidates=summaries,
             warnings=list(report.warnings),
+            v02=self._v02_report(job),
         )
 
 
@@ -2443,6 +3218,182 @@ def _price_to_cents(value: PriceInput | None) -> int | None:
 
 def _cents_to_yuan(cents: int) -> int | float:
     return cents // 100 if cents % 100 == 0 else cents / 100
+
+
+def _constraint_value_from_input(
+    value: HardwareScalarInput | list[HardwareScalarInput],
+) -> ConstraintValue:
+    if isinstance(value, list):
+        return tuple(value)
+    return value
+
+
+def _device_profile_from_input(request: DeviceProfileInput) -> DeviceProfile:
+    return DeviceProfile(
+        profile_id=request.profile_id,
+        display_name=request.display_name,
+        device_model=request.device_model,
+        component_type=ComponentType(request.component_type),
+        attributes=tuple(
+            HardwareAttribute(
+                key=attribute.key,
+                value=attribute.value,
+                unit=attribute.unit,
+            )
+            for attribute in request.attributes
+        ),
+    )
+
+
+def _purchase_goal_from_input(request: PurchaseGoalInput) -> PurchaseGoal:
+    return PurchaseGoal(
+        component_type=ComponentType(request.component_type),
+        target_quantity=request.target_quantity,
+        hard_constraints=tuple(
+            HardwareConstraint(
+                key=constraint.key,
+                operator=ConstraintOperator(constraint.operator),
+                value=_constraint_value_from_input(constraint.value),
+                unit=constraint.unit,
+            )
+            for constraint in request.hard_constraints
+        ),
+        preferences=tuple(
+            HardwarePreference(
+                key=preference.key,
+                desired_value=_constraint_value_from_input(preference.desired_value),
+                strength=PreferenceStrength(preference.strength),
+                max_premium_cents=_price_to_cents(preference.max_premium),
+            )
+            for preference in request.preferences
+        ),
+        total_budget_min_cents=_price_to_cents(request.total_budget_min),
+        total_budget_max_cents=_price_to_cents(request.total_budget_max),
+        allowed_option_kinds=tuple(PurchaseOptionKind(kind) for kind in request.allowed_option_kinds),
+    )
+
+
+def _device_profile_output(record: DeviceProfileRecord) -> DeviceProfileOutput:
+    profile = record.profile
+    return DeviceProfileOutput(
+        profile_id=profile.profile_id,
+        revision=record.revision,
+        profile_hash=profile.canonical_hash,
+        display_name=profile.display_name,
+        device_model=profile.device_model,
+        component_type=profile.component_type.value,
+        attributes=[
+            HardwareAttributeOutput(key=attribute.key, value=_json_value(attribute.value), unit=attribute.unit)
+            for attribute in profile.attributes
+        ],
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+    )
+
+
+def _purchase_goal_definition_output(goal: PurchaseGoal) -> PurchaseGoalDefinitionOutput:
+    return PurchaseGoalDefinitionOutput(
+        component_type=goal.component_type.value,
+        target_quantity=goal.target_quantity,
+        total_budget_min=(None if goal.total_budget_min_cents is None else _cents_to_yuan(goal.total_budget_min_cents)),
+        total_budget_max=(None if goal.total_budget_max_cents is None else _cents_to_yuan(goal.total_budget_max_cents)),
+        hard_constraints=[
+            HardwareConstraintOutput(
+                key=constraint.key,
+                operator=constraint.operator.value,
+                value=_json_value(constraint.value),
+                unit=constraint.unit,
+            )
+            for constraint in goal.hard_constraints
+        ],
+        preferences=[
+            HardwarePreferenceOutput(
+                key=preference.key,
+                desired_value=_json_value(preference.desired_value),
+                strength=preference.strength.value,
+                max_premium=(
+                    None if preference.max_premium_cents is None else _cents_to_yuan(preference.max_premium_cents)
+                ),
+            )
+            for preference in goal.preferences
+        ],
+        allowed_option_kinds=[kind.value for kind in goal.allowed_option_kinds],
+    )
+
+
+def _purchase_goal_output(record: PurchaseGoalRecord) -> PurchaseGoalOutput:
+    if not isinstance(record.goal, PurchaseGoal) or record.source not in {"explicit", "draft"}:
+        raise RepositoryError("v0.2 购买目标记录类型无效。")
+    return PurchaseGoalOutput(
+        goal_hash=record.goal_hash,
+        source=cast(Literal["explicit", "draft"], record.source),
+        device_profile_id=record.device_profile_id,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+        goal=_purchase_goal_definition_output(record.goal),
+    )
+
+
+def _query_probe_output(probe: QueryProbeRecord) -> QueryProbeOutput:
+    return QueryProbeOutput(
+        probe_id=probe.probe_id,
+        attempt_number=probe.attempt_number,
+        keyword=probe.keyword,
+        status=cast(
+            Literal[
+                "pending",
+                "collecting",
+                "accepted",
+                "rejected",
+                "partial",
+                "paused_login",
+                "paused_risk",
+                "failed",
+            ],
+            probe.status,
+        ),
+        raw_items=probe.raw_item_count,
+        strong_matches=probe.strong_match_count,
+        uncertain_items=probe.uncertain_count,
+        conflict_items=probe.conflict_count,
+        decision_reason=probe.decision_reason,
+        source=cast(Literal["network_response", "dom_fallback"] | None, probe.source),
+        started_at=probe.started_at,
+        fetched_at=probe.fetched_at,
+        finished_at=probe.finished_at,
+    )
+
+
+def _purchase_option_output(record: PurchaseOptionRecord) -> PurchaseOptionOutput:
+    return PurchaseOptionOutput(
+        option_id=record.option_id,
+        rank_position=record.rank_position,
+        option_kind=record.option_kind.value,
+        status=record.status.value,
+        items=[PurchaseOptionItemOutput(candidate_id=item.item_id, quantity=item.quantity) for item in record.items],
+        target_quantity=record.target_quantity,
+        total_price_min=(
+            None if record.total_price_min_cents is None else _cents_to_yuan(record.total_price_min_cents)
+        ),
+        total_price_max=(
+            None if record.total_price_max_cents is None else _cents_to_yuan(record.total_price_max_cents)
+        ),
+        compatibility_status=record.compatibility_status.value,
+        pairing_confidence=record.pairing_confidence.value,
+        score=record.score,
+        analysis_revision=record.analysis_revision,
+        evidence=list(record.evidence),
+    )
+
+
+def _next_effective_check_at(job: JobRecord) -> datetime | None:
+    if job.state is TaskState.WAITING_BUDGET:
+        return job.resume_at
+    if job.state in {TaskState.QUEUED, TaskState.COLLECTING_SEARCH, TaskState.COLLECTING_DETAILS, TaskState.ENRICHING}:
+        return job.updated_at + timedelta(minutes=10)
+    if job.state is TaskState.AWAITING_SHORTLIST:
+        return job.updated_at
+    return None
 
 
 def _bounded_text(value: str, maximum: int) -> str:
@@ -3088,6 +4039,14 @@ def _json_value(value: object) -> JsonValue:
         return cast(JsonValue, json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False)))
     except (TypeError, ValueError, OverflowError):
         raise AnalysisError("候选证据包含无法安全返回的值。") from None
+
+
+def _strict_json_value(value: object) -> JsonValue:
+    try:
+        parsed: object = json.loads(str(value))
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise RepositoryError("兼容证据包含无效 JSON。") from None
+    return _json_value(parsed)
 
 
 def _summary_evidence_value(key: str, value: object) -> JsonValue:

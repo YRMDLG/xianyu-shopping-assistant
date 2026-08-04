@@ -263,6 +263,25 @@ async def test_server_exposes_exact_manifest_allowlist_and_input_schemas(mcp_con
 
 
 @pytest.mark.asyncio
+async def test_preview_research_and_purchase_option_handlers_are_staged_before_contract_publication(
+    mcp_context: McpContext,
+) -> None:
+    staged_handlers = (
+        "_handle_upsert_device_profile",
+        "_handle_list_device_profiles",
+        "_handle_preview_research",
+        "_handle_list_purchase_options",
+    )
+
+    assert all(callable(getattr(mcp_context.service, name)) for name in staged_handlers)
+    assert len(mcp_context.service.registry.names) == 12
+    assert "xianyu_preview_research" not in mcp_context.service.registry.names
+
+    rejected = _error_payload(await mcp_context.server.call_tool("xianyu_preview_research", {}))
+    assert rejected["code"] == "tool_not_allowed"
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "nt", reason="插件 PowerShell 启动链仅支持 Windows")
 async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) -> None:
     local_app_data = tmp_path / "local-app-data"

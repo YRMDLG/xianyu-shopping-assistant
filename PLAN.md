@@ -169,19 +169,19 @@
 | 完成时间 | 2026-08-05 05:21:54 |
 | 备注 | 草稿预览使用 `job_id=NULL` 的统一搜索预算并绑定唯一 `query_probe`；调用前崩溃可重新预留，调用后崩溃失败并隔离。固定验收 7 passed，相关回归 157 passed，Pyright 0 errors，本 Action 13 个相关文件 Ruff/格式检查通过。全仓 Ruff 仍有未触及的 `tests/contract/test_v02_compatibility.py` 两处既存 SIM300。 |
 
-### Action 2.4: 扩展 MCP 服务模型与处理器 [⭕]
+### Action 2.4: 扩展 MCP 服务模型与处理器 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.3 |
 | 描述 | 实现档案、预览、draft 启动和购买方案分页处理器，并扩展进度与报告输出 |
-| 涉及文件 | `src/xianyu_shopping_assistant/service.py` `tests/unit/test_service.py` `tests/integration/test_mcp_server.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/service.py` `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_repository.py` `tests/unit/test_service.py` `tests/integration/test_mcp_server.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_service.py tests\integration\test_mcp_server.py -k "device_profile or preview_research or purchase_option"` |
 | 验证预期 | 新接口严格校验，旧 start_research 请求继续工作，输出不泄露内部状态 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 4/10 |
+| 完成时间 | 2026-08-05 06:08:43 |
+| 备注 | 重试 1：首次固定验收发现新增服务测试未遵守既有 `XianyuShoppingAssistant/exports` 固定目录约束，已修正隔离运行根目录。重试 2：质量门发现 service.py 新增导入顺序不符合 Ruff，执行机械整理后复验。重试 3：严格 Pyright 发现一个无类型空列表工厂及 12 个多余 cast，保持严格规则并收紧标注。重试 4：快照错误分支存在未使用异常变量，删除绑定并保持固定脱敏错误。最终固定验收 4 passed；相关回归 182 passed；严格 Pyright 0 errors；Ruff、格式及敏感文件检查通过；新 handler 保持未公开，留待 Action 2.5 同步契约白名单。 |
 
 ### Action 2.5: 发布 16 个显式白名单工具契约 [⭕]
 

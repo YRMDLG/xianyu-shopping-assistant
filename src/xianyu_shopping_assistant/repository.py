@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 from typing import Final, cast
 from uuid import uuid4
 
@@ -23,15 +24,19 @@ from xianyu_shopping_assistant.details import (
 from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
 from xianyu_shopping_assistant.purchase import (
+    CompatibilityStatus,
     ComponentType,
     ConstraintOperator,
     DeviceProfile,
     HardwareAttribute,
     HardwareConstraint,
     HardwarePreference,
+    PairingConfidence,
     PreferenceStrength,
     PurchaseGoal,
+    PurchaseOptionItem,
     PurchaseOptionKind,
+    PurchaseOptionStatus,
 )
 from xianyu_shopping_assistant.search import ParsedSearchItem
 from xianyu_shopping_assistant.selection import (
@@ -237,6 +242,28 @@ class QueryProbeRecord:
     finished_at: datetime | None
     promoted_query_id: int | None
     promoted_page_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseOptionRecord:
+    """一个已持久化购买方案及其任务快照版本。"""
+
+    option_id: str
+    job_id: str
+    rank_position: int | None
+    option_kind: PurchaseOptionKind
+    status: PurchaseOptionStatus
+    items: tuple[PurchaseOptionItem, ...]
+    target_quantity: int
+    total_price_min_cents: int | None
+    total_price_max_cents: int | None
+    compatibility_status: CompatibilityStatus
+    pairing_confidence: PairingConfidence
+    score: float | None
+    analysis_revision: int
+    evidence: tuple[str, ...]
+    created_at: datetime
+    updated_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -460,6 +487,197 @@ class ResearchRepository:
             row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
             return CreateJobResult(job=_job_from_row(row), reused=False)
 
+    def create_or_reuse_purchase_job(
+        self,
+        request: ResearchRequest,
+        purchase_goal: PurchaseGoal,
+        *,
+        draft_id: str,
+        selection_profile: SelectionProfile | None = None,
+        now: datetime | None = None,
+    ) -> CreateJobResult:
+        """从已校准草稿原子创建 v0.2 任务，同一草稿重放时返回原任务。"""
+        purchase_goal = _require_purchase_goal(purchase_goal)
+        explicit_profile = None if selection_profile is None else _require_selection_profile(selection_profile)
+        if len(draft_id) != 32:
+            raise RepositoryError("研究草稿 ID 无效。")
+        current_time = _ensure_utc(now)
+        timestamp = _format_time(current_time)
+        request_hash, requirement_json = _purchase_request_identity(request, purchase_goal)
+        initial_row = self._connection.execute(
+            "SELECT * FROM research_draft WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        if initial_row is None:
+            raise RepositoryError("研究草稿不存在。")
+        initial_draft = _research_draft_from_row(initial_row)
+        if current_time >= initial_draft.expires_at and initial_draft.state != "started":
+            with self._transaction():
+                self._connection.execute(
+                    "UPDATE research_draft SET state = 'expired', updated_at = ? WHERE draft_id = ?",
+                    (timestamp, draft_id),
+                )
+            raise RepositoryError("研究草稿已过期。")
+
+        with self._transaction():
+            draft_row = self._connection.execute(
+                "SELECT * FROM research_draft WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if draft_row is None:
+                raise RepositoryError("研究草稿不存在。")
+            draft = _research_draft_from_row(draft_row)
+            if current_time >= draft.expires_at and draft.state != "started":
+                raise RepositoryError("研究草稿已过期。")
+            if (
+                draft.purchase_goal.canonical_hash != purchase_goal.canonical_hash
+                or draft.purchase_goal.canonical_json != purchase_goal.canonical_json
+            ):
+                raise RepositoryError("正式任务购买目标与研究草稿不一致。")
+            accepted_keywords = tuple(
+                str(row["keyword"])
+                for row in self._connection.execute(
+                    """
+                    SELECT keyword FROM query_probe
+                    WHERE draft_id = ? AND status = 'accepted'
+                    ORDER BY attempt_number
+                    """,
+                    (draft_id,),
+                )
+            )
+            if not accepted_keywords or accepted_keywords != request.query_keywords:
+                raise RepositoryError("正式任务关键词必须逐项等于通过校准的关键词。")
+            if draft.explicit_keyword is not None and accepted_keywords[0] != draft.explicit_keyword:
+                raise RepositoryError("用户明确关键词必须是通过校准的第一个正式关键词。")
+
+            if draft.state == "started" and draft.job_id is not None:
+                job_row = self._connection.execute(
+                    "SELECT * FROM research_job WHERE job_id = ?",
+                    (draft.job_id,),
+                ).fetchone()
+                goal_row = self._connection.execute(
+                    "SELECT * FROM purchase_goal WHERE job_id = ?",
+                    (draft.job_id,),
+                ).fetchone()
+                if job_row is None or goal_row is None:
+                    raise RepositoryError("已启动研究草稿的正式任务不完整。")
+                stored_goal = _purchase_goal_from_row(goal_row)
+                stored_queries = tuple(
+                    str(row["keyword"])
+                    for row in self._connection.execute(
+                        "SELECT keyword FROM query_variant WHERE job_id = ? ORDER BY position",
+                        (draft.job_id,),
+                    )
+                )
+                if (
+                    int(job_row["workflow_version"]) != 2
+                    or str(job_row["normalized_request_hash"]) != request_hash
+                    or str(job_row["requirement_json"]) != requirement_json
+                    or stored_goal.goal_hash != purchase_goal.canonical_hash
+                    or stored_goal.goal.canonical_json != purchase_goal.canonical_json
+                    or stored_goal.source != "draft"
+                    or stored_goal.device_profile_id != draft.device_profile_id
+                    or stored_queries != accepted_keywords
+                ):
+                    raise RepositoryError("已启动研究草稿与正式任务身份不一致。")
+                if explicit_profile is not None:
+                    self._update_selection_profile_in_transaction(
+                        job_row,
+                        explicit_profile,
+                        timestamp=timestamp,
+                        allow_terminal_exact_replay=True,
+                    )
+                self._connection.execute(
+                    "UPDATE research_job SET cache_reused = 1 WHERE job_id = ?",
+                    (draft.job_id,),
+                )
+                refreshed = self._connection.execute(
+                    "SELECT * FROM research_job WHERE job_id = ?",
+                    (draft.job_id,),
+                ).fetchone()
+                if refreshed is None:
+                    raise RepositoryError("复用的正式任务无法读取。")
+                return CreateJobResult(job=_job_from_row(refreshed), reused=True)
+
+            if draft.state != "ready" or draft.job_id is not None:
+                raise RepositoryError("研究草稿尚未通过校准或已经终结。")
+            if draft.device_profile_id is not None:
+                profile_row = self._connection.execute(
+                    "SELECT * FROM device_profile WHERE profile_id = ?",
+                    (draft.device_profile_id,),
+                ).fetchone()
+                if profile_row is None:
+                    raise RepositoryError("研究草稿引用的设备档案不存在。")
+                if _device_profile_from_row(profile_row).profile.component_type is not purchase_goal.component_type:
+                    raise RepositoryError("设备档案与购买目标的部件类型不一致。")
+
+            job_id = uuid4().hex
+            self._connection.execute(
+                """
+                INSERT INTO research_job(
+                    job_id, normalized_request_hash, original_keyword, requirement_json,
+                    workflow_version, state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 2, 'queued', ?, ?)
+                """,
+                (job_id, request_hash, request.original_keyword, requirement_json, timestamp, timestamp),
+            )
+            for position, keyword in enumerate(accepted_keywords, start=1):
+                self._connection.execute(
+                    "INSERT INTO query_variant(job_id, position, keyword) VALUES (?, ?, ?)",
+                    (job_id, position, keyword),
+                )
+            profile = _initial_selection_profile(request) if explicit_profile is None else explicit_profile
+            profile_source = "initial" if explicit_profile is None else "refined"
+            self._connection.execute(
+                """
+                INSERT INTO selection_profile(
+                    job_id, revision, profile_hash, profile_json, source,
+                    created_at, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    profile.canonical_hash,
+                    profile.canonical_json,
+                    profile_source,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            self._connection.execute(
+                """
+                INSERT INTO purchase_goal(
+                    job_id, schema_version, goal_hash, goal_json, source,
+                    device_profile_id, created_at, updated_at
+                ) VALUES (?, 1, ?, ?, 'draft', ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    purchase_goal.canonical_hash,
+                    purchase_goal.canonical_json,
+                    draft.device_profile_id,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            cursor = self._connection.execute(
+                """
+                UPDATE research_draft
+                SET state = 'started', job_id = ?, updated_at = ?
+                WHERE draft_id = ? AND state = 'ready' AND job_id IS NULL
+                """,
+                (job_id, timestamp, draft_id),
+            )
+            if cursor.rowcount != 1:
+                raise RepositoryError("研究草稿绑定正式任务时状态发生变化。")
+            row = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("v0.2 正式任务创建失败。")
+            return CreateJobResult(job=_job_from_row(row), reused=False)
+
     def get_job(self, job_id: str) -> JobRecord | None:
         """按 ID 读取一个任务。"""
         row = self._connection.execute("SELECT * FROM research_job WHERE job_id = ?", (job_id,)).fetchone()
@@ -469,7 +687,7 @@ class ResearchRepository:
         """严格恢复创建任务时持久化的规范化研究条件。"""
         row = self._connection.execute(
             """
-            SELECT original_keyword, normalized_request_hash, requirement_json
+            SELECT original_keyword, normalized_request_hash, requirement_json, workflow_version
             FROM research_job WHERE job_id = ?
             """,
             (job_id,),
@@ -480,7 +698,22 @@ class ResearchRepository:
             str(row["requirement_json"]),
             expected_original_keyword=str(row["original_keyword"]),
         )
-        request_hash, canonical_json = _request_identity(request)
+        workflow_version = int(row["workflow_version"])
+        if workflow_version == 1:
+            request_hash, canonical_json = _request_identity(request)
+        elif workflow_version == 2:
+            goal_row = self._connection.execute(
+                "SELECT * FROM purchase_goal WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if goal_row is None:
+                raise RepositoryError("v0.2 研究任务缺少购买目标。")
+            goal_record = _purchase_goal_from_row(goal_row)
+            if not isinstance(goal_record.goal, PurchaseGoal):
+                raise RepositoryError("v0.2 研究任务购买目标类型无效。")
+            request_hash, canonical_json = _purchase_request_identity(request, goal_record.goal)
+        else:
+            raise RepositoryError("研究任务工作流版本无效。")
         if request_hash != str(row["normalized_request_hash"]) or canonical_json != str(row["requirement_json"]):
             raise RepositoryError("研究任务条件完整性校验失败。")
         stored_queries = tuple(
@@ -652,6 +885,11 @@ class ResearchRepository:
             ).fetchone()
             if job is None:
                 raise RepositoryError("研究任务不存在。")
+            request = _request_from_json(
+                str(job["requirement_json"]),
+                expected_original_keyword=str(job["original_keyword"]),
+            )
+            purchase_request_hash, requirement_json = _purchase_request_identity(request, goal)
             stored = self._connection.execute(
                 "SELECT * FROM purchase_goal WHERE job_id = ?",
                 (job_id,),
@@ -665,6 +903,14 @@ class ResearchRepository:
                     and current.device_profile_id == device_profile_id
                 )
                 if same_identity:
+                    self._connection.execute(
+                        """
+                        UPDATE research_job
+                        SET workflow_version = 2, normalized_request_hash = ?, requirement_json = ?, updated_at = ?
+                        WHERE job_id = ?
+                        """,
+                        (purchase_request_hash, requirement_json, timestamp, job_id),
+                    )
                     return current
             if TaskState(str(job["state"])) is not TaskState.QUEUED or bool(job["cancel_requested"]):
                 raise RepositoryError("购买目标只能在研究任务排队阶段保存。")
@@ -704,8 +950,12 @@ class ResearchRepository:
                 ),
             )
             self._connection.execute(
-                "UPDATE research_job SET workflow_version = 2, updated_at = ? WHERE job_id = ?",
-                (timestamp, job_id),
+                """
+                UPDATE research_job
+                SET workflow_version = 2, normalized_request_hash = ?, requirement_json = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (purchase_request_hash, requirement_json, timestamp, job_id),
             )
             row = self._connection.execute(
                 "SELECT * FROM purchase_goal WHERE job_id = ?",
@@ -806,6 +1056,14 @@ class ResearchRepository:
         row = self._connection.execute(
             "SELECT * FROM research_draft WHERE draft_id = ?",
             (draft_id,),
+        ).fetchone()
+        return None if row is None else _research_draft_from_row(row)
+
+    def get_research_draft_for_job(self, job_id: str) -> ResearchDraftRecord | None:
+        """返回绑定指定 v0.2 正式任务的唯一校准草稿。"""
+        row = self._connection.execute(
+            "SELECT * FROM research_draft WHERE job_id = ?",
+            (job_id,),
         ).fetchone()
         return None if row is None else _research_draft_from_row(row)
 
@@ -1924,6 +2182,83 @@ class ResearchRepository:
             next_cursor = _encode_cursor(scope, *cursor_parts)
         return Page(items=tuple(_job_from_row(row) for row in visible), next_cursor=next_cursor, total=total)
 
+    def list_purchase_options(
+        self,
+        job_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 20,
+        statuses: Sequence[PurchaseOptionStatus] = (
+            PurchaseOptionStatus.COMPLETE,
+            PurchaseOptionStatus.CONDITIONAL,
+        ),
+    ) -> Page[PurchaseOptionRecord]:
+        """按当前任务修订稳定分页读取购买方案，不返回过期分析结果。"""
+        _validate_limit(limit)
+        status_values = tuple(sorted({status.value for status in statuses}))
+        if not status_values:
+            raise RepositoryError("购买方案状态过滤不能为空。")
+        if len(status_values) != len(statuses):
+            raise RepositoryError("购买方案状态过滤不能重复。")
+        job = self.get_job(job_id)
+        if job is None:
+            raise RepositoryError("研究任务不存在。")
+        if job.workflow_version != 2:
+            raise RepositoryError("旧任务不包含 v0.2 购买方案。")
+        scope = f"purchase_options:{job_id}:{','.join(status_values)}"
+        placeholders = ",".join("?" for _ in status_values)
+        base_parameters: tuple[object, ...] = (job_id, job.revision, *status_values)
+        where_sql = f"job_id = ? AND analysis_revision = ? AND status IN ({placeholders})"
+        if cursor is None:
+            anchor = int(
+                self._connection.execute(
+                    f"SELECT COALESCE(max(rowid), 0) FROM purchase_option WHERE {where_sql}",
+                    base_parameters,
+                ).fetchone()[0]
+            )
+            offset = 0
+            total = int(
+                self._connection.execute(
+                    f"SELECT count(*) FROM purchase_option WHERE {where_sql} AND rowid <= ?",
+                    (*base_parameters, anchor),
+                ).fetchone()[0]
+            )
+        else:
+            revision_text, anchor_text, offset_text, total_text = _decode_cursor(
+                cursor,
+                scope,
+                expected_parts=4,
+            )
+            try:
+                revision = int(revision_text)
+                anchor = int(anchor_text)
+                offset = int(offset_text)
+                total = int(total_text)
+            except ValueError:
+                raise RepositoryError("购买方案游标包含无效锚点。") from None
+            if revision != job.revision:
+                raise CandidateSnapshotChangedError("购买方案数据已变化，请从第一页重新读取。")
+            if anchor < 0 or offset < 0 or total < 0 or offset > total:
+                raise RepositoryError("购买方案游标包含无效锚点。")
+        rows = tuple(
+            self._connection.execute(
+                f"""
+                SELECT * FROM purchase_option
+                WHERE {where_sql} AND rowid <= ?
+                ORDER BY rank_position IS NULL, rank_position, score IS NULL, score DESC, option_id
+                LIMIT ? OFFSET ?
+                """,
+                (*base_parameters, anchor, limit, offset),
+            )
+        )
+        items = tuple(_purchase_option_from_row(self._connection, row) for row in rows)
+        next_offset = offset + len(items)
+        has_more = next_offset < total
+        next_cursor = (
+            _encode_cursor(scope, str(job.revision), str(anchor), str(next_offset), str(total)) if has_more else None
+        )
+        return Page(items=items, next_cursor=next_cursor, total=total)
+
     def list_candidates(
         self,
         job_id: str,
@@ -2481,6 +2816,70 @@ def _request_identity(request: ResearchRequest) -> tuple[str, str]:
     }
     canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode("utf-8")).hexdigest(), canonical
+
+
+def _purchase_request_identity(request: ResearchRequest, goal: PurchaseGoal) -> tuple[str, str]:
+    """返回同时绑定研究条件和购买目标的 v0.2 身份及兼容请求 JSON。"""
+    _, requirement_json = _request_identity(request)
+    identity = {
+        "version": 2,
+        "research_request": json.loads(requirement_json),
+        "purchase_goal": json.loads(goal.canonical_json),
+    }
+    canonical = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8")).hexdigest(), requirement_json
+
+
+def _purchase_option_from_row(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+) -> PurchaseOptionRecord:
+    payload = _strict_json_object(str(row["evidence_json"]), label="购买方案证据")
+    raw_evidence = payload.get("evidence", [])
+    if not isinstance(raw_evidence, list):
+        raise RepositoryError("购买方案证据必须是数组。")
+    evidence_values = cast(list[object], raw_evidence)
+    if len(evidence_values) > 50 or any(
+        not isinstance(value, str) or not value or len(value) > 500 for value in evidence_values
+    ):
+        raise RepositoryError("购买方案证据数量或长度无效。")
+    option_id = str(row["option_id"])
+    job_id = str(row["job_id"])
+    item_rows = connection.execute(
+        """
+        SELECT item_id, quantity FROM purchase_option_item
+        WHERE option_id = ? AND job_id = ?
+        ORDER BY position
+        """,
+        (option_id, job_id),
+    ).fetchall()
+    if not item_rows:
+        raise RepositoryError("购买方案缺少商品组成。")
+    items = tuple(
+        PurchaseOptionItem(item_id=str(item["item_id"]), quantity=int(item["quantity"])) for item in item_rows
+    )
+    rank_position = None if row["rank_position"] is None else int(row["rank_position"])
+    score = None if row["score"] is None else float(row["score"])
+    if score is not None and not isfinite(score):
+        raise RepositoryError("购买方案评分不是有限数。")
+    return PurchaseOptionRecord(
+        option_id=option_id,
+        job_id=job_id,
+        rank_position=rank_position,
+        option_kind=PurchaseOptionKind(str(row["option_kind"])),
+        status=PurchaseOptionStatus(str(row["status"])),
+        items=items,
+        target_quantity=int(row["target_quantity"]),
+        total_price_min_cents=(None if row["total_price_min_cents"] is None else int(row["total_price_min_cents"])),
+        total_price_max_cents=(None if row["total_price_max_cents"] is None else int(row["total_price_max_cents"])),
+        compatibility_status=CompatibilityStatus(str(row["compatibility_status"])),
+        pairing_confidence=PairingConfidence(str(row["pairing_confidence"])),
+        score=score,
+        analysis_revision=int(row["analysis_revision"]),
+        evidence=tuple(cast(list[str], evidence_values)),
+        created_at=_parse_time(str(row["created_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+    )
 
 
 def _initial_selection_profile(request: ResearchRequest) -> SelectionProfile:

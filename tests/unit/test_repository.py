@@ -152,6 +152,7 @@ def test_purchase_goal_persistence_checks_hash_profile_and_replay(
     assert saved.goal_hash == goal.canonical_hash
     assert saved.source == "explicit"
     assert repo.get_purchase_goal(job.job_id) == saved
+    assert repo.get_research_request(job.job_id) == ResearchRequest(original_keyword="DDR4 3200 16G 笔记本内存")
     assert (
         connection.execute("SELECT workflow_version FROM research_job WHERE job_id = ?", (job.job_id,)).fetchone()[0]
         == 2
