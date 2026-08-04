@@ -10,6 +10,11 @@ from hashlib import sha256
 from typing import Final, Protocol, cast
 from urllib.parse import urlsplit
 
+from xianyu_shopping_assistant.calibration import (
+    CalibrationDecision,
+    CalibrationSample,
+    evaluate_keyword_sample,
+)
 from xianyu_shopping_assistant.config import normalize_allowed_image_url
 from xianyu_shopping_assistant.details import (
     POLICY_VERSION,
@@ -23,6 +28,7 @@ from xianyu_shopping_assistant.models import StopReason, TaskState
 from xianyu_shopping_assistant.repository import (
     JobRecord,
     QueryCheckpoint,
+    QueryProbeRecord,
     RepositoryError,
     ResearchRepository,
     ResearchRequest,
@@ -30,6 +36,7 @@ from xianyu_shopping_assistant.repository import (
 from xianyu_shopping_assistant.safety import (
     BudgetWaitingError,
     GuardedPlatformNavigator,
+    GuardedQueryProbeNavigator,
     LoginPausedError,
     NavigationKind,
     NavigationResponse,
@@ -45,8 +52,10 @@ from xianyu_shopping_assistant.search import (
     ParsedSearchPage,
     SearchContinuityError,
     SearchPageContinuityProof,
+    SearchStateError,
     apply_search_page_checkpoint,
     parse_search_page,
+    restore_query_probe_page,
     restore_search_continuity_proofs,
     restore_search_pagination_state,
     validate_search_continuity_page,
@@ -132,6 +141,13 @@ class _SearchCollectionResult:
     continuity_proof: SearchPageContinuityProof | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _QueryProbeCollectionResult:
+    page: ParsedSearchPage | None
+    decision: CalibrationDecision | None
+    fetched_at: datetime
+
+
 class ResearchCollector:
     """每步最多执行一次平台访问的可恢复两阶段采集器。"""
 
@@ -153,6 +169,141 @@ class ResearchCollector:
         self._leases = WorkerLeaseRepository(connection)
         self._safety = SafetyRepository(connection)
         self._run_lock = asyncio.Lock()
+
+    async def run_query_probe(
+        self,
+        draft_id: str,
+        keyword: str,
+        *,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> QueryProbeRecord:
+        """创建或续跑一次只访问第一页的草稿关键词预览。"""
+        if self._run_lock.locked():
+            raise CollectorRunBusyError("同一采集器实例已有步骤正在执行。")
+        async with self._run_lock:
+            current_time = _ensure_utc(now)
+            pause = self._safety.get_pause_snapshot()
+            if pause.risk_paused:
+                raise RiskPausedError("平台风险已暂停，doctor 确认前禁止关键词预览。")
+            if pause.login_paused:
+                raise LoginPausedError("登录态已暂停，请先明确扫码恢复。")
+            probes = self._jobs.list_query_probes(draft_id)
+            probe = next(
+                (
+                    candidate
+                    for candidate in probes
+                    if candidate.keyword == keyword.strip() and candidate.status == "collecting"
+                ),
+                None,
+            )
+            if probe is None:
+                probe = self._jobs.begin_query_probe(draft_id, keyword, now=current_time)
+            if not self._login_available():
+                self._safety.pause_query_probe_for_missing_login(
+                    probe.probe_id,
+                    worker_fence=worker_fence,
+                    now=current_time,
+                )
+                raise LoginPausedError("本地没有可用登录态，关键词预览已暂停等待扫码。")
+
+            sequence = (
+                int(
+                    self._connection.execute(
+                        """
+                        SELECT count(*) FROM budget_event
+                        WHERE job_id IS NULL AND navigation_kind = 'search'
+                        """
+                    ).fetchone()[0]
+                )
+                + 1
+            )
+            operation_key = f"query-preview-{probe.probe_id}-{sequence}"
+            draft = self._jobs.get_research_draft(draft_id)
+            if draft is None:
+                raise CollectorStateError("研究草稿不存在。")
+
+            async def fetch_parse_and_calibrate() -> NavigationResponse[_QueryProbeCollectionResult]:
+                response = await self._platform.fetch_search_page(
+                    keyword=probe.keyword,
+                    page_number=1,
+                    cursor=None,
+                    continuity_proofs=(),
+                )
+                if classify_risk(response.evidence) is not None:
+                    return NavigationResponse(
+                        value=_QueryProbeCollectionResult(
+                            page=None,
+                            decision=None,
+                            fetched_at=_ensure_utc(self._clock()),
+                        ),
+                        evidence=response.evidence,
+                    )
+                if response.value.continuity_page_number is not None:
+                    raise CollectorStateError("关键词预览禁止恢复或访问非第一页。")
+                page = parse_search_page(
+                    response.value.network_payload,
+                    response.value.dom_payload,
+                    cursor_in=None,
+                )
+                samples = tuple(CalibrationSample(item_id=item.item_id, title=item.title) for item in page.items)
+                decision = evaluate_keyword_sample(probe.keyword, draft.purchase_goal, samples)
+                return NavigationResponse(
+                    value=_QueryProbeCollectionResult(
+                        page=page,
+                        decision=decision,
+                        fetched_at=_ensure_utc(self._clock()),
+                    ),
+                    evidence=response.evidence,
+                )
+
+            def commit_probe(
+                _connection: sqlite3.Connection,
+                result: _QueryProbeCollectionResult,
+                _budget_event_id: int,
+            ) -> None:
+                if result.page is None or result.decision is None:
+                    raise CollectorPersistenceError("风险响应不得进入关键词预览成功检查点。")
+                self._jobs.apply_query_probe_completion(
+                    probe.probe_id,
+                    result.decision,
+                    source=result.page.source.value,
+                    parsed_snapshot=result.page.snapshot,
+                    fetched_at=result.fetched_at,
+                    now=_ensure_utc(self._clock()),
+                )
+
+            def fail_probe(
+                _connection: sqlite3.Connection,
+                budget_event_id: int,
+                status: str,
+                reason: str,
+            ) -> None:
+                self._jobs.apply_query_probe_failure(
+                    probe.probe_id,
+                    budget_event_id=budget_event_id,
+                    status=status,
+                    reason=reason,
+                    now=_ensure_utc(self._clock()),
+                )
+
+            navigator = GuardedQueryProbeNavigator(
+                self._safety,
+                worker_fence,
+                clock=self._clock,
+            )
+            await navigator.execute(
+                probe_id=probe.probe_id,
+                operation_key=operation_key,
+                operation=fetch_parse_and_calibrate,
+                commit_success=commit_probe,
+                failure_checkpoint=fail_probe,
+                now=current_time,
+            )
+            completed = self._jobs.get_query_probe(probe.probe_id)
+            if completed is None:
+                raise CollectorPersistenceError("关键词预览完成后无法读取检查点。")
+            return completed
 
     async def run_step(
         self,
@@ -189,10 +340,16 @@ class ResearchCollector:
             request = self._jobs.get_research_request(job.job_id)
             self._finalize_search_stage(job, request, worker_fence=worker_fence, now=now)
             return
-        if not self._ensure_login(job, worker_fence=worker_fence):
-            return
 
         pagination = restore_search_pagination_state(self._connection, query.query_id)
+        if pagination.page_count == 0 and self._promote_calibrated_first_page(
+            job,
+            query,
+            worker_fence=worker_fence,
+        ):
+            return
+        if not self._ensure_login(job, worker_fence=worker_fence):
+            return
         continuity_proofs = restore_search_continuity_proofs(self._connection, query.query_id)
         page_number = pagination.page_count + 1
         cursor = None if pagination.page_count == 0 else pagination.next_cursor
@@ -309,6 +466,54 @@ class ResearchCollector:
             ),
             cancellation_checkpoint_is_settled=lambda: self._search_cancellation_is_settled(query),
         )
+
+    def _promote_calibrated_first_page(
+        self,
+        job: JobRecord,
+        query: QueryCheckpoint,
+        *,
+        worker_fence: WorkerFence,
+    ) -> bool:
+        """在联网前把通过校准且验真的第一页转为正式搜索检查点。"""
+        probe = self._jobs.get_promotable_query_probe(job.job_id, query.keyword)
+        if probe is None:
+            return False
+        if (
+            probe.parsed_snapshot is None
+            or probe.content_fingerprint is None
+            or probe.source is None
+            or probe.fetched_at is None
+        ):
+            raise CollectorStateError("通过校准的关键词预览缺少可复用证据。")
+        try:
+            page = restore_query_probe_page(
+                probe.parsed_snapshot,
+                expected_content_fingerprint=probe.content_fingerprint,
+            )
+        except SearchStateError:
+            raise CollectorStateError("通过校准的第一页快照验真失败，禁止重新联网掩盖错误。") from None
+        if page.source.value != probe.source:
+            raise CollectorStateError("关键词预览来源与快照不一致。")
+        try:
+            with self._leases.fenced_transaction(worker_fence, now=_ensure_utc(self._clock())):
+                commit = apply_search_page_checkpoint(
+                    self._connection,
+                    job_id=job.job_id,
+                    query_id=query.query_id,
+                    expected_job_revision=job.revision,
+                    expected_query_revision=query.revision,
+                    page=page,
+                    observed_at=probe.fetched_at,
+                )
+                self._jobs.apply_query_probe_promotion(
+                    probe.probe_id,
+                    job_id=job.job_id,
+                    query_id=query.query_id,
+                    page_id=commit.page_id,
+                )
+        except (RepositoryError, SearchStateError):
+            raise CollectorPersistenceError("关键词预览第一页无法原子转入正式任务。") from None
+        return True
 
     def _finalize_search_stage(
         self,

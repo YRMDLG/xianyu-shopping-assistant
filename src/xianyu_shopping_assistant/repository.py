@@ -4,7 +4,7 @@ import base64
 import json
 import sqlite3
 import unicodedata
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -12,6 +12,7 @@ from hashlib import sha256
 from typing import Final, cast
 from uuid import uuid4
 
+from xianyu_shopping_assistant.calibration import CalibrationDecision
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
 from xianyu_shopping_assistant.details import (
     POLICY_VERSION,
@@ -21,6 +22,17 @@ from xianyu_shopping_assistant.details import (
 )
 from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
+from xianyu_shopping_assistant.purchase import (
+    ComponentType,
+    ConstraintOperator,
+    DeviceProfile,
+    HardwareAttribute,
+    HardwareConstraint,
+    HardwarePreference,
+    PreferenceStrength,
+    PurchaseGoal,
+    PurchaseOptionKind,
+)
 from xianyu_shopping_assistant.search import ParsedSearchItem
 from xianyu_shopping_assistant.selection import (
     ProductContext,
@@ -134,6 +146,100 @@ class SelectionProfileRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class DeviceProfileRecord:
+    """设备档案当前版本及其持久化时间。"""
+
+    profile: DeviceProfile
+    revision: int
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class LegacySingleItemGoal:
+    """旧任务的只读单件目标，不具备进入 v0.2 组合引擎的硬件证据。"""
+
+    selection_profile: SelectionProfile
+    target_quantity: int = 1
+
+    @property
+    def canonical_json(self) -> str:
+        """返回包含来源类型的稳定兼容 JSON。"""
+        return json.dumps(
+            {
+                "version": 1,
+                "kind": "legacy_single_item",
+                "target_quantity": self.target_quantity,
+                "selection_profile": json.loads(self.selection_profile.canonical_json),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @property
+    def canonical_hash(self) -> str:
+        """返回兼容目标的内容哈希。"""
+        return sha256(self.canonical_json.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseGoalRecord:
+    """一次任务的 v0.2 购买目标或旧任务只读兼容投影。"""
+
+    job_id: str
+    goal_hash: str
+    goal: PurchaseGoal | LegacySingleItemGoal
+    source: str
+    device_profile_id: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchDraftRecord:
+    """正式任务创建前、最多三次预览的持久研究草稿。"""
+
+    draft_id: str
+    request_text: str
+    explicit_keyword: str | None
+    component_type: ComponentType
+    purchase_goal: PurchaseGoal
+    device_profile_id: str | None
+    state: str
+    attempt_count: int
+    accepted_count: int
+    created_at: datetime
+    updated_at: datetime
+    expires_at: datetime
+    job_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueryProbeRecord:
+    """一个关键词的一页预览及校准统计。"""
+
+    probe_id: int
+    draft_id: str
+    attempt_number: int
+    keyword: str
+    status: str
+    content_fingerprint: str | None
+    raw_item_count: int
+    strong_match_count: int
+    uncertain_count: int
+    conflict_count: int
+    decision_reason: str | None
+    source: str | None
+    parsed_snapshot: dict[str, object] | None
+    started_at: datetime | None
+    fetched_at: datetime | None
+    finished_at: datetime | None
+    promoted_query_id: int | None
+    promoted_page_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class JobRecord:
     """持久研究任务的公共快照。"""
 
@@ -143,6 +249,7 @@ class JobRecord:
     revision: int
     analysis_version: int
     analysis_revision: int
+    workflow_version: int
     state: TaskState
     coverage_state: str
     cache_reused: bool
@@ -442,6 +549,657 @@ class ResearchRepository:
             (job_id,),
         ).fetchone()
         return None if row is None else _selection_profile_from_row(row)
+
+    def upsert_device_profile(
+        self,
+        profile: DeviceProfile,
+        *,
+        now: datetime | None = None,
+    ) -> DeviceProfileRecord:
+        """按档案 ID 幂等新增或更新，并只在内容变化时递增版本。"""
+        profile = _require_device_profile(profile)
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            stored = self._connection.execute(
+                "SELECT * FROM device_profile WHERE profile_id = ?",
+                (profile.profile_id,),
+            ).fetchone()
+            if stored is not None:
+                current = _device_profile_from_row(stored)
+                if current.profile.canonical_hash == profile.canonical_hash:
+                    if current.profile.canonical_json != profile.canonical_json:
+                        raise RepositoryError("设备档案哈希冲突。")
+                    return current
+                revision = current.revision + 1
+                created_at = str(stored["created_at"])
+            else:
+                revision = 1
+                created_at = timestamp
+            self._connection.execute(
+                """
+                INSERT INTO device_profile(
+                    profile_id, revision, profile_hash, display_name, device_model,
+                    component_type, profile_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    revision = excluded.revision,
+                    profile_hash = excluded.profile_hash,
+                    display_name = excluded.display_name,
+                    device_model = excluded.device_model,
+                    component_type = excluded.component_type,
+                    profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    profile.profile_id,
+                    revision,
+                    profile.canonical_hash,
+                    profile.display_name,
+                    profile.device_model,
+                    profile.component_type.value,
+                    profile.canonical_json,
+                    created_at,
+                    timestamp,
+                ),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM device_profile WHERE profile_id = ?",
+                (profile.profile_id,),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("设备档案保存失败。")
+            return _device_profile_from_row(row)
+
+    def list_device_profiles(
+        self,
+        *,
+        component_type: ComponentType | None = None,
+    ) -> tuple[DeviceProfileRecord, ...]:
+        """按最近更新时间返回本地设备档案，可按部件类型过滤。"""
+        if component_type is None:
+            rows = self._connection.execute(
+                "SELECT * FROM device_profile ORDER BY updated_at DESC, profile_id"
+            ).fetchall()
+        else:
+            rows = self._connection.execute(
+                """
+                SELECT * FROM device_profile
+                WHERE component_type = ?
+                ORDER BY updated_at DESC, profile_id
+                """,
+                (component_type.value,),
+            ).fetchall()
+        return tuple(_device_profile_from_row(row) for row in rows)
+
+    def save_purchase_goal(
+        self,
+        job_id: str,
+        goal: PurchaseGoal,
+        *,
+        source: str,
+        device_profile_id: str | None = None,
+        now: datetime | None = None,
+    ) -> PurchaseGoalRecord:
+        """把严格 v0.2 购买目标绑定到尚未开始的平台任务。"""
+        goal = _require_purchase_goal(goal)
+        if source not in {"explicit", "draft"}:
+            raise RepositoryError("购买目标来源只能是 explicit 或 draft。")
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            job = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if job is None:
+                raise RepositoryError("研究任务不存在。")
+            stored = self._connection.execute(
+                "SELECT * FROM purchase_goal WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if stored is not None:
+                current = _purchase_goal_from_row(stored)
+                same_identity = (
+                    current.goal_hash == goal.canonical_hash
+                    and current.goal.canonical_json == goal.canonical_json
+                    and current.source == source
+                    and current.device_profile_id == device_profile_id
+                )
+                if same_identity:
+                    return current
+            if TaskState(str(job["state"])) is not TaskState.QUEUED or bool(job["cancel_requested"]):
+                raise RepositoryError("购买目标只能在研究任务排队阶段保存。")
+            if device_profile_id is not None:
+                profile_row = self._connection.execute(
+                    "SELECT * FROM device_profile WHERE profile_id = ?",
+                    (device_profile_id,),
+                ).fetchone()
+                if profile_row is None:
+                    raise RepositoryError("引用的设备档案不存在。")
+                profile = _device_profile_from_row(profile_row).profile
+                if profile.component_type is not goal.component_type:
+                    raise RepositoryError("设备档案与购买目标的部件类型不一致。")
+            created_at = timestamp if stored is None else str(stored["created_at"])
+            self._connection.execute(
+                """
+                INSERT INTO purchase_goal(
+                    job_id, schema_version, goal_hash, goal_json, source,
+                    device_profile_id, created_at, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    schema_version = 1,
+                    goal_hash = excluded.goal_hash,
+                    goal_json = excluded.goal_json,
+                    source = excluded.source,
+                    device_profile_id = excluded.device_profile_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    job_id,
+                    goal.canonical_hash,
+                    goal.canonical_json,
+                    source,
+                    device_profile_id,
+                    created_at,
+                    timestamp,
+                ),
+            )
+            self._connection.execute(
+                "UPDATE research_job SET workflow_version = 2, updated_at = ? WHERE job_id = ?",
+                (timestamp, job_id),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM purchase_goal WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("购买目标保存失败。")
+            return _purchase_goal_from_row(row)
+
+    def get_purchase_goal(self, job_id: str) -> PurchaseGoalRecord:
+        """读取 v0.2 目标；旧任务返回只读单件兼容投影且不写数据库。"""
+        job = self._connection.execute(
+            "SELECT created_at, updated_at FROM research_job WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if job is None:
+            raise RepositoryError("研究任务不存在。")
+        stored = self._connection.execute(
+            "SELECT * FROM purchase_goal WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if stored is not None:
+            return _purchase_goal_from_row(stored)
+        profile = self.get_selection_profile(job_id)
+        if profile is None:
+            raise RepositoryError("旧任务缺少筛选档案，无法建立兼容购买目标。")
+        goal = LegacySingleItemGoal(selection_profile=profile.profile)
+        return PurchaseGoalRecord(
+            job_id=job_id,
+            goal_hash=goal.canonical_hash,
+            goal=goal,
+            source="legacy",
+            device_profile_id=None,
+            created_at=_parse_time(str(job["created_at"])),
+            updated_at=_parse_time(str(job["updated_at"])),
+        )
+
+    def create_research_draft(
+        self,
+        request_text: str,
+        purchase_goal: PurchaseGoal,
+        *,
+        explicit_keyword: str | None = None,
+        device_profile_id: str | None = None,
+        now: datetime | None = None,
+        ttl: timedelta = timedelta(hours=24),
+    ) -> ResearchDraftRecord:
+        """创建尚未产生正式任务的校准草稿。"""
+        purchase_goal = _require_purchase_goal(purchase_goal)
+        _validate_text(request_text, "自然语言需求", 2000, required=True)
+        _validate_text(explicit_keyword, "明确搜索词", 120)
+        if not timedelta(minutes=1) <= ttl <= timedelta(days=7):
+            raise RepositoryError("研究草稿有效期必须在 1 分钟至 7 天之间。")
+        current_time = _ensure_utc(now)
+        timestamp = _format_time(current_time)
+        expires_at = _format_time(current_time + ttl)
+        draft_id = uuid4().hex
+        with self._transaction():
+            if device_profile_id is not None:
+                profile_row = self._connection.execute(
+                    "SELECT * FROM device_profile WHERE profile_id = ?",
+                    (device_profile_id,),
+                ).fetchone()
+                if profile_row is None:
+                    raise RepositoryError("引用的设备档案不存在。")
+                if _device_profile_from_row(profile_row).profile.component_type is not purchase_goal.component_type:
+                    raise RepositoryError("设备档案与购买目标的部件类型不一致。")
+            self._connection.execute(
+                """
+                INSERT INTO research_draft(
+                    draft_id, request_text, explicit_keyword, component_type,
+                    purchase_goal_json, device_profile_id, state, attempt_count,
+                    accepted_count, created_at, updated_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'draft', 0, 0, ?, ?, ?)
+                """,
+                (
+                    draft_id,
+                    request_text.strip(),
+                    None if explicit_keyword is None else explicit_keyword.strip(),
+                    purchase_goal.component_type.value,
+                    purchase_goal.canonical_json,
+                    device_profile_id,
+                    timestamp,
+                    timestamp,
+                    expires_at,
+                ),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM research_draft WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("研究草稿创建失败。")
+            return _research_draft_from_row(row)
+
+    def get_research_draft(self, draft_id: str) -> ResearchDraftRecord | None:
+        """只读返回一个研究草稿。"""
+        row = self._connection.execute(
+            "SELECT * FROM research_draft WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        return None if row is None else _research_draft_from_row(row)
+
+    def list_query_probes(self, draft_id: str) -> tuple[QueryProbeRecord, ...]:
+        """按尝试顺序返回草稿的全部关键词预览。"""
+        if self.get_research_draft(draft_id) is None:
+            raise RepositoryError("研究草稿不存在。")
+        rows = self._connection.execute(
+            "SELECT * FROM query_probe WHERE draft_id = ? ORDER BY attempt_number",
+            (draft_id,),
+        ).fetchall()
+        return tuple(_query_probe_from_row(row) for row in rows)
+
+    def get_query_probe(self, probe_id: int) -> QueryProbeRecord | None:
+        """按 ID 读取一个关键词预览。"""
+        if type(probe_id) is not int or probe_id < 1:
+            raise RepositoryError("关键词预览 ID 无效。")
+        row = self._connection.execute(
+            "SELECT * FROM query_probe WHERE probe_id = ?",
+            (probe_id,),
+        ).fetchone()
+        return None if row is None else _query_probe_from_row(row)
+
+    def begin_query_probe(
+        self,
+        draft_id: str,
+        keyword: str,
+        *,
+        now: datetime | None = None,
+    ) -> QueryProbeRecord:
+        """在平台访问前原子占用一次预览名额。"""
+        _validate_text(keyword, "预览关键词", 120, required=True)
+        current_time = _ensure_utc(now)
+        timestamp = _format_time(current_time)
+        initial_row = self._connection.execute(
+            "SELECT * FROM research_draft WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        if initial_row is None:
+            raise RepositoryError("研究草稿不存在。")
+        if current_time >= _research_draft_from_row(initial_row).expires_at:
+            with self._transaction():
+                self._connection.execute(
+                    "UPDATE research_draft SET state = 'expired', updated_at = ? WHERE draft_id = ?",
+                    (timestamp, draft_id),
+                )
+            raise RepositoryError("研究草稿已过期。")
+        with self._transaction():
+            draft_row = self._connection.execute(
+                "SELECT * FROM research_draft WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if draft_row is None:
+                raise RepositoryError("研究草稿不存在。")
+            draft = _research_draft_from_row(draft_row)
+            if draft.state not in {"draft", "ready"}:
+                raise RepositoryError("研究草稿当前不能开始新的关键词预览。")
+            if draft.attempt_count >= 3:
+                raise RepositoryError("研究草稿最多执行三次关键词预览。")
+            if draft.accepted_count >= 2:
+                raise RepositoryError("研究草稿最多保留两个通过校准的关键词。")
+            attempt_number = draft.attempt_count + 1
+            try:
+                cursor = self._connection.execute(
+                    """
+                    INSERT INTO query_probe(
+                        draft_id, attempt_number, keyword, status, started_at
+                    ) VALUES (?, ?, ?, 'collecting', ?)
+                    """,
+                    (draft_id, attempt_number, keyword.strip(), timestamp),
+                )
+            except sqlite3.IntegrityError:
+                raise RepositoryError("同一研究草稿不能重复预览相同关键词。") from None
+            self._connection.execute(
+                """
+                UPDATE research_draft
+                SET state = 'calibrating', attempt_count = ?, updated_at = ?
+                WHERE draft_id = ?
+                """,
+                (attempt_number, timestamp, draft_id),
+            )
+            probe_id = cursor.lastrowid
+            if probe_id is None:
+                raise RepositoryError("关键词预览占位失败。")
+            row = self._connection.execute(
+                "SELECT * FROM query_probe WHERE probe_id = ?",
+                (int(probe_id),),
+            ).fetchone()
+            if row is None:
+                raise RepositoryError("关键词预览占位失败。")
+            return _query_probe_from_row(row)
+
+    def complete_query_probe(
+        self,
+        probe_id: int,
+        decision: CalibrationDecision,
+        *,
+        source: str,
+        parsed_snapshot: Mapping[str, object],
+        fetched_at: datetime,
+        now: datetime | None = None,
+    ) -> QueryProbeRecord:
+        """幂等保存预览页、质量门统计及草稿下一状态。"""
+        with self._transaction():
+            return self.apply_query_probe_completion(
+                probe_id,
+                decision,
+                source=source,
+                parsed_snapshot=parsed_snapshot,
+                fetched_at=fetched_at,
+                now=now,
+            )
+
+    def apply_query_probe_completion(
+        self,
+        probe_id: int,
+        decision: CalibrationDecision,
+        *,
+        source: str,
+        parsed_snapshot: Mapping[str, object],
+        fetched_at: datetime,
+        now: datetime | None = None,
+    ) -> QueryProbeRecord:
+        """在安全账本事务内原子保存预览页与校准结论。"""
+        if not self._connection.in_transaction:
+            raise RepositoryError("关键词预览结算必须加入现有安全事务。")
+        if source not in {"network_response", "dom_fallback"}:
+            raise RepositoryError("关键词预览来源无效。")
+        snapshot_json = _canonical_snapshot_json(parsed_snapshot)
+        if len(snapshot_json.encode("utf-8")) > 2 * 1024 * 1024:
+            raise RepositoryError("关键词预览快照超过 2 MB。")
+        fingerprint = sha256(snapshot_json.encode("utf-8")).hexdigest()
+        current_time = _ensure_utc(now)
+        fetched_time = _ensure_utc(fetched_at)
+        timestamp = _format_time(current_time)
+        probe_row = self._connection.execute(
+            "SELECT * FROM query_probe WHERE probe_id = ?",
+            (probe_id,),
+        ).fetchone()
+        if probe_row is None:
+            raise RepositoryError("关键词预览不存在。")
+        probe = _query_probe_from_row(probe_row)
+        expected_status = "accepted" if decision.accepted else "rejected"
+        if probe.status != "collecting":
+            if (
+                probe.status == expected_status
+                and probe.keyword == decision.keyword
+                and probe.content_fingerprint == fingerprint
+                and probe.decision_reason == decision.reason.value
+            ):
+                return probe
+            raise RepositoryError("关键词预览已经结算，不能覆盖。")
+        if probe.keyword != decision.keyword:
+            raise RepositoryError("关键词预览结论与占位关键词不一致。")
+        draft_row = self._connection.execute(
+            "SELECT * FROM research_draft WHERE draft_id = ?",
+            (probe.draft_id,),
+        ).fetchone()
+        if draft_row is None:
+            raise RepositoryError("关键词预览对应的研究草稿不存在。")
+        draft = _research_draft_from_row(draft_row)
+        accepted_count = draft.accepted_count + int(decision.accepted)
+        if accepted_count > 2:
+            raise RepositoryError("研究草稿最多保留两个通过校准的关键词。")
+        next_state = "ready" if decision.accepted else ("needs_user_input" if draft.attempt_count >= 3 else "draft")
+        self._connection.execute(
+            """
+            UPDATE query_probe
+            SET status = ?, content_fingerprint = ?, raw_item_count = ?,
+                strong_match_count = ?, uncertain_count = ?, conflict_count = ?,
+                decision_reason = ?, source = ?, parsed_snapshot_json = ?,
+                fetched_at = ?, finished_at = ?
+            WHERE probe_id = ? AND status = 'collecting'
+            """,
+            (
+                expected_status,
+                fingerprint,
+                decision.raw_item_count,
+                decision.strong_match_count,
+                decision.uncertain_count,
+                decision.conflict_count,
+                decision.reason.value,
+                source,
+                snapshot_json,
+                _format_time(fetched_time),
+                timestamp,
+                probe_id,
+            ),
+        )
+        self._connection.execute(
+            """
+            UPDATE research_draft
+            SET state = ?, accepted_count = ?, updated_at = ?
+            WHERE draft_id = ?
+            """,
+            (next_state, accepted_count, timestamp, probe.draft_id),
+        )
+        row = self._connection.execute(
+            "SELECT * FROM query_probe WHERE probe_id = ?",
+            (probe_id,),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("关键词预览结算失败。")
+        return _query_probe_from_row(row)
+
+    def apply_query_probe_failure(
+        self,
+        probe_id: int,
+        *,
+        budget_event_id: int,
+        status: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> QueryProbeRecord:
+        """在安全事务内收敛一次失败或暂停的关键词预览。"""
+        if not self._connection.in_transaction:
+            raise RepositoryError("关键词预览失败结算必须加入现有安全事务。")
+        if status not in {"partial", "paused_login", "paused_risk", "failed"}:
+            raise RepositoryError("关键词预览失败状态无效。")
+        _validate_text(reason, "关键词预览失败原因", 160, required=True)
+        timestamp = _format_time(_ensure_utc(now))
+        row = self._connection.execute(
+            "SELECT * FROM query_probe WHERE probe_id = ?",
+            (probe_id,),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("关键词预览不存在。")
+        probe = _query_probe_from_row(row)
+        if probe.status != "collecting":
+            if probe.status == status and probe.decision_reason == reason:
+                return probe
+            raise RepositoryError("关键词预览已经结算，不能覆盖失败状态。")
+        if row["budget_event_id"] is None or int(row["budget_event_id"]) != budget_event_id:
+            raise RepositoryError("关键词预览与安全预算事件绑定不一致。")
+        draft_row = self._connection.execute(
+            "SELECT * FROM research_draft WHERE draft_id = ?",
+            (probe.draft_id,),
+        ).fetchone()
+        if draft_row is None:
+            raise RepositoryError("关键词预览对应的研究草稿不存在。")
+        draft = _research_draft_from_row(draft_row)
+        next_state = (
+            "needs_user_input" if status in {"paused_login", "paused_risk"} or draft.attempt_count >= 3 else "draft"
+        )
+        self._connection.execute(
+            """
+            UPDATE query_probe
+            SET status = ?, decision_reason = ?, finished_at = ?
+            WHERE probe_id = ? AND status = 'collecting' AND budget_event_id = ?
+            """,
+            (status, reason, timestamp, probe_id, budget_event_id),
+        )
+        self._connection.execute(
+            "UPDATE research_draft SET state = ?, updated_at = ? WHERE draft_id = ?",
+            (next_state, timestamp, probe.draft_id),
+        )
+        updated = self._connection.execute(
+            "SELECT * FROM query_probe WHERE probe_id = ?",
+            (probe_id,),
+        ).fetchone()
+        if updated is None:
+            raise RepositoryError("关键词预览失败结算后无法读取。")
+        return _query_probe_from_row(updated)
+
+    def bind_research_draft_job(
+        self,
+        draft_id: str,
+        job_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> ResearchDraftRecord:
+        """把通过校准的关键词原子绑定到尚未启动的 v0.2 正式任务。"""
+        timestamp = _format_time(_ensure_utc(now))
+        with self._transaction():
+            draft_row = self._connection.execute(
+                "SELECT * FROM research_draft WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            job_row = self._connection.execute(
+                "SELECT * FROM research_job WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if draft_row is None or job_row is None:
+                raise RepositoryError("研究草稿或正式任务不存在。")
+            draft = _research_draft_from_row(draft_row)
+            if draft.state == "started" and draft.job_id == job_id:
+                return draft
+            if draft.state != "ready" or draft.job_id is not None:
+                raise RepositoryError("研究草稿尚未通过校准或已经绑定其他任务。")
+            if TaskState(str(job_row["state"])) is not TaskState.QUEUED or bool(job_row["cancel_requested"]):
+                raise RepositoryError("只有尚未启动的正式任务可以绑定研究草稿。")
+            goal_row = self._connection.execute(
+                "SELECT * FROM purchase_goal WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if goal_row is None:
+                raise RepositoryError("正式任务尚未保存草稿购买目标。")
+            goal = _purchase_goal_from_row(goal_row)
+            if (
+                goal.source != "draft"
+                or goal.goal_hash != draft.purchase_goal.canonical_hash
+                or goal.goal.canonical_json != draft.purchase_goal.canonical_json
+                or goal.device_profile_id != draft.device_profile_id
+            ):
+                raise RepositoryError("正式任务购买目标与研究草稿不一致。")
+            accepted = self._connection.execute(
+                """
+                SELECT keyword FROM query_probe
+                WHERE draft_id = ? AND status = 'accepted'
+                ORDER BY attempt_number
+                """,
+                (draft_id,),
+            ).fetchall()
+            accepted_keywords = tuple(str(row["keyword"]) for row in accepted)
+            job_keywords = tuple(
+                str(row["keyword"])
+                for row in self._connection.execute(
+                    "SELECT keyword FROM query_variant WHERE job_id = ? ORDER BY position",
+                    (job_id,),
+                )
+            )
+            if not accepted_keywords or accepted_keywords != job_keywords:
+                raise RepositoryError("正式任务关键词必须逐项等于通过校准的关键词。")
+            if draft.explicit_keyword is not None and accepted_keywords[0] != draft.explicit_keyword:
+                raise RepositoryError("用户明确关键词必须是通过校准的第一个正式关键词。")
+            self._connection.execute(
+                """
+                UPDATE research_draft
+                SET state = 'started', job_id = ?, updated_at = ?
+                WHERE draft_id = ? AND state = 'ready' AND job_id IS NULL
+                """,
+                (job_id, timestamp, draft_id),
+            )
+            updated = self._connection.execute(
+                "SELECT * FROM research_draft WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if updated is None:
+                raise RepositoryError("研究草稿绑定正式任务后无法读取。")
+            return _research_draft_from_row(updated)
+
+    def get_promotable_query_probe(self, job_id: str, keyword: str) -> QueryProbeRecord | None:
+        """读取正式任务当前关键词对应、尚未复用的通过页。"""
+        row = self._connection.execute(
+            """
+            SELECT probe.*
+            FROM research_draft draft
+            JOIN query_probe probe ON probe.draft_id = draft.draft_id
+            WHERE draft.job_id = ? AND draft.state = 'started'
+              AND probe.keyword = ? AND probe.status = 'accepted'
+              AND probe.promoted_query_id IS NULL AND probe.promoted_page_id IS NULL
+            LIMIT 1
+            """,
+            (job_id, keyword),
+        ).fetchone()
+        return None if row is None else _query_probe_from_row(row)
+
+    def apply_query_probe_promotion(
+        self,
+        probe_id: int,
+        *,
+        job_id: str,
+        query_id: int,
+        page_id: int,
+    ) -> QueryProbeRecord:
+        """在搜索页检查点事务内记录预览页已被正式任务复用。"""
+        if not self._connection.in_transaction:
+            raise RepositoryError("关键词预览页复用必须加入现有 worker 事务。")
+        cursor = self._connection.execute(
+            """
+            UPDATE query_probe
+            SET promoted_query_id = ?, promoted_page_id = ?
+            WHERE probe_id = ? AND status = 'accepted'
+              AND promoted_query_id IS NULL AND promoted_page_id IS NULL
+              AND keyword = (
+                    SELECT keyword FROM query_variant
+                    WHERE query_id = ? AND job_id = ?
+                )
+              AND draft_id = (
+                    SELECT draft_id FROM research_draft
+                    WHERE job_id = ? AND state = 'started'
+                )
+            """,
+            (query_id, page_id, probe_id, query_id, job_id, job_id),
+        )
+        if cursor.rowcount != 1:
+            raise RepositoryError("关键词预览页与正式任务绑定不一致。")
+        row = self._connection.execute(
+            "SELECT * FROM query_probe WHERE probe_id = ?",
+            (probe_id,),
+        ).fetchone()
+        if row is None:
+            raise RepositoryError("关键词预览页复用后无法读取。")
+        return _query_probe_from_row(row)
 
     def recompute_refreshed_candidate_derivations(
         self,
@@ -1733,6 +2491,276 @@ def _initial_selection_profile(request: ResearchRequest) -> SelectionProfile:
     )
 
 
+def _device_profile_from_row(row: sqlite3.Row) -> DeviceProfileRecord:
+    payload = _strict_json_object(str(row["profile_json"]), label="设备档案")
+    expected_fields = {
+        "version",
+        "profile_id",
+        "display_name",
+        "device_model",
+        "component_type",
+        "attributes",
+    }
+    if set(payload) != expected_fields or payload.get("version") != 1:
+        raise RepositoryError("设备档案版本或字段集合无效。")
+    attributes_value = payload["attributes"]
+    if not isinstance(attributes_value, list):
+        raise RepositoryError("设备档案属性必须是数组。")
+    raw_attributes = cast(list[object], attributes_value)
+    try:
+        attributes = tuple(
+            HardwareAttribute(
+                key=_required_string(_strict_mapping(value, "设备档案属性"), "key"),
+                value=_required_scalar(_strict_mapping(value, "设备档案属性"), "value"),
+                unit=_optional_string(_strict_mapping(value, "设备档案属性"), "unit"),
+            )
+            for value in raw_attributes
+        )
+        if any(set(_strict_mapping(value, "设备档案属性")) != {"key", "value", "unit"} for value in raw_attributes):
+            raise RepositoryError("设备档案属性字段集合无效。")
+        profile = DeviceProfile(
+            profile_id=_required_string(payload, "profile_id"),
+            display_name=_required_string(payload, "display_name"),
+            device_model=_required_string(payload, "device_model"),
+            component_type=ComponentType(_required_string(payload, "component_type")),
+            attributes=attributes,
+        )
+    except (TypeError, ValueError):
+        raise RepositoryError("设备档案字段无法通过严格校验。") from None
+    if (
+        profile.canonical_json != str(row["profile_json"])
+        or profile.canonical_hash != str(row["profile_hash"])
+        or profile.profile_id != str(row["profile_id"])
+        or profile.display_name != str(row["display_name"])
+        or profile.device_model != str(row["device_model"])
+        or profile.component_type.value != str(row["component_type"])
+    ):
+        raise RepositoryError("设备档案完整性校验失败。")
+    return DeviceProfileRecord(
+        profile=profile,
+        revision=int(row["revision"]),
+        created_at=_parse_time(str(row["created_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+    )
+
+
+def _purchase_goal_from_row(row: sqlite3.Row) -> PurchaseGoalRecord:
+    if int(row["schema_version"]) != 1:
+        raise RepositoryError("购买目标 schema 版本无效。")
+    goal = _purchase_goal_from_json(str(row["goal_json"]), expected_hash=str(row["goal_hash"]))
+    return PurchaseGoalRecord(
+        job_id=str(row["job_id"]),
+        goal_hash=str(row["goal_hash"]),
+        goal=goal,
+        source=str(row["source"]),
+        device_profile_id=None if row["device_profile_id"] is None else str(row["device_profile_id"]),
+        created_at=_parse_time(str(row["created_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+    )
+
+
+def _purchase_goal_from_json(payload_json: str, *, expected_hash: str | None = None) -> PurchaseGoal:
+    payload = _strict_json_object(payload_json, label="购买目标")
+    expected_fields = {
+        "version",
+        "component_type",
+        "target_quantity",
+        "total_budget_min_cents",
+        "total_budget_max_cents",
+        "hard_constraints",
+        "preferences",
+        "allowed_option_kinds",
+    }
+    if set(payload) != expected_fields or payload.get("version") != 1:
+        raise RepositoryError("购买目标版本或字段集合无效。")
+    constraints_value = payload["hard_constraints"]
+    preferences_value = payload["preferences"]
+    option_kinds_value = payload["allowed_option_kinds"]
+    if not isinstance(constraints_value, list) or not isinstance(preferences_value, list):
+        raise RepositoryError("购买目标条件和偏好必须是数组。")
+    if not isinstance(option_kinds_value, list):
+        raise RepositoryError("购买目标方案类型必须是数组。")
+    try:
+        constraints = tuple(_hardware_constraint_from_json(value) for value in cast(list[object], constraints_value))
+        preferences = tuple(_hardware_preference_from_json(value) for value in cast(list[object], preferences_value))
+        option_kinds = tuple(
+            PurchaseOptionKind(_required_text_value(value, "购买方案类型"))
+            for value in cast(list[object], option_kinds_value)
+        )
+        goal = PurchaseGoal(
+            component_type=ComponentType(_required_string(payload, "component_type")),
+            target_quantity=_required_integer(payload, "target_quantity"),
+            hard_constraints=constraints,
+            preferences=preferences,
+            total_budget_min_cents=_optional_integer(payload, "total_budget_min_cents"),
+            total_budget_max_cents=_optional_integer(payload, "total_budget_max_cents"),
+            allowed_option_kinds=option_kinds,
+        )
+    except (TypeError, ValueError):
+        raise RepositoryError("购买目标字段无法通过严格校验。") from None
+    if goal.canonical_json != payload_json or (expected_hash is not None and goal.canonical_hash != expected_hash):
+        raise RepositoryError("购买目标完整性校验失败。")
+    return goal
+
+
+def _research_draft_from_row(row: sqlite3.Row) -> ResearchDraftRecord:
+    goal = _purchase_goal_from_json(str(row["purchase_goal_json"]))
+    if goal.component_type.value != str(row["component_type"]):
+        raise RepositoryError("研究草稿部件类型与购买目标不一致。")
+    return ResearchDraftRecord(
+        draft_id=str(row["draft_id"]),
+        request_text=str(row["request_text"]),
+        explicit_keyword=None if row["explicit_keyword"] is None else str(row["explicit_keyword"]),
+        component_type=ComponentType(str(row["component_type"])),
+        purchase_goal=goal,
+        device_profile_id=None if row["device_profile_id"] is None else str(row["device_profile_id"]),
+        state=str(row["state"]),
+        attempt_count=int(row["attempt_count"]),
+        accepted_count=int(row["accepted_count"]),
+        created_at=_parse_time(str(row["created_at"])),
+        updated_at=_parse_time(str(row["updated_at"])),
+        expires_at=_parse_time(str(row["expires_at"])),
+        job_id=None if row["job_id"] is None else str(row["job_id"]),
+    )
+
+
+def _query_probe_from_row(row: sqlite3.Row) -> QueryProbeRecord:
+    snapshot = None
+    if row["parsed_snapshot_json"] is not None:
+        snapshot = _strict_json_object(str(row["parsed_snapshot_json"]), label="关键词预览快照")
+    return QueryProbeRecord(
+        probe_id=int(row["probe_id"]),
+        draft_id=str(row["draft_id"]),
+        attempt_number=int(row["attempt_number"]),
+        keyword=str(row["keyword"]),
+        status=str(row["status"]),
+        content_fingerprint=(None if row["content_fingerprint"] is None else str(row["content_fingerprint"])),
+        raw_item_count=int(row["raw_item_count"]),
+        strong_match_count=int(row["strong_match_count"]),
+        uncertain_count=int(row["uncertain_count"]),
+        conflict_count=int(row["conflict_count"]),
+        decision_reason=None if row["decision_reason"] is None else str(row["decision_reason"]),
+        source=None if row["source"] is None else str(row["source"]),
+        parsed_snapshot=snapshot,
+        started_at=_parse_optional_time(row["started_at"]),
+        fetched_at=_parse_optional_time(row["fetched_at"]),
+        finished_at=_parse_optional_time(row["finished_at"]),
+        promoted_query_id=None if row["promoted_query_id"] is None else int(row["promoted_query_id"]),
+        promoted_page_id=None if row["promoted_page_id"] is None else int(row["promoted_page_id"]),
+    )
+
+
+def _canonical_snapshot_json(snapshot: Mapping[str, object]) -> str:
+    snapshot_dict = dict(snapshot)
+    try:
+        payload = json.dumps(snapshot_dict, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        raise RepositoryError("关键词预览快照不是有效 JSON 数据。") from None
+    restored = _strict_json_object(payload, label="关键词预览快照")
+    if restored != snapshot_dict:
+        raise RepositoryError("关键词预览快照无法无损规范化。")
+    return payload
+
+
+def _hardware_constraint_from_json(value: object) -> HardwareConstraint:
+    payload = _strict_mapping(value, "购买目标硬条件")
+    if set(payload) != {"key", "operator", "value", "unit"}:
+        raise RepositoryError("购买目标硬条件字段集合无效。")
+    return HardwareConstraint(
+        key=_required_string(payload, "key"),
+        operator=ConstraintOperator(_required_string(payload, "operator")),
+        value=_constraint_value(payload["value"]),
+        unit=_optional_string(payload, "unit"),
+    )
+
+
+def _hardware_preference_from_json(value: object) -> HardwarePreference:
+    payload = _strict_mapping(value, "购买目标偏好")
+    if set(payload) != {"key", "desired_value", "strength", "max_premium_cents"}:
+        raise RepositoryError("购买目标偏好字段集合无效。")
+    return HardwarePreference(
+        key=_required_string(payload, "key"),
+        desired_value=_constraint_value(payload["desired_value"]),
+        strength=PreferenceStrength(_required_string(payload, "strength")),
+        max_premium_cents=_optional_integer(payload, "max_premium_cents"),
+    )
+
+
+def _strict_mapping(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise RepositoryError(f"{label}必须是 JSON 对象。")
+    mapping = cast(dict[object, object], value)
+    if not all(isinstance(key, str) for key in mapping):
+        raise RepositoryError(f"{label}包含无效字段名。")
+    return cast(dict[str, object], mapping)
+
+
+def _required_string(payload: dict[str, object], field: str) -> str:
+    value = payload[field]
+    if not isinstance(value, str) or not value:
+        raise RepositoryError(f"字段 {field} 必须是非空文本。")
+    return value
+
+
+def _required_text_value(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise RepositoryError(f"{label}必须是非空文本。")
+    return value
+
+
+def _optional_string(payload: dict[str, object], field: str) -> str | None:
+    value = payload[field]
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise RepositoryError(f"字段 {field} 必须是文本或 null。")
+    return value
+
+
+def _required_integer(payload: dict[str, object], field: str) -> int:
+    value = payload[field]
+    if type(value) is not int:
+        raise RepositoryError(f"字段 {field} 必须是整数。")
+    return value
+
+
+def _optional_integer(payload: dict[str, object], field: str) -> int | None:
+    value = payload[field]
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise RepositoryError(f"字段 {field} 必须是整数或 null。")
+    return value
+
+
+def _required_scalar(payload: dict[str, object], field: str) -> str | int | float | bool:
+    return _scalar_value(payload[field])
+
+
+def _scalar_value(value: object) -> str | int | float | bool:
+    if type(value) not in {str, int, float, bool}:
+        raise RepositoryError("硬件属性值必须是文本、数字或布尔值。")
+    return cast(str | int | float | bool, value)
+
+
+def _constraint_value(value: object) -> str | int | float | bool | tuple[str | int | float | bool, ...]:
+    if isinstance(value, list):
+        return tuple(_scalar_value(item) for item in cast(list[object], value))
+    return _scalar_value(value)
+
+
+def _require_device_profile(value: object) -> DeviceProfile:
+    if not isinstance(value, DeviceProfile):
+        raise RepositoryError("设备档案类型无效。")
+    return value
+
+
+def _require_purchase_goal(value: object) -> PurchaseGoal:
+    if not isinstance(value, PurchaseGoal):
+        raise RepositoryError("购买目标类型无效。")
+    return value
+
+
 def _selection_profile_from_row(row: sqlite3.Row) -> SelectionProfileRecord:
     try:
         payload: object = json.loads(str(row["profile_json"]))
@@ -2284,6 +3312,10 @@ def _string_tuple_field(payload: dict[str, object], field: str) -> tuple[str, ..
 
 
 def _job_from_row(row: sqlite3.Row) -> JobRecord:
+    try:
+        workflow_version = int(row["workflow_version"])
+    except IndexError:
+        workflow_version = 1
     return JobRecord(
         job_id=str(row["job_id"]),
         normalized_request_hash=str(row["normalized_request_hash"]),
@@ -2291,6 +3323,7 @@ def _job_from_row(row: sqlite3.Row) -> JobRecord:
         revision=int(row["revision"]),
         analysis_version=int(row["analysis_version"]),
         analysis_revision=int(row["analysis_revision"]),
+        workflow_version=workflow_version,
         state=TaskState(str(row["state"])),
         coverage_state=str(row["coverage_state"]),
         cache_reused=bool(row["cache_reused"]),

@@ -14,7 +14,7 @@ from typing import Final, TypedDict, cast
 
 from xianyu_shopping_assistant.snapshot_evidence import LATEST_ITEM_SNAPSHOT_EVIDENCE_VIEW_SQL
 
-LATEST_SCHEMA_VERSION: Final = 11
+LATEST_SCHEMA_VERSION: Final = 15
 
 
 class StorageError(RuntimeError):
@@ -1815,6 +1815,483 @@ _MIGRATIONS: Final = (
             """
             CREATE INDEX terminal_enrichment_repair_target_queue
             ON terminal_enrichment_repair_target(job_id, repair_key, kind, item_id, image_id)
+            """,
+        ),
+    ),
+    Migration(
+        version=12,
+        name="add_device_profiles_and_purchase_goals",
+        statements=(
+            """
+            ALTER TABLE research_job
+            ADD COLUMN workflow_version INTEGER NOT NULL DEFAULT 1
+                CHECK (workflow_version IN (1, 2))
+            """,
+            """
+            CREATE TABLE device_profile (
+                profile_id TEXT PRIMARY KEY CHECK (
+                    length(profile_id) BETWEEN 1 AND 64
+                    AND profile_id NOT GLOB '*[^a-z0-9_-]*'
+                ),
+                revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+                profile_hash TEXT NOT NULL CHECK (length(profile_hash) = 64),
+                display_name TEXT NOT NULL CHECK (length(trim(display_name)) BETWEEN 1 AND 160),
+                device_model TEXT NOT NULL CHECK (length(trim(device_model)) BETWEEN 1 AND 160),
+                component_type TEXT NOT NULL CHECK (
+                    component_type IN ('memory', 'storage', 'network_card')
+                ),
+                profile_json TEXT NOT NULL CHECK (
+                    json_valid(profile_json) AND json_type(profile_json) = 'object'
+                ),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            ) STRICT
+            """,
+            """
+            CREATE INDEX device_profile_component_updated
+            ON device_profile(component_type, updated_at DESC, profile_id)
+            """,
+            """
+            CREATE TABLE purchase_goal (
+                job_id TEXT PRIMARY KEY,
+                schema_version INTEGER NOT NULL DEFAULT 1 CHECK (schema_version = 1),
+                goal_hash TEXT NOT NULL CHECK (length(goal_hash) = 64),
+                goal_json TEXT NOT NULL CHECK (
+                    json_valid(goal_json) AND json_type(goal_json) = 'object'
+                ),
+                source TEXT NOT NULL CHECK (source IN ('legacy', 'explicit', 'draft')),
+                device_profile_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                FOREIGN KEY (device_profile_id) REFERENCES device_profile(profile_id) ON DELETE SET NULL
+            ) STRICT
+            """,
+            """
+            CREATE INDEX purchase_goal_profile
+            ON purchase_goal(device_profile_id, updated_at DESC)
+            """,
+        ),
+    ),
+    Migration(
+        version=13,
+        name="add_research_drafts_and_query_probes",
+        statements=(
+            """
+            CREATE TABLE research_draft (
+                draft_id TEXT PRIMARY KEY CHECK (length(draft_id) = 32),
+                request_text TEXT NOT NULL CHECK (length(trim(request_text)) BETWEEN 1 AND 2000),
+                explicit_keyword TEXT CHECK (
+                    explicit_keyword IS NULL OR length(trim(explicit_keyword)) BETWEEN 1 AND 120
+                ),
+                component_type TEXT NOT NULL CHECK (
+                    component_type IN ('memory', 'storage', 'network_card')
+                ),
+                purchase_goal_json TEXT NOT NULL CHECK (
+                    json_valid(purchase_goal_json) AND json_type(purchase_goal_json) = 'object'
+                ),
+                device_profile_id TEXT,
+                state TEXT NOT NULL DEFAULT 'draft' CHECK (
+                    state IN (
+                        'draft', 'calibrating', 'ready', 'needs_user_input',
+                        'started', 'expired'
+                    )
+                ),
+                attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 3),
+                accepted_count INTEGER NOT NULL DEFAULT 0 CHECK (accepted_count BETWEEN 0 AND 2),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                job_id TEXT UNIQUE,
+                FOREIGN KEY (device_profile_id) REFERENCES device_profile(profile_id) ON DELETE SET NULL,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE SET NULL,
+                CHECK (state != 'started' OR job_id IS NOT NULL)
+            ) STRICT
+            """,
+            """
+            CREATE INDEX research_draft_state_expiry
+            ON research_draft(state, expires_at, created_at)
+            """,
+            """
+            CREATE TABLE query_probe (
+                probe_id INTEGER PRIMARY KEY,
+                draft_id TEXT NOT NULL,
+                attempt_number INTEGER NOT NULL CHECK (attempt_number BETWEEN 1 AND 3),
+                keyword TEXT NOT NULL CHECK (length(trim(keyword)) BETWEEN 1 AND 120),
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (
+                    status IN (
+                        'pending', 'collecting', 'accepted', 'rejected', 'partial',
+                        'paused_login', 'paused_risk', 'failed'
+                    )
+                ),
+                budget_event_id INTEGER UNIQUE,
+                content_fingerprint TEXT CHECK (
+                    content_fingerprint IS NULL OR length(content_fingerprint) = 64
+                ),
+                raw_item_count INTEGER NOT NULL DEFAULT 0 CHECK (raw_item_count >= 0),
+                strong_match_count INTEGER NOT NULL DEFAULT 0 CHECK (strong_match_count >= 0),
+                uncertain_count INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_count >= 0),
+                conflict_count INTEGER NOT NULL DEFAULT 0 CHECK (conflict_count >= 0),
+                decision_reason TEXT CHECK (
+                    decision_reason IS NULL OR length(decision_reason) BETWEEN 1 AND 160
+                ),
+                source TEXT CHECK (
+                    source IS NULL OR source IN ('network_response', 'dom_fallback')
+                ),
+                parsed_snapshot_json TEXT CHECK (
+                    parsed_snapshot_json IS NULL
+                    OR (json_valid(parsed_snapshot_json) AND json_type(parsed_snapshot_json) = 'object')
+                ),
+                started_at TEXT,
+                fetched_at TEXT,
+                finished_at TEXT,
+                promoted_query_id INTEGER,
+                promoted_page_id INTEGER,
+                FOREIGN KEY (draft_id) REFERENCES research_draft(draft_id) ON DELETE CASCADE,
+                FOREIGN KEY (budget_event_id) REFERENCES budget_event(budget_event_id) ON DELETE RESTRICT,
+                FOREIGN KEY (promoted_page_id, promoted_query_id)
+                    REFERENCES search_page(page_id, query_id) ON DELETE SET NULL,
+                UNIQUE (draft_id, attempt_number),
+                UNIQUE (draft_id, keyword),
+                CHECK (
+                    (promoted_query_id IS NULL AND promoted_page_id IS NULL)
+                    OR (promoted_query_id IS NOT NULL AND promoted_page_id IS NOT NULL)
+                ),
+                CHECK (
+                    status IN ('pending', 'collecting')
+                    OR (finished_at IS NOT NULL AND decision_reason IS NOT NULL)
+                )
+            ) STRICT
+            """,
+            """
+            CREATE INDEX query_probe_draft_status
+            ON query_probe(draft_id, status, attempt_number)
+            """,
+        ),
+    ),
+    Migration(
+        version=14,
+        name="add_normalized_offers_and_purchase_options",
+        statements=(
+            """
+            CREATE TABLE normalized_offer (
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                analysis_version INTEGER NOT NULL CHECK (analysis_version >= 1),
+                offer_kind TEXT NOT NULL CHECK (
+                    offer_kind IN (
+                        'explicit_bundle', 'single_unit', 'multi_quantity',
+                        'variant_starting_price', 'random_fulfillment', 'unknown'
+                    )
+                ),
+                included_quantity_min INTEGER CHECK (
+                    included_quantity_min IS NULL OR included_quantity_min BETWEEN 1 AND 100
+                ),
+                included_quantity_max INTEGER CHECK (
+                    included_quantity_max IS NULL OR included_quantity_max BETWEEN 1 AND 100
+                ),
+                available_quantity INTEGER CHECK (
+                    available_quantity IS NULL OR available_quantity BETWEEN 0 AND 10000
+                ),
+                unit_price_cents INTEGER CHECK (unit_price_cents IS NULL OR unit_price_cents >= 0),
+                shipping_cents INTEGER CHECK (shipping_cents IS NULL OR shipping_cents >= 0),
+                add_on_cents INTEGER CHECK (add_on_cents IS NULL OR add_on_cents >= 0),
+                total_price_min_cents INTEGER CHECK (
+                    total_price_min_cents IS NULL OR total_price_min_cents >= 0
+                ),
+                total_price_max_cents INTEGER CHECK (
+                    total_price_max_cents IS NULL OR total_price_max_cents >= 0
+                ),
+                price_confidence TEXT NOT NULL CHECK (
+                    price_confidence IN ('explicit', 'derived', 'uncertain')
+                ),
+                seller_id TEXT,
+                part_number TEXT CHECK (part_number IS NULL OR length(part_number) BETWEEN 1 AND 160),
+                evidence_json TEXT NOT NULL CHECK (
+                    json_valid(evidence_json) AND json_type(evidence_json) = 'object'
+                ),
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (job_id, item_id),
+                FOREIGN KEY (job_id, item_id)
+                    REFERENCES research_item(job_id, item_id) ON DELETE CASCADE,
+                CHECK (
+                    included_quantity_min IS NULL OR included_quantity_max IS NULL
+                    OR included_quantity_max >= included_quantity_min
+                ),
+                CHECK (
+                    total_price_min_cents IS NULL OR total_price_max_cents IS NULL
+                    OR total_price_max_cents >= total_price_min_cents
+                )
+            ) STRICT
+            """,
+            """
+            CREATE INDEX normalized_offer_grouping
+            ON normalized_offer(job_id, seller_id, part_number, offer_kind)
+            """,
+            """
+            CREATE TABLE compatibility_evidence (
+                evidence_id INTEGER PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                attribute_key TEXT NOT NULL CHECK (length(attribute_key) BETWEEN 1 AND 80),
+                value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+                source TEXT NOT NULL CHECK (
+                    source IN ('list', 'detail', 'seller', 'image', 'user')
+                ),
+                confidence TEXT NOT NULL CHECK (
+                    confidence IN ('explicit', 'inferred', 'unknown')
+                ),
+                conflict INTEGER NOT NULL DEFAULT 0 CHECK (conflict IN (0, 1)),
+                evidence_text TEXT NOT NULL CHECK (length(evidence_text) BETWEEN 1 AND 500),
+                collected_at TEXT NOT NULL,
+                FOREIGN KEY (job_id, item_id)
+                    REFERENCES research_item(job_id, item_id) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE INDEX compatibility_evidence_lookup
+            ON compatibility_evidence(job_id, item_id, attribute_key, collected_at)
+            """,
+            """
+            CREATE TABLE purchase_option (
+                option_id TEXT PRIMARY KEY CHECK (length(option_id) = 32),
+                job_id TEXT NOT NULL,
+                rank_position INTEGER CHECK (rank_position IS NULL OR rank_position >= 1),
+                option_kind TEXT NOT NULL CHECK (
+                    option_kind IN (
+                        'explicit_bundle', 'same_listing_quantity',
+                        'same_seller_multiple', 'cross_seller_match'
+                    )
+                ),
+                status TEXT NOT NULL CHECK (status IN ('complete', 'conditional', 'rejected')),
+                target_quantity INTEGER NOT NULL CHECK (target_quantity BETWEEN 1 AND 8),
+                total_price_min_cents INTEGER CHECK (
+                    total_price_min_cents IS NULL OR total_price_min_cents >= 0
+                ),
+                total_price_max_cents INTEGER CHECK (
+                    total_price_max_cents IS NULL OR total_price_max_cents >= 0
+                ),
+                compatibility_status TEXT NOT NULL CHECK (
+                    compatibility_status IN ('pass', 'unknown', 'fail')
+                ),
+                pairing_confidence TEXT NOT NULL CHECK (
+                    pairing_confidence IN ('exact', 'likely', 'unknown')
+                ),
+                score REAL,
+                analysis_revision INTEGER NOT NULL CHECK (analysis_revision >= 0),
+                evidence_json TEXT NOT NULL CHECK (
+                    json_valid(evidence_json) AND json_type(evidence_json) = 'object'
+                ),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (job_id) REFERENCES research_job(job_id) ON DELETE CASCADE,
+                UNIQUE (job_id, rank_position),
+                CHECK (
+                    total_price_min_cents IS NULL OR total_price_max_cents IS NULL
+                    OR total_price_max_cents >= total_price_min_cents
+                )
+            ) STRICT
+            """,
+            """
+            CREATE INDEX purchase_option_job_score
+            ON purchase_option(job_id, status, score DESC, option_id)
+            """,
+            """
+            CREATE TABLE purchase_option_item (
+                option_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position BETWEEN 1 AND 8),
+                quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 8),
+                PRIMARY KEY (option_id, item_id),
+                UNIQUE (option_id, position),
+                FOREIGN KEY (option_id) REFERENCES purchase_option(option_id) ON DELETE CASCADE,
+                FOREIGN KEY (job_id, item_id)
+                    REFERENCES research_item(job_id, item_id) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE INDEX purchase_option_item_job
+            ON purchase_option_item(job_id, item_id, option_id)
+            """,
+        ),
+    ),
+    Migration(
+        version=15,
+        name="allow_query_probe_search_gate_binding",
+        statements=(
+            "DROP TRIGGER IF EXISTS platform_gate_fencing_shape_insert",
+            "DROP TRIGGER IF EXISTS platform_gate_fencing_shape_update",
+            "DROP TRIGGER IF EXISTS platform_gate_ledger_match_update",
+            "DROP TRIGGER IF EXISTS budget_event_authorization_match",
+            """
+            CREATE TABLE platform_gate_v15 (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                login_paused INTEGER NOT NULL DEFAULT 0 CHECK (login_paused IN (0, 1)),
+                reason_code TEXT,
+                detected_at TEXT,
+                cleared_at TEXT,
+                clear_confirmation TEXT,
+                active_operation_id TEXT,
+                active_operation_kind TEXT,
+                active_operation_phase TEXT,
+                active_job_id TEXT,
+                active_acquired_at TEXT,
+                active_called_at TEXT,
+                updated_at TEXT NOT NULL,
+                active_worker_owner_id TEXT CHECK (
+                    active_worker_owner_id IS NULL
+                    OR length(active_worker_owner_id) BETWEEN 1 AND 128
+                ),
+                active_fencing_token INTEGER CHECK (
+                    (active_worker_owner_id IS NULL AND active_fencing_token IS NULL)
+                    OR (
+                        active_worker_owner_id IS NOT NULL
+                        AND active_fencing_token IS NOT NULL
+                        AND active_fencing_token >= 1
+                    )
+                ),
+                quarantine_until TEXT,
+                quarantine_reason TEXT CHECK (
+                    (quarantine_until IS NULL AND quarantine_reason IS NULL)
+                    OR (quarantine_until IS NOT NULL AND quarantine_reason IS NOT NULL)
+                ),
+                CHECK (login_paused = 0 OR (reason_code IS NOT NULL AND detected_at IS NOT NULL)),
+                CHECK (
+                    CASE
+                        WHEN active_operation_id IS NULL THEN
+                            active_operation_kind IS NULL
+                            AND active_operation_phase IS NULL
+                            AND active_job_id IS NULL
+                            AND active_acquired_at IS NULL
+                            AND active_called_at IS NULL
+                            AND active_worker_owner_id IS NULL
+                            AND active_fencing_token IS NULL
+                        ELSE
+                            length(active_operation_id) BETWEEN 1 AND 128
+                            AND active_operation_kind IN ('login', 'search', 'detail', 'seller')
+                            AND active_operation_phase IN ('reserved', 'platform_called')
+                            AND active_acquired_at IS NOT NULL
+                            AND (
+                                (active_operation_kind = 'login' AND active_job_id IS NULL)
+                                OR active_operation_kind = 'search'
+                                OR (
+                                    active_operation_kind IN ('detail', 'seller')
+                                    AND active_job_id IS NOT NULL
+                                )
+                            )
+                            AND (
+                                (
+                                    active_operation_phase = 'reserved'
+                                    AND active_called_at IS NULL
+                                )
+                                OR (
+                                    active_operation_phase = 'platform_called'
+                                    AND active_called_at IS NOT NULL
+                                )
+                            )
+                    END
+                ),
+                FOREIGN KEY (active_job_id) REFERENCES research_job(job_id) ON DELETE RESTRICT
+            ) STRICT
+            """,
+            """
+            INSERT INTO platform_gate_v15(
+                singleton_id, login_paused, reason_code, detected_at, cleared_at,
+                clear_confirmation, active_operation_id, active_operation_kind,
+                active_operation_phase, active_job_id, active_acquired_at,
+                active_called_at, updated_at, active_worker_owner_id,
+                active_fencing_token, quarantine_until, quarantine_reason
+            )
+            SELECT
+                singleton_id, login_paused, reason_code, detected_at, cleared_at,
+                clear_confirmation, active_operation_id, active_operation_kind,
+                active_operation_phase, active_job_id, active_acquired_at,
+                active_called_at, updated_at, active_worker_owner_id,
+                active_fencing_token, quarantine_until, quarantine_reason
+            FROM platform_gate
+            """,
+            "DROP TABLE platform_gate",
+            "ALTER TABLE platform_gate_v15 RENAME TO platform_gate",
+            """
+            CREATE TRIGGER platform_gate_fencing_shape_insert
+            BEFORE INSERT ON platform_gate
+            WHEN (
+                NEW.active_operation_id IS NULL
+                AND (NEW.active_worker_owner_id IS NOT NULL OR NEW.active_fencing_token IS NOT NULL)
+            ) OR (
+                NEW.active_operation_kind IN ('search', 'detail', 'seller')
+                AND EXISTS (SELECT 1 FROM worker_lease WHERE lease_name = 'platform')
+                AND (NEW.active_worker_owner_id IS NULL OR NEW.active_fencing_token IS NULL)
+            )
+            BEGIN
+                SELECT RAISE(ABORT, '平台活动槽的 worker fencing 形态无效');
+            END
+            """,
+            """
+            CREATE TRIGGER platform_gate_fencing_shape_update
+            BEFORE UPDATE ON platform_gate
+            WHEN (
+                NEW.active_operation_id IS NULL
+                AND (NEW.active_worker_owner_id IS NOT NULL OR NEW.active_fencing_token IS NOT NULL)
+            ) OR (
+                NEW.active_operation_kind IN ('search', 'detail', 'seller')
+                AND EXISTS (SELECT 1 FROM worker_lease WHERE lease_name = 'platform')
+                AND (NEW.active_worker_owner_id IS NULL OR NEW.active_fencing_token IS NULL)
+            )
+            BEGIN
+                SELECT RAISE(ABORT, '平台活动槽的 worker fencing 形态无效');
+            END
+            """,
+            """
+            CREATE TRIGGER platform_gate_ledger_match_update
+            BEFORE UPDATE OF active_operation_id, active_operation_kind,
+                active_operation_phase, active_job_id,
+                active_worker_owner_id, active_fencing_token
+            ON platform_gate
+            WHEN NEW.active_operation_kind IN ('search', 'detail', 'seller')
+              AND NEW.active_worker_owner_id IS NOT NULL
+              AND NOT EXISTS (
+                    SELECT 1 FROM budget_event b
+                    WHERE b.reservation_id = NEW.active_operation_id
+                      AND b.job_id IS NEW.active_job_id
+                      AND b.navigation_kind = NEW.active_operation_kind
+                      AND b.outcome = NEW.active_operation_phase
+                      AND b.worker_owner_id = NEW.active_worker_owner_id
+                      AND b.worker_fencing_token = NEW.active_fencing_token
+                )
+            BEGIN
+                SELECT RAISE(ABORT, '平台活动槽与预算账本 fencing 不一致');
+            END
+            """,
+            """
+            CREATE TRIGGER budget_event_authorization_match
+            BEFORE UPDATE OF outcome ON budget_event
+            WHEN NEW.outcome = 'platform_called'
+              AND OLD.outcome = 'reserved'
+              AND NOT EXISTS (
+                    SELECT 1 FROM platform_gate g
+                    WHERE g.singleton_id = 1
+                      AND g.active_operation_id = NEW.reservation_id
+                      AND g.active_operation_phase = 'reserved'
+                      AND g.active_job_id IS NEW.job_id
+                      AND g.active_operation_kind = NEW.navigation_kind
+                      AND (
+                            (
+                                NEW.worker_owner_id IS NULL
+                                AND NEW.worker_fencing_token IS NULL
+                                AND g.active_worker_owner_id IS NULL
+                                AND g.active_fencing_token IS NULL
+                            )
+                            OR (
+                                g.active_worker_owner_id = NEW.worker_owner_id
+                                AND g.active_fencing_token = NEW.worker_fencing_token
+                            )
+                          )
+                )
+            BEGIN
+                SELECT RAISE(ABORT, '平台调用授权与活动槽 fencing 不一致');
+            END
             """,
         ),
     ),

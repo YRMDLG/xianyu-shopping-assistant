@@ -19,15 +19,23 @@ from xianyu_shopping_assistant.collector import (
     SearchPageCapture,
 )
 from xianyu_shopping_assistant.models import StopReason, TaskState
+from xianyu_shopping_assistant.purchase import (
+    ComponentType,
+    ConstraintOperator,
+    HardwareConstraint,
+    PurchaseGoal,
+)
 from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository, ResearchRequest
 from xianyu_shopping_assistant.safety import (
     BusinessCode,
+    ChallengeMarker,
     NavigationKind,
     NavigationResponse,
     NavigationScope,
     PlatformNavigationError,
     ReservationDecision,
     ResponseEvidence,
+    RiskPausedError,
     SafetyRepository,
     WorkerLeaseLostError,
 )
@@ -170,6 +178,16 @@ class CollectorContext:
     job_id: str
 
 
+@dataclass(slots=True)
+class PreviewContext:
+    connection: sqlite3.Connection
+    repository: ResearchRepository
+    port: FakeCollectorPort
+    collector: ResearchCollector
+    clock: MutableClock
+    fence: WorkerFence
+
+
 @pytest.fixture
 def collector_context(tmp_path: Path) -> Iterator[CollectorContext]:
     connection = initialize_database(tmp_path / "collector.sqlite3")
@@ -207,6 +225,309 @@ def collector_context(tmp_path: Path) -> Iterator[CollectorContext]:
         )
     finally:
         connection.close()
+
+
+@pytest.fixture
+def preview_context(tmp_path: Path) -> Iterator[PreviewContext]:
+    connection = initialize_database(tmp_path / "preview.sqlite3")
+    repository = ResearchRepository(connection)
+    now = datetime(2026, 8, 5, 4, 30, tzinfo=UTC)
+    clock = MutableClock(now)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("preview-test", now=now)
+    port = FakeCollectorPort({}, {})
+    collector = ResearchCollector(connection, port, clock=clock, login_available=lambda: True)
+    try:
+        yield PreviewContext(
+            connection=connection,
+            repository=repository,
+            port=port,
+            collector=collector,
+            clock=clock,
+            fence=lease.fence,
+        )
+    finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+async def test_calibrated_page_is_promoted_without_another_navigation(
+    preview_context: PreviewContext,
+) -> None:
+    context = preview_context
+    keyword = "DDR4 3200 16G 笔记本内存"
+    goal = _memory_purchase_goal()
+    context.port.set_search_page(
+        (keyword, 1, None),
+        _search_capture(
+            [
+                _search_item(
+                    f"laptop-memory-{index}",
+                    f"品牌{index} DDR4 3200 16G 笔记本内存 SO-DIMM",
+                    "168",
+                )
+                for index in range(10)
+            ],
+            total_count=10,
+        ),
+    )
+    draft = context.repository.create_research_draft(
+        "为 FA506IV 购买两根兼容内存",
+        goal,
+        explicit_keyword=keyword,
+        now=context.clock.value,
+    )
+
+    probe = await context.collector.run_query_probe(
+        draft.draft_id,
+        keyword,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    assert probe.status == "accepted"
+    assert context.port.calls == [PlatformCall("search", keyword, 1, None)]
+
+    created = context.repository.create_or_reuse_job(
+        ResearchRequest(original_keyword=keyword),
+        now=context.clock.value,
+    ).job
+    context.repository.save_purchase_goal(created.job_id, goal, source="draft", now=context.clock.value)
+    context.repository.bind_research_draft_job(draft.draft_id, created.job_id, now=context.clock.value)
+    active = context.repository.compare_and_set_job_state(
+        created.job_id,
+        expected_state=TaskState.QUEUED,
+        expected_revision=created.revision,
+        target_state=TaskState.COLLECTING_SEARCH,
+        coverage_state="collecting",
+        now=context.clock.value,
+    )
+    calls_before = len(context.port.calls)
+    WorkerLeaseRepository(context.connection).heartbeat(context.fence, now=context.clock.value)
+
+    await context.collector.run_step(active, worker_fence=context.fence, now=context.clock.value)
+
+    assert len(context.port.calls) == calls_before
+    promoted = context.repository.get_query_probe(probe.probe_id)
+    assert promoted is not None
+    assert promoted.promoted_query_id is not None
+    assert promoted.promoted_page_id is not None
+    assert context.connection.execute("SELECT count(*) FROM search_page").fetchone()[0] == 1
+    event = context.connection.execute(
+        "SELECT budget_event_id, job_id, outcome FROM budget_event WHERE navigation_kind = 'search'"
+    ).fetchone()
+    assert event is not None
+    assert event["job_id"] is None
+    assert event["outcome"] == "completed"
+    assert (
+        context.connection.execute(
+            "SELECT budget_event_id FROM query_probe WHERE probe_id = ?",
+            (probe.probe_id,),
+        ).fetchone()[0]
+        == event["budget_event_id"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_preview_rejects_desktop_dominated_16x2_without_formal_job(
+    preview_context: PreviewContext,
+) -> None:
+    context = preview_context
+    keyword = "16X2"
+    titles = (
+        "金士顿 DDR4 3200 16G 台式机内存条",
+        "海盗船 DDR4 3200 16GB×2 台式机套条",
+        "三星 DDR4 2666 16G 台式机 DIMM",
+        "服务器 REG ECC 16G 内存",
+        "DDR4 台式机内存散热马甲",
+        "金士顿 16G 台式内存条",
+        "三星 DDR4 3200 16G 笔记本内存 SO-DIMM",
+        "海力士 DDR4 3200 16GB 笔记本内存 SO-DIMM",
+        "DDR4 16G 内存条，规格看图",
+        "笔记本内存盒 空盒",
+    )
+    context.port.set_search_page(
+        (keyword, 1, None),
+        _search_capture(
+            [_search_item(f"mixed-{index}", title, "160") for index, title in enumerate(titles)],
+            total_count=len(titles),
+            next_cursor="must-not-be-visited",
+        ),
+    )
+    draft = context.repository.create_research_draft(
+        "为笔记本购买 16GB×2 内存",
+        _memory_purchase_goal(),
+        explicit_keyword=keyword,
+        now=context.clock.value,
+    )
+
+    probe = await context.collector.run_query_probe(
+        draft.draft_id,
+        keyword,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+
+    assert probe.status == "rejected"
+    assert len(context.port.calls) == 1
+    assert context.port.calls[0] == PlatformCall("search", keyword, 1, None)
+    stored_draft = context.repository.get_research_draft(draft.draft_id)
+    assert stored_draft is not None and stored_draft.job_id is None
+    assert context.connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 0
+    assert context.connection.execute("SELECT count(*) FROM search_page").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        ResponseEvidence(http_status=403),
+        ResponseEvidence(http_status=429),
+        ResponseEvidence(http_status=200, visible_challenge=ChallengeMarker.BAXIA_DIALOG),
+    ],
+)
+async def test_preview_risk_blocks_second_probe_without_external_call(
+    preview_context: PreviewContext,
+    evidence: ResponseEvidence,
+) -> None:
+    context = preview_context
+    first_keyword = "DDR4 3200 16G 笔记本内存"
+    context.port.set_search_page(
+        (first_keyword, 1, None),
+        _search_capture([], total_count=0),
+    )
+    context.port.search_evidence[(first_keyword, 1, None)] = evidence
+    first_draft = context.repository.create_research_draft(
+        "第一次预览",
+        _memory_purchase_goal(),
+        now=context.clock.value,
+    )
+
+    with pytest.raises(RiskPausedError):
+        await context.collector.run_query_probe(
+            first_draft.draft_id,
+            first_keyword,
+            worker_fence=context.fence,
+            now=context.clock.value,
+        )
+    first_probe = context.repository.list_query_probes(first_draft.draft_id)[0]
+    assert first_probe.status == "paused_risk"
+    assert len(context.port.calls) == 1
+
+    second_draft = context.repository.create_research_draft(
+        "第二次预览",
+        _memory_purchase_goal(),
+        now=context.clock.value,
+    )
+    with pytest.raises(RiskPausedError):
+        await context.collector.run_query_probe(
+            second_draft.draft_id,
+            "DDR4 笔记本内存",
+            worker_fence=context.fence,
+            now=context.clock.value,
+        )
+    assert len(context.port.calls) == 1
+    assert context.repository.list_query_probes(second_draft.draft_id) == ()
+
+
+def test_reserved_preview_crash_releases_probe_for_a_new_reservation(
+    preview_context: PreviewContext,
+) -> None:
+    context = preview_context
+    draft = context.repository.create_research_draft(
+        "调用前中断",
+        _memory_purchase_goal(),
+        now=context.clock.value,
+    )
+    probe = context.repository.begin_query_probe(
+        draft.draft_id,
+        "DDR4 笔记本内存",
+        now=context.clock.value,
+    )
+    first_key = f"query-preview-{probe.probe_id}-1"
+    SafetyRepository(context.connection).reserve_query_probe(
+        probe.probe_id,
+        first_key,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    context.clock.value += WORKER_LEASE_TTL + timedelta(milliseconds=1)
+
+    takeover = WorkerLeaseRepository(context.connection).acquire_or_takeover(
+        "preview-takeover-before-call",
+        now=context.clock.value,
+    )
+
+    recovered = context.repository.get_query_probe(probe.probe_id)
+    assert takeover.recovery.reserved_cancelled == 1
+    assert recovered is not None
+    assert recovered.status == "collecting"
+    assert (
+        context.connection.execute(
+            "SELECT budget_event_id FROM query_probe WHERE probe_id = ?",
+            (probe.probe_id,),
+        ).fetchone()[0]
+        is None
+    )
+    assert (
+        context.connection.execute(
+            "SELECT outcome FROM budget_event WHERE reservation_id = ?",
+            (first_key,),
+        ).fetchone()[0]
+        == "cancelled_without_call"
+    )
+
+
+def test_called_preview_crash_fails_probe_and_starts_recovery_quarantine(
+    preview_context: PreviewContext,
+) -> None:
+    context = preview_context
+    draft = context.repository.create_research_draft(
+        "调用后中断",
+        _memory_purchase_goal(),
+        now=context.clock.value,
+    )
+    probe = context.repository.begin_query_probe(
+        draft.draft_id,
+        "DDR4 笔记本内存",
+        now=context.clock.value,
+    )
+    operation_key = f"query-preview-{probe.probe_id}-1"
+    safety = SafetyRepository(context.connection)
+    safety.reserve_query_probe(
+        probe.probe_id,
+        operation_key,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    safety.authorize_query_probe_call(
+        probe.probe_id,
+        operation_key,
+        worker_fence=context.fence,
+        now=context.clock.value,
+    )
+    context.clock.value += WORKER_LEASE_TTL + timedelta(milliseconds=1)
+
+    takeover = WorkerLeaseRepository(context.connection).acquire_or_takeover(
+        "preview-takeover-after-call",
+        now=context.clock.value,
+    )
+
+    recovered = context.repository.get_query_probe(probe.probe_id)
+    stored_draft = context.repository.get_research_draft(draft.draft_id)
+    assert takeover.recovery.platform_called_failed == 1
+    assert takeover.recovery.quarantine_until is not None
+    assert recovered is not None
+    assert (recovered.status, recovered.decision_reason) == (
+        "failed",
+        "worker_crash_after_platform_call",
+    )
+    assert stored_draft is not None and stored_draft.state == "draft"
+    assert (
+        context.connection.execute(
+            "SELECT outcome FROM budget_event WHERE reservation_id = ?",
+            (operation_key,),
+        ).fetchone()[0]
+        == "failed"
+    )
 
 
 @pytest.mark.asyncio
@@ -1785,6 +2106,21 @@ def _search_pages() -> dict[SearchKey, SearchPageCapture]:
             total_count=3,
         ),
     }
+
+
+def _memory_purchase_goal() -> PurchaseGoal:
+    return PurchaseGoal(
+        component_type=ComponentType.MEMORY,
+        target_quantity=2,
+        hard_constraints=(
+            HardwareConstraint("memory.generation", ConstraintOperator.EQUALS, "DDR4"),
+            HardwareConstraint("memory.form_factor", ConstraintOperator.EQUALS, "SO-DIMM"),
+            HardwareConstraint("memory.capacity_gb", ConstraintOperator.EQUALS, 16, "GB"),
+            HardwareConstraint("memory.jedec_speed_mt_s", ConstraintOperator.EQUALS, 3200, "MT/s"),
+            HardwareConstraint("memory.voltage_v", ConstraintOperator.EQUALS, 1.2, "V"),
+            HardwareConstraint("memory.ecc", ConstraintOperator.EQUALS, False),
+        ),
+    )
 
 
 def _search_capture(

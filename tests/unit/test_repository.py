@@ -12,11 +12,23 @@ from typing import Any, cast
 import pytest
 
 import xianyu_shopping_assistant.repository as repository_module
+from xianyu_shopping_assistant.calibration import CalibrationSample, evaluate_keyword_sample
 from xianyu_shopping_assistant.config import load_config
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, StopReason, TaskState
+from xianyu_shopping_assistant.purchase import (
+    ComponentType,
+    ConstraintOperator,
+    DeviceProfile,
+    HardwareAttribute,
+    HardwareConstraint,
+    HardwarePreference,
+    PreferenceStrength,
+    PurchaseGoal,
+)
 from xianyu_shopping_assistant.repository import (
     ITEM_NOT_REDISCOVERED_LABEL,
     CandidateSnapshotChangedError,
+    LegacySingleItemGoal,
     RepositoryError,
     ResearchRepository,
     ResearchRequest,
@@ -34,6 +46,322 @@ def repository(tmp_path: Path) -> Iterator[tuple[ResearchRepository, sqlite3.Con
         yield ResearchRepository(connection), connection, config.paths.encrypted_session_path
     finally:
         connection.close()
+
+
+def _fa506iv_device_profile(*, display_name: str = "FA506IV 内存") -> DeviceProfile:
+    return DeviceProfile(
+        profile_id="fa506iv-memory",
+        display_name=display_name,
+        device_model="ASUS FA506IV",
+        component_type=ComponentType.MEMORY,
+        attributes=(
+            HardwareAttribute("memory.generation", "DDR4"),
+            HardwareAttribute("memory.form_factor", "SO-DIMM"),
+            HardwareAttribute("memory.jedec_speed_mt_s", 3200, "MT/s"),
+            HardwareAttribute("memory.voltage_v", 1.2, "V"),
+            HardwareAttribute("memory.ecc", False),
+        ),
+    )
+
+
+def _fa506iv_purchase_goal() -> PurchaseGoal:
+    return PurchaseGoal(
+        component_type=ComponentType.MEMORY,
+        target_quantity=2,
+        total_budget_max_cents=60_000,
+        hard_constraints=(
+            HardwareConstraint("memory.generation", ConstraintOperator.EQUALS, "DDR4"),
+            HardwareConstraint("memory.form_factor", ConstraintOperator.EQUALS, "SO-DIMM"),
+            HardwareConstraint("memory.capacity_gb", ConstraintOperator.EQUALS, 16, "GB"),
+            HardwareConstraint("memory.jedec_speed_mt_s", ConstraintOperator.EQUALS, 3200, "MT/s"),
+            HardwareConstraint("memory.voltage_v", ConstraintOperator.EQUALS, 1.2, "V"),
+            HardwareConstraint("memory.ecc", ConstraintOperator.EQUALS, False),
+        ),
+        preferences=(
+            HardwarePreference(
+                "memory.device_width",
+                "x8",
+                PreferenceStrength.NORMAL,
+                max_premium_cents=2_000,
+            ),
+        ),
+    )
+
+
+def test_device_profile_upsert_is_versioned_idempotent_and_filterable(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    first_time = datetime(2026, 8, 5, 1, 0, tzinfo=UTC)
+    second_time = first_time + timedelta(minutes=5)
+
+    first = repo.upsert_device_profile(_fa506iv_device_profile(), now=first_time)
+    replayed = repo.upsert_device_profile(_fa506iv_device_profile(), now=second_time)
+    updated = repo.upsert_device_profile(
+        _fa506iv_device_profile(display_name="天选 FA506IV 内存"),
+        now=second_time,
+    )
+
+    assert (first.revision, first.created_at, first.updated_at) == (1, first_time, first_time)
+    assert replayed == first
+    assert updated.revision == 2
+    assert updated.created_at == first_time
+    assert updated.updated_at == second_time
+    assert updated.profile.display_name == "天选 FA506IV 内存"
+    assert repo.list_device_profiles(component_type=ComponentType.MEMORY) == (updated,)
+    assert repo.list_device_profiles(component_type=ComponentType.STORAGE) == ()
+
+
+def test_device_profile_read_rejects_tampered_canonical_payload(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    repo.upsert_device_profile(_fa506iv_device_profile(), now=datetime(2026, 8, 5, 1, 0, tzinfo=UTC))
+    connection.execute("UPDATE device_profile SET profile_json = json_set(profile_json, '$.display_name', '篡改')")
+
+    with pytest.raises(RepositoryError, match="完整性校验失败"):
+        repo.list_device_profiles()
+
+
+def test_purchase_goal_persistence_checks_hash_profile_and_replay(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 8, 5, 1, 0, tzinfo=UTC)
+    job = repo.create_or_reuse_job(ResearchRequest(original_keyword="DDR4 3200 16G 笔记本内存"), now=now).job
+    profile = repo.upsert_device_profile(_fa506iv_device_profile(), now=now)
+    goal = _fa506iv_purchase_goal()
+
+    saved = repo.save_purchase_goal(
+        job.job_id,
+        goal,
+        source="explicit",
+        device_profile_id=profile.profile.profile_id,
+        now=now + timedelta(minutes=1),
+    )
+    replayed = repo.save_purchase_goal(
+        job.job_id,
+        goal,
+        source="explicit",
+        device_profile_id=profile.profile.profile_id,
+        now=now + timedelta(minutes=2),
+    )
+
+    assert replayed == saved
+    assert saved.goal == goal
+    assert saved.goal_hash == goal.canonical_hash
+    assert saved.source == "explicit"
+    assert repo.get_purchase_goal(job.job_id) == saved
+    assert (
+        connection.execute("SELECT workflow_version FROM research_job WHERE job_id = ?", (job.job_id,)).fetchone()[0]
+        == 2
+    )
+
+
+def test_purchase_goal_rejects_incompatible_device_profile(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 8, 5, 1, 0, tzinfo=UTC)
+    job = repo.create_or_reuse_job(ResearchRequest(original_keyword="DDR4 笔记本内存"), now=now).job
+    storage_profile = DeviceProfile(
+        profile_id="fa506iv-storage",
+        display_name="FA506IV 存储",
+        device_model="ASUS FA506IV",
+        component_type=ComponentType.STORAGE,
+        attributes=(HardwareAttribute("storage.interface", "PCIe"),),
+    )
+    repo.upsert_device_profile(storage_profile, now=now)
+
+    with pytest.raises(RepositoryError, match="部件类型不一致"):
+        repo.save_purchase_goal(
+            job.job_id,
+            _fa506iv_purchase_goal(),
+            source="explicit",
+            device_profile_id=storage_profile.profile_id,
+            now=now,
+        )
+
+
+def test_legacy_purchase_goal_is_read_only_single_item_projection(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 8, 5, 1, 0, tzinfo=UTC)
+    profile = SelectionProfile.from_explicit(
+        min_price_cents=200_000,
+        max_price_cents=250_000,
+        condition_terms=("近乎全新",),
+        accepted_credit_levels=("极好", "优秀"),
+    )
+    job = repo.create_or_reuse_job(
+        ResearchRequest(original_keyword="小米 Pad 7S Pro 12+256"),
+        selection_profile=profile,
+        now=now,
+    ).job
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'completed', coverage_state = 'complete', finished_at = ?, updated_at = ?
+        WHERE job_id = ?
+        """,
+        (now.isoformat(timespec="milliseconds"), now.isoformat(timespec="milliseconds"), job.job_id),
+    )
+
+    result = repo.get_purchase_goal(job.job_id)
+
+    assert result.source == "legacy"
+    assert isinstance(result.goal, LegacySingleItemGoal)
+    assert result.goal.target_quantity == 1
+    assert result.goal.selection_profile == profile
+    assert result.goal_hash == result.goal.canonical_hash
+    assert connection.execute("SELECT count(*) FROM purchase_goal").fetchone()[0] == 0
+    assert repo.get_job(job.job_id).workflow_version == 1  # type: ignore[union-attr]
+
+
+def _accepted_memory_probe(keyword: str, goal: PurchaseGoal):
+    samples = tuple(
+        CalibrationSample(
+            item_id=f"{keyword}-{index}",
+            title="三星 DDR4 3200 16G 笔记本内存 SO-DIMM",
+        )
+        for index in range(3)
+    )
+    return evaluate_keyword_sample(keyword, goal, samples)
+
+
+def test_research_draft_preserves_natural_request_explicit_keyword_and_goal(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 8, 5, 2, 0, tzinfo=UTC)
+    profile = repo.upsert_device_profile(_fa506iv_device_profile(), now=now)
+    goal = _fa506iv_purchase_goal()
+
+    draft = repo.create_research_draft(
+        "给 FA506IV 买两条 16GB 内存，总预算 600 元",
+        goal,
+        explicit_keyword="16X2",
+        device_profile_id=profile.profile.profile_id,
+        now=now,
+    )
+
+    assert draft.request_text == "给 FA506IV 买两条 16GB 内存，总预算 600 元"
+    assert draft.explicit_keyword == "16X2"
+    assert draft.purchase_goal == goal
+    assert draft.component_type is ComponentType.MEMORY
+    assert draft.state == "draft"
+    assert (draft.attempt_count, draft.accepted_count, draft.job_id) == (0, 0, None)
+    assert repo.get_research_draft(draft.draft_id) == draft
+
+
+def test_query_probe_three_failures_end_draft_without_formal_job(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 8, 5, 2, 0, tzinfo=UTC)
+    goal = _fa506iv_purchase_goal()
+    draft = repo.create_research_draft("购买笔记本内存", goal, now=now)
+
+    for attempt in range(1, 4):
+        keyword = f"错误词-{attempt}"
+        probe = repo.begin_query_probe(draft.draft_id, keyword, now=now + timedelta(minutes=attempt))
+        decision = evaluate_keyword_sample(keyword, goal, ())
+        settled = repo.complete_query_probe(
+            probe.probe_id,
+            decision,
+            source="network_response",
+            parsed_snapshot={"items": []},
+            fetched_at=now + timedelta(minutes=attempt),
+            now=now + timedelta(minutes=attempt, seconds=1),
+        )
+        assert settled.status == "rejected"
+
+    finished = repo.get_research_draft(draft.draft_id)
+    assert finished is not None
+    assert (finished.state, finished.attempt_count, finished.accepted_count) == ("needs_user_input", 3, 0)
+    assert connection.execute("SELECT count(*) FROM research_job").fetchone()[0] == 0
+    with pytest.raises(RepositoryError, match="当前不能开始"):
+        repo.begin_query_probe(draft.draft_id, "第四次", now=now + timedelta(minutes=5))
+
+
+def test_query_probe_rejects_third_accepted_keyword_before_navigation(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 8, 5, 2, 0, tzinfo=UTC)
+    goal = _fa506iv_purchase_goal()
+    draft = repo.create_research_draft("购买笔记本内存", goal, now=now)
+
+    for attempt, keyword in enumerate(("DDR4 3200 16G 笔记本内存", "三星 DDR4 3200 16G SODIMM"), start=1):
+        probe = repo.begin_query_probe(draft.draft_id, keyword, now=now + timedelta(minutes=attempt))
+        repo.complete_query_probe(
+            probe.probe_id,
+            _accepted_memory_probe(keyword, goal),
+            source="network_response",
+            parsed_snapshot={"items": [{"item_id": f"accepted-{attempt}"}]},
+            fetched_at=now + timedelta(minutes=attempt),
+            now=now + timedelta(minutes=attempt, seconds=1),
+        )
+
+    ready = repo.get_research_draft(draft.draft_id)
+    assert ready is not None
+    assert (ready.state, ready.attempt_count, ready.accepted_count) == ("ready", 2, 2)
+    with pytest.raises(RepositoryError, match="最多保留两个"):
+        repo.begin_query_probe(draft.draft_id, "第三个正确词", now=now + timedelta(minutes=3))
+
+
+def test_query_probe_completion_is_idempotent_for_same_snapshot_and_decision(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 8, 5, 2, 0, tzinfo=UTC)
+    goal = _fa506iv_purchase_goal()
+    draft = repo.create_research_draft("购买笔记本内存", goal, now=now)
+    keyword = "DDR4 3200 16G 笔记本内存"
+    probe = repo.begin_query_probe(draft.draft_id, keyword, now=now)
+    decision = _accepted_memory_probe(keyword, goal)
+    snapshot = {"items": [{"item_id": "one"}]}
+
+    first = repo.complete_query_probe(
+        probe.probe_id,
+        decision,
+        source="dom_fallback",
+        parsed_snapshot=snapshot,
+        fetched_at=now,
+        now=now,
+    )
+    replayed = repo.complete_query_probe(
+        probe.probe_id,
+        decision,
+        source="dom_fallback",
+        parsed_snapshot=snapshot,
+        fetched_at=now + timedelta(minutes=1),
+        now=now + timedelta(minutes=1),
+    )
+
+    assert replayed == first
+    assert repo.get_research_draft(draft.draft_id).accepted_count == 1  # type: ignore[union-attr]
+    assert repo.list_query_probes(draft.draft_id) == (first,)
+
+
+def test_research_draft_expiry_blocks_query_probe_without_navigation_slot(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, _connection, _ = repository
+    now = datetime(2026, 8, 5, 2, 0, tzinfo=UTC)
+    draft = repo.create_research_draft(
+        "购买笔记本内存",
+        _fa506iv_purchase_goal(),
+        now=now,
+        ttl=timedelta(minutes=1),
+    )
+
+    with pytest.raises(RepositoryError, match="已过期"):
+        repo.begin_query_probe(draft.draft_id, "DDR4 笔记本内存", now=now + timedelta(minutes=1))
+    expired = repo.get_research_draft(draft.draft_id)
+    assert expired is not None
+    assert (expired.state, expired.attempt_count) == ("expired", 0)
 
 
 def _insert_repository_search_page(

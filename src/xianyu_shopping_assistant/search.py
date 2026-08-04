@@ -208,6 +208,131 @@ def canonical_payload_fingerprint(payload: object) -> str:
     return sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def restore_query_probe_page(
+    parsed_snapshot: Mapping[str, object],
+    *,
+    expected_content_fingerprint: str,
+) -> ParsedSearchPage:
+    """验真并从预览的原始条目重建第一页，拒绝信任派生商品字段。"""
+    if re.fullmatch(r"[0-9a-f]{64}", expected_content_fingerprint) is None:
+        raise SearchStateError("关键词预览内容指纹无效。")
+    try:
+        normalized = _normalize_json_value(parsed_snapshot)
+    except SearchParseError:
+        raise SearchStateError("关键词预览快照包含无效 JSON 数据。") from None
+    if not isinstance(normalized, dict):
+        raise SearchStateError("关键词预览快照不是结构化对象。")
+    snapshot = cast(dict[str, object], normalized)
+    if canonical_payload_fingerprint(snapshot) != expected_content_fingerprint:
+        raise SearchStateError("关键词预览快照与内容指纹不一致。")
+
+    if snapshot.get("content_fingerprint_version") != _CONTENT_FINGERPRINT_VERSION:
+        raise SearchStateError("关键词预览快照包含不支持的内容指纹版本。")
+    if snapshot.get("item_snapshot_policy") != _ITEM_SNAPSHOT_POLICY:
+        raise SearchStateError("关键词预览快照包含不支持的商品快照策略。")
+    try:
+        source = SearchSource(str(snapshot.get("source")))
+    except ValueError:
+        raise SearchStateError("关键词预览快照包含无效来源。") from None
+
+    raw_item_count = snapshot.get("raw_item_count")
+    raw_entries_truncated = snapshot.get("raw_entries_truncated")
+    raw_entries = snapshot.get("raw_entries")
+    if type(raw_item_count) is not int or raw_item_count < 0:
+        raise SearchStateError("关键词预览快照包含无效原始计数。")
+    if type(raw_entries_truncated) is not bool or raw_entries_truncated is not (raw_item_count > MAX_ITEMS_PER_PAGE):
+        raise SearchStateError("关键词预览快照包含无效截断状态。")
+    if not isinstance(raw_entries, list):
+        raise SearchStateError("关键词预览快照与原始条目数量不一致。")
+    stored_raw_entries = cast(list[object], raw_entries)
+    if len(stored_raw_entries) != min(raw_item_count, MAX_ITEMS_PER_PAGE):
+        raise SearchStateError("关键词预览快照与原始条目数量不一致。")
+
+    reconstructed_items: list[ParsedSearchItem] = []
+    seen_on_page: dict[str, int] = {}
+    item_parser = _parse_network_item if source is SearchSource.NETWORK_RESPONSE else _parse_dom_item
+    try:
+        for position, raw_entry in enumerate(stored_raw_entries, start=1):
+            item, _ = item_parser(raw_entry, position)
+            if item is None:
+                continue
+            existing_index = seen_on_page.get(item.item_id)
+            if existing_index is not None:
+                existing = reconstructed_items[existing_index]
+                if _item_completeness(item) > _item_completeness(existing):
+                    reconstructed_items[existing_index] = replace(item, first_position=existing.first_position)
+                continue
+            seen_on_page[item.item_id] = len(reconstructed_items)
+            reconstructed_items.append(item)
+    except SearchParseError:
+        raise SearchStateError("关键词预览快照无法从原始条目重建商品。") from None
+
+    expected_items = [
+        {
+            "item_id": item.item_id,
+            "title": item.title,
+            "price_cents": item.price_cents,
+            "original_price_cents": item.original_price_cents,
+            "region": item.region,
+            "thumbnail_url": item.thumbnail_url,
+            "raw_position": item.raw_position,
+            "first_position": item.first_position,
+            "list_snapshot": item.list_snapshot,
+        }
+        for item in reconstructed_items
+    ]
+    if snapshot.get("items") != expected_items:
+        raise SearchStateError("关键词预览的派生商品与原始条目不一致。")
+
+    cursor_in = snapshot.get("cursor_in")
+    cursor_out = snapshot.get("cursor_out")
+    if cursor_in is not None:
+        raise SearchStateError("关键词预览只能保存第一页。")
+    if cursor_out is not None and not isinstance(cursor_out, str):
+        raise SearchStateError("关键词预览快照包含无效输出游标。")
+    _validate_cursor(cursor_out, "输出游标")
+    page_number_evidence = snapshot.get("page_number_evidence")
+    if page_number_evidence is not None and (type(page_number_evidence) is not int or page_number_evidence != 1):
+        raise SearchStateError("关键词预览快照不是第一页证据。")
+    has_more = snapshot.get("has_more")
+    if type(has_more) is not bool and has_more is not None:
+        raise SearchStateError("关键词预览快照包含无效分页状态。")
+    platform_item_count = snapshot.get("platform_item_count")
+    if platform_item_count is not None and (type(platform_item_count) is not int or platform_item_count < 0):
+        raise SearchStateError("关键词预览快照包含无效平台计数。")
+
+    issues = _snapshot_issue_tuple(snapshot.get("issues"), "降级原因")
+    fatal_issues = _snapshot_issue_tuple(snapshot.get("fatal_issues"), "致命原因")
+    if any(issue not in issues for issue in fatal_issues):
+        raise SearchStateError("关键词预览快照的致命原因未包含在全部问题中。")
+    if snapshot.get("pagination_safe") is not (not fatal_issues):
+        raise SearchStateError("关键词预览快照的分页安全状态不一致。")
+    if snapshot.get("is_partial") is not bool(issues or fatal_issues):
+        raise SearchStateError("关键词预览快照的覆盖状态不一致。")
+
+    fingerprint = _search_page_content_fingerprint(
+        source=source,
+        raw_item_count=raw_item_count,
+        raw_entries_truncated=raw_entries_truncated,
+        items=reconstructed_items,
+    )
+    return ParsedSearchPage(
+        source=source,
+        items=tuple(reconstructed_items),
+        raw_entries=tuple(stored_raw_entries),
+        raw_item_count=raw_item_count,
+        raw_entries_truncated=raw_entries_truncated,
+        platform_item_count=platform_item_count,
+        cursor_in=None,
+        cursor_out=cursor_out,
+        page_number_evidence=page_number_evidence,
+        has_more=has_more,
+        fingerprint=fingerprint,
+        issues=issues,
+        fatal_issues=fatal_issues,
+    )
+
+
 def parse_search_page(
     network_payload: object | None,
     dom_payload: object | None,
@@ -1716,3 +1841,15 @@ def _merge_platform_count(current: int | None, incoming: int | None) -> int | No
 
 def _deduplicate(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
+
+
+def _snapshot_issue_tuple(value: object, label: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise SearchStateError(f"关键词预览快照包含无效{label}。")
+    raw_issues = cast(list[object], value)
+    if any(not isinstance(item, str) or not item for item in raw_issues):
+        raise SearchStateError(f"关键词预览快照包含无效{label}。")
+    issues = tuple(cast(str, item) for item in raw_issues)
+    if len(set(issues)) != len(issues):
+        raise SearchStateError(f"关键词预览快照包含重复{label}。")
+    return issues

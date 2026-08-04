@@ -59,6 +59,14 @@ EXPECTED_TABLES = {
     "shortlist_refresh_snapshot",
     "terminal_enrichment_repair",
     "terminal_enrichment_repair_target",
+    "device_profile",
+    "purchase_goal",
+    "research_draft",
+    "query_probe",
+    "normalized_offer",
+    "compatibility_evidence",
+    "purchase_option",
+    "purchase_option_item",
     "seller",
     "seller_attempt",
     "seller_snapshot",
@@ -325,6 +333,240 @@ def _insert_v3_job(
     return query_id
 
 
+def test_v12_v13_v14_v15_schema_supports_v02_records(connection: sqlite3.Connection) -> None:
+    job_id = "a" * 32
+    item_id = "memory-item-1"
+    query_id = _insert_v3_job(connection, job_id=job_id, state="completed", coverage_state="complete")
+    profile_json = (
+        '{"attributes":[{"key":"memory.form_factor","unit":null,"value":"SO-DIMM"}],'
+        '"component_type":"memory","device_model":"ASUS FA506IV",'
+        '"display_name":"FA506IV 内存","profile_id":"fa506iv-memory","version":1}'
+    )
+    goal_json = (
+        '{"allowed_option_kinds":["explicit_bundle"],"component_type":"memory",'
+        '"hard_constraints":[{"key":"memory.capacity_gb","operator":"equals",'
+        '"unit":"GB","value":16}],"preferences":[],"target_quantity":2,'
+        '"total_budget_max_cents":60000,"total_budget_min_cents":null,"version":1}'
+    )
+    connection.execute(
+        """
+        INSERT INTO device_profile(
+            profile_id, profile_hash, display_name, device_model,
+            component_type, profile_json, created_at, updated_at
+        ) VALUES ('fa506iv-memory', ?, 'FA506IV 内存', 'ASUS FA506IV', 'memory', ?, ?, ?)
+        """,
+        ("1" * 64, profile_json, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO purchase_goal(
+            job_id, goal_hash, goal_json, source, device_profile_id, created_at, updated_at
+        ) VALUES (?, ?, ?, 'explicit', 'fa506iv-memory', ?, ?)
+        """,
+        (job_id, "2" * 64, goal_json, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_draft(
+            draft_id, request_text, component_type, purchase_goal_json,
+            device_profile_id, state, attempt_count, accepted_count,
+            created_at, updated_at, expires_at
+        ) VALUES (?, '购买 16GB×2 笔记本内存', 'memory', ?, 'fa506iv-memory',
+                  'needs_user_input', 1, 0, ?, ?, ?)
+        """,
+        ("d" * 32, goal_json, _LEGACY_NOW, _LEGACY_NOW, "2026-07-12T05:30:00+00:00"),
+    )
+    connection.execute(
+        """
+        INSERT INTO query_probe(
+            draft_id, attempt_number, keyword, status, content_fingerprint,
+            raw_item_count, strong_match_count, uncertain_count, conflict_count,
+            decision_reason, source, parsed_snapshot_json, started_at, fetched_at, finished_at
+        ) VALUES (?, 1, '16X2', 'rejected', ?, 30, 2, 3, 25,
+                  'conflict_ratio_exceeded', 'network_response', '{}', ?, ?, ?)
+        """,
+        ("d" * 32, "3" * 64, _LEGACY_NOW, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    connection.execute(
+        "INSERT INTO catalog_item(item_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+        (item_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO research_item(
+            job_id, item_id, first_query_id, relevance, detail_status,
+            first_seen_at, last_seen_at
+        ) VALUES (?, ?, ?, 'relevant', 'succeeded', ?, ?)
+        """,
+        (job_id, item_id, query_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO normalized_offer(
+            job_id, item_id, analysis_version, offer_kind,
+            included_quantity_min, included_quantity_max, unit_price_cents,
+            total_price_min_cents, total_price_max_cents, price_confidence,
+            seller_id, part_number, evidence_json, updated_at
+        ) VALUES (?, ?, 1, 'explicit_bundle', 2, 2, 16000, 32000, 32000,
+                  'explicit', 'seller-1', 'M471A2G43AB2-CWE', '{}', ?)
+        """,
+        (job_id, item_id, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO compatibility_evidence(
+            job_id, item_id, attribute_key, value_json, source,
+            confidence, evidence_text, collected_at
+        ) VALUES (?, ?, 'memory.device_width', '"x8"', 'detail',
+                  'explicit', '详情明确标注 1Rx8', ?)
+        """,
+        (job_id, item_id, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO purchase_option(
+            option_id, job_id, rank_position, option_kind, status, target_quantity,
+            total_price_min_cents, total_price_max_cents, compatibility_status,
+            pairing_confidence, score, analysis_revision, evidence_json, created_at, updated_at
+        ) VALUES (?, ?, 1, 'explicit_bundle', 'complete', 2, 32000, 32000,
+                  'pass', 'exact', 88.0, 1, '{}', ?, ?)
+        """,
+        ("o" * 32, job_id, _LEGACY_NOW, _LEGACY_NOW),
+    )
+    connection.execute(
+        """
+        INSERT INTO purchase_option_item(option_id, job_id, item_id, position, quantity)
+        VALUES (?, ?, ?, 1, 2)
+        """,
+        ("o" * 32, job_id, item_id),
+    )
+
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 15
+    assert (
+        connection.execute("SELECT workflow_version FROM research_job WHERE job_id = ?", (job_id,)).fetchone()[0] == 1
+    )
+    assert connection.execute("SELECT count(*) FROM purchase_option_item").fetchone()[0] == 1
+    assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
+
+
+def test_v13_rejects_a_fourth_query_probe(connection: sqlite3.Connection) -> None:
+    goal_json = '{"component_type":"memory","target_quantity":2}'
+    connection.execute(
+        """
+        INSERT INTO research_draft(
+            draft_id, request_text, component_type, purchase_goal_json,
+            state, attempt_count, accepted_count, created_at, updated_at, expires_at
+        ) VALUES (?, 'test', 'memory', ?, 'needs_user_input', 3, 0, ?, ?, ?)
+        """,
+        ("e" * 32, goal_json, _LEGACY_NOW, _LEGACY_NOW, "2026-07-12T05:30:00+00:00"),
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            """
+            INSERT INTO query_probe(
+                draft_id, attempt_number, keyword, status, decision_reason, finished_at
+            ) VALUES (?, 4, '第四次', 'rejected', 'attempt_limit', ?)
+            """,
+            ("e" * 32, _LEGACY_NOW),
+        )
+
+
+def test_v15_migrations_are_idempotent(connection: sqlite3.Connection) -> None:
+    before = tuple(connection.execute("SELECT version, name, checksum FROM schema_migration ORDER BY version"))
+
+    apply_migrations(connection)
+
+    after = tuple(connection.execute("SELECT version, name, checksum FROM schema_migration ORDER BY version"))
+    assert after == before
+    assert [int(row[0]) for row in after] == list(range(1, 16))
+
+
+def test_v14_upgrade_allows_fenced_query_preview_search_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database = open_database(tmp_path / "legacy-v14.sqlite3")
+    migrations = cast(tuple[Migration, ...], cast(Any, storage)._MIGRATIONS)
+    try:
+        with monkeypatch.context() as migration_context:
+            migration_context.setattr(storage, "_MIGRATIONS", migrations[:14])
+            migration_context.setattr(storage, "LATEST_SCHEMA_VERSION", 14)
+            apply_migrations(database)
+        assert get_schema_version(database) == 14
+
+        apply_migrations(database)
+
+        database.execute(
+            """
+            INSERT INTO worker_lease(
+                lease_name, owner_id, acquired_at, heartbeat_at, expires_at, fencing_token
+            ) VALUES ('platform', 'preview-worker', ?, ?, ?, 1)
+            """,
+            (_LEGACY_NOW, _LEGACY_NOW, "2026-07-12T05:30:00+00:00"),
+        )
+        database.execute(
+            """
+            INSERT INTO research_draft(
+                draft_id, request_text, component_type, purchase_goal_json,
+                state, attempt_count, accepted_count, created_at, updated_at, expires_at
+            ) VALUES (?, '预览内存', 'memory', ?, 'calibrating', 1, 0, ?, ?, ?)
+            """,
+            (
+                "f" * 32,
+                '{"component_type":"memory","target_quantity":2}',
+                _LEGACY_NOW,
+                _LEGACY_NOW,
+                "2026-07-12T05:30:00+00:00",
+            ),
+        )
+        probe_id = database.execute(
+            """
+            INSERT INTO query_probe(draft_id, attempt_number, keyword, status, started_at)
+            VALUES (?, 1, 'DDR4 笔记本内存', 'collecting', ?)
+            """,
+            ("f" * 32, _LEGACY_NOW),
+        ).lastrowid
+        event_id = database.execute(
+            """
+            INSERT INTO budget_event(
+                reservation_id, job_id, navigation_kind, units, reserved_at, outcome,
+                job_revision, worker_owner_id, worker_fencing_token
+            ) VALUES ('query-preview-v15', NULL, 'search', 1, ?, 'reserved', 0,
+                      'preview-worker', 1)
+            """,
+            (_LEGACY_NOW,),
+        ).lastrowid
+        database.execute(
+            "UPDATE query_probe SET budget_event_id = ? WHERE probe_id = ?",
+            (event_id, probe_id),
+        )
+        database.execute(
+            """
+            UPDATE platform_gate
+            SET active_operation_id = 'query-preview-v15', active_operation_kind = 'search',
+                active_operation_phase = 'reserved', active_job_id = NULL,
+                active_acquired_at = ?, active_called_at = NULL,
+                active_worker_owner_id = 'preview-worker', active_fencing_token = 1,
+                updated_at = ?
+            WHERE singleton_id = 1
+            """,
+            (_LEGACY_NOW, _LEGACY_NOW),
+        )
+        database.execute(
+            """
+            UPDATE budget_event SET outcome = 'platform_called', platform_called_at = ?
+            WHERE budget_event_id = ?
+            """,
+            (_LEGACY_NOW, event_id),
+        )
+
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 15
+        assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
+    finally:
+        database.close()
+
+
 def _insert_v7_detail_failure(
     database: sqlite3.Connection,
     *,
@@ -515,7 +757,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
     assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert tuple(connection.execute("PRAGMA foreign_key_check")) == ()
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 15
     migration_rows = [
         (int(row["version"]), str(row["name"]), int(row["checksum_length"]))
         for row in connection.execute("SELECT version, name, length(checksum) AS checksum_length FROM schema_migration")
@@ -532,6 +774,10 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
         (9, "add_two_stage_selection_and_shortlist_refresh", 64),
         (10, "backfill_selection_profiles_and_restore_candidate_scan", 64),
         (11, "add_terminal_enrichment_repair_ledger", 64),
+        (12, "add_device_profiles_and_purchase_goals", 64),
+        (13, "add_research_drafts_and_query_probes", 64),
+        (14, "add_normalized_offers_and_purchase_options", 64),
+        (15, "allow_query_probe_search_gate_binding", 64),
     ]
     job_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(research_job)")}
     query_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(query_variant)")}
@@ -610,7 +856,7 @@ def test_initial_migration_enables_wal_foreign_keys_and_strict_tables(connection
 def test_schema_v11_adds_two_stage_selection_and_terminal_repair_storage(
     connection: sqlite3.Connection,
 ) -> None:
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 15
 
     tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
     assert {
@@ -718,7 +964,7 @@ def test_v11_migration_preserves_v10_refresh_rows_and_allows_later_snapshot(
 
     apply_migrations(v10_connection)
 
-    assert get_schema_version(v10_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v10_connection) == LATEST_SCHEMA_VERSION == 15
     after_attempt = dict(
         v10_connection.execute("SELECT * FROM shortlist_refresh_attempt WHERE refresh_attempt_id = 4101").fetchone()
     )
@@ -1103,7 +1349,7 @@ def test_v8_upgrade_conservatively_selects_inflight_eligible_items_without_mutat
 
     apply_migrations(v8_connection)
 
-    assert get_schema_version(v8_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v8_connection) == LATEST_SCHEMA_VERSION == 15
     selected = {
         str(row["item_id"]): (int(row["detail_selected"]), int(row["detail_priority"]))
         for row in v8_connection.execute(
@@ -1173,7 +1419,7 @@ def test_v9_upgrade_backfills_selection_profiles_for_active_paused_and_terminal_
 
     apply_migrations(v9_connection)
 
-    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 15
     migrated_repository = ResearchRepository(v9_connection)
     for job_id, expected in expected_profiles.items():
         profile = migrated_repository.get_selection_profile(job_id)
@@ -1512,7 +1758,7 @@ def test_python_data_migration_failure_rolls_back_and_can_retry(
     monkeypatch.setattr(storage, "_backfill_selection_profiles_v1", original_handler)
     apply_migrations(v9_connection)
 
-    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v9_connection) == LATEST_SCHEMA_VERSION == 15
     assert v9_connection.in_transaction is False
     assert (
         v9_connection.execute("SELECT state FROM research_job WHERE job_id = ?", (job_id,)).fetchone()[0]
@@ -1539,7 +1785,7 @@ def test_migration_is_idempotent(connection: sqlite3.Connection) -> None:
         )
     )
     assert after_schema == before_schema
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
     assert connection.execute("SELECT count(*) FROM risk_state").fetchone()[0] == 1
 
 
@@ -1598,11 +1844,11 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         0,
         0,
     )
-    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v4_connection) == LATEST_SCHEMA_VERSION == 15
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v4_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
-    ][-1] == (11, "add_terminal_enrichment_repair_ledger")
+    ][-1] == (15, "allow_query_probe_search_gate_binding")
     assert tuple(v4_connection.execute("PRAGMA foreign_key_check")) == ()
     assert v4_connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
@@ -1642,7 +1888,7 @@ def test_v4_analysis_marker_upgrade_preserves_data_constraints_and_is_idempotent
         )
         == job_before_repeat
     )
-    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+    assert v4_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
 
 
 def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_jobs(
@@ -1678,7 +1924,7 @@ def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_job
 
     apply_migrations(v6_connection)
 
-    assert get_schema_version(v6_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v6_connection) == LATEST_SCHEMA_VERSION == 15
     table_list = {
         str(row[1]): int(row[5])
         for row in v6_connection.execute("PRAGMA table_list")
@@ -1691,7 +1937,7 @@ def test_v6_upgrade_adds_empty_strict_candidate_scan_tables_without_changing_job
     assert v6_connection.execute("SELECT count(*) FROM candidate_scan_item").fetchone()[0] == 0
     assert tuple(v6_connection.execute("PRAGMA foreign_key_check")) == ()
     apply_migrations(v6_connection)
-    assert v6_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+    assert v6_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
 
 
 def test_v7_upgrade_requeues_only_latest_settled_detail_parse_errors_once(
@@ -1818,7 +2064,7 @@ def test_v7_upgrade_requeues_only_latest_settled_detail_parse_errors_once(
 
     apply_migrations(v7_connection)
 
-    assert get_schema_version(v7_connection) == LATEST_SCHEMA_VERSION == 11
+    assert get_schema_version(v7_connection) == LATEST_SCHEMA_VERSION == 15
     assert tuple(v7_connection.execute("SELECT version, name FROM schema_migration WHERE version = 8").fetchone()) == (
         8,
         "requeue_legacy_detail_parse_errors",
@@ -1884,7 +2130,7 @@ def test_v7_upgrade_requeues_only_latest_settled_detail_parse_errors_once(
             (active_job_id, waiting_job_id),
         )
     } == {active_job_id: 8, waiting_job_id: 4}
-    assert v7_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+    assert v7_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
 
     retry_budget_id = v7_connection.execute(
         """
@@ -2036,7 +2282,7 @@ def test_v2_safety_states_upgrade_fail_closed_without_orphaned_jobs(
             "legacy-reserved": "cancelled_without_call",
             "legacy-called": "failed",
         }
-        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 11
+        assert get_schema_version(database) == LATEST_SCHEMA_VERSION == 15
         assert tuple(database.execute("PRAGMA foreign_key_check")) == ()
     finally:
         database.close()
@@ -2070,7 +2316,7 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         "quarantine_reason",
     } <= gate_columns_after
     assert {"analysis_version", "analysis_revision"} <= job_columns_after
-    assert get_schema_version(v3_connection) == 11
+    assert get_schema_version(v3_connection) == LATEST_SCHEMA_VERSION
     assert [
         (int(row["version"]), str(row["name"]))
         for row in v3_connection.execute("SELECT version, name FROM schema_migration ORDER BY version")
@@ -2086,9 +2332,13 @@ def test_v3_fixture_upgrades_once_and_adds_worker_recovery_and_analysis_columns(
         (9, "add_two_stage_selection_and_shortlist_refresh"),
         (10, "backfill_selection_profiles_and_restore_candidate_scan"),
         (11, "add_terminal_enrichment_repair_ledger"),
+        (12, "add_device_profiles_and_purchase_goals"),
+        (13, "add_research_drafts_and_query_probes"),
+        (14, "add_normalized_offers_and_purchase_options"),
+        (15, "allow_query_probe_search_gate_binding"),
     ]
     apply_migrations(v3_connection)
-    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+    assert v3_connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("kind", ["search", "detail", "seller"])
@@ -3337,8 +3587,8 @@ def test_checksum_drift_and_mid_migration_failure_are_atomic(
         ).fetchone()[0]
         == 0
     )
-    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
-    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 11
+    assert connection.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
+    assert get_schema_version(connection) == LATEST_SCHEMA_VERSION == 15
 
 
 def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> None:
@@ -3358,12 +3608,12 @@ def test_two_connections_can_initialize_the_same_database(tmp_path: Path) -> Non
     with ThreadPoolExecutor(max_workers=2) as executor:
         versions = list(executor.map(initialize_index, range(2)))
 
-    assert versions == [11, 11]
+    assert versions == [LATEST_SCHEMA_VERSION, LATEST_SCHEMA_VERSION]
     reopened = open_database(config.paths.database_path)
     try:
         assert reopened.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert reopened.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == 11
+        assert reopened.execute("SELECT count(*) FROM schema_migration").fetchone()[0] == LATEST_SCHEMA_VERSION
         assert tuple(reopened.execute("PRAGMA foreign_key_check")) == ()
     finally:
         reopened.close()

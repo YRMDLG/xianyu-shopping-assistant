@@ -526,13 +526,14 @@ class WorkerLeaseRepository:
                 """,
                 (int(event["budget_event_id"]),),
             )
-            if active_job_id is None:
-                raise WorkerStorageError("已调用的平台操作缺少研究任务，已停止接管。")
-            self._mark_called_job_partial(
-                active_job_id,
-                operation_scope=operation_scope,
-                now=now,
-            )
+            if operation_scope != "query_preview":
+                if active_job_id is None:
+                    raise WorkerStorageError("已调用的平台操作缺少研究任务，已停止接管。")
+                self._mark_called_job_partial(
+                    active_job_id,
+                    operation_scope=operation_scope,
+                    now=now,
+                )
             quarantine_until = now + WORKER_RECOVERY_QUARANTINE
             existing_quarantine = _parse_optional_time(
                 gate["quarantine_until"],
@@ -700,6 +701,25 @@ class WorkerLeaseRepository:
         )
 
     def _resolve_operation_scope(self, budget_event_id: int, *, operation_kind: str) -> str:
+        if operation_kind == "search":
+            event = self._connection.execute(
+                "SELECT job_id FROM budget_event WHERE budget_event_id = ?",
+                (budget_event_id,),
+            ).fetchone()
+            probe_rows = self._connection.execute(
+                "SELECT count(*) FROM query_probe WHERE budget_event_id = ?",
+                (budget_event_id,),
+            ).fetchone()
+            if event is None or probe_rows is None:
+                raise WorkerStorageError("搜索预算事件缺少恢复身份，已停止接管。")
+            probe_count = int(probe_rows[0])
+            if event["job_id"] is None:
+                if probe_count != 1:
+                    raise WorkerStorageError("草稿预览预算必须且只能绑定一个关键词预览，已停止接管。")
+                return "query_preview"
+            if probe_count != 0:
+                raise WorkerStorageError("正式搜索预算不能绑定草稿预览，已停止接管。")
+            return "search"
         if operation_kind != "detail":
             return operation_kind
         detail_attempt = self._connection.execute(
@@ -715,6 +735,18 @@ class WorkerLeaseRepository:
         return "detail" if detail_attempt is not None else "shortlist_refresh"
 
     def _has_committed_checkpoint(self, budget_event_id: int, *, operation_scope: str) -> bool:
+        if operation_scope == "query_preview":
+            row = self._connection.execute(
+                """
+                SELECT 1 FROM query_probe
+                WHERE budget_event_id = ? AND status IN ('accepted', 'rejected')
+                  AND content_fingerprint IS NOT NULL AND parsed_snapshot_json IS NOT NULL
+                  AND finished_at IS NOT NULL
+                LIMIT 1
+                """,
+                (budget_event_id,),
+            ).fetchone()
+            return row is not None
         if operation_scope == "detail":
             row = self._connection.execute(
                 """
@@ -762,6 +794,47 @@ class WorkerLeaseRepository:
         called: bool,
         now: datetime,
     ) -> None:
+        if operation_scope == "query_preview":
+            probe = self._connection.execute(
+                """
+                SELECT probe.probe_id, probe.draft_id, probe.status, draft.attempt_count
+                FROM query_probe probe
+                JOIN research_draft draft ON draft.draft_id = probe.draft_id
+                WHERE probe.budget_event_id = ?
+                """,
+                (budget_event_id,),
+            ).fetchone()
+            if probe is None or str(probe["status"]) != "collecting":
+                raise WorkerStorageError("遗留草稿预览缺少可恢复检查点，已停止接管。")
+            if not called:
+                cursor = self._connection.execute(
+                    """
+                    UPDATE query_probe SET budget_event_id = NULL
+                    WHERE probe_id = ? AND status = 'collecting' AND budget_event_id = ?
+                    """,
+                    (int(probe["probe_id"]), budget_event_id),
+                )
+                if cursor.rowcount != 1:
+                    raise WorkerStorageError("调用前中断的草稿预览无法释放预算绑定。")
+                return
+            timestamp = _format_time(now)
+            cursor = self._connection.execute(
+                """
+                UPDATE query_probe
+                SET status = 'failed', decision_reason = 'worker_crash_after_platform_call',
+                    finished_at = ?
+                WHERE probe_id = ? AND status = 'collecting' AND budget_event_id = ?
+                """,
+                (timestamp, int(probe["probe_id"]), budget_event_id),
+            )
+            if cursor.rowcount != 1:
+                raise WorkerStorageError("调用后中断的草稿预览无法保守失败。")
+            next_state = "needs_user_input" if int(probe["attempt_count"]) >= 3 else "draft"
+            self._connection.execute(
+                "UPDATE research_draft SET state = ?, updated_at = ? WHERE draft_id = ?",
+                (next_state, timestamp, str(probe["draft_id"])),
+            )
+            return
         if operation_scope not in {"detail", "shortlist_refresh", "seller"}:
             return
         if operation_scope == "detail":

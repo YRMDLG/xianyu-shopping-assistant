@@ -45,129 +45,129 @@
 | 验证预期 | 旧 12 个工具、任务状态和旧请求字段基线全部通过 |
 | 重试次数 | 0/10 |
 | 完成时间 | 2026-08-05 03:16:25 |
-| 备注 | - |
+| 备注 | 首次验证发现 repository.py 后部已有仅限关键字参数的同名 JSON helper，导致新解析路径调用签名冲突；旧任务兼容投影用例已通过。 |
 
-## Phase 1: 采购领域模型 [⭕]
+## Phase 1: 采购领域模型 [已完成]
 
-> 状态: 待办
+> 状态: 已完成
 > 说明: 建立通用硬件档案、报价归一化和购买方案级排序
 
-### Action 1.1: 定义硬件档案与购买目标类型 [⭕]
+### Action 1.1: 定义硬件档案与购买目标类型 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 0.2 |
 | 描述 | 定义 DeviceProfile、PurchaseGoal、约束、偏好及内存/存储/网卡属性注册表 |
 | 涉及文件 | `src/xianyu_shopping_assistant/purchase.py` `tests/unit/test_purchase.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_purchase.py -k "profile or goal or registry"` |
 | 验证预期 | 三类硬件属性校验、硬条件和偏好规范化通过 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 3/10 |
+| 完成时间 | 2026-08-05 03:22:03 |
+| 备注 | pytest、Ruff 和严格 Pyright 已通过；补充格式检查要求机械格式化两个新文件，进入第 3 次修复 |
 
-### Action 1.2: 增加 v0.2 幂等数据库迁移 [⭕]
+### Action 1.2: 增加 v0.2 幂等数据库迁移 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.1 |
 | 描述 | 保存设备档案、购买目标、研究草稿、查询预览、规范报价、兼容证据和购买方案 |
 | 涉及文件 | `src/xianyu_shopping_assistant/storage.py` `tests/unit/test_storage_migrations.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_storage_migrations.py -k "v12 or v13 or v14 or latest"` |
 | 验证预期 | 新库、v11 升级、重复迁移和旧终态读取均通过 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 3/10 |
+| 完成时间 | 2026-08-05 03:30:19 |
+| 备注 | 重试 1：修正旧迁移测试硬编码的 v11 最新版本/总数；重试 2：新增测试按 Ruff 格式化；重试 3：完整迁移回归发现两处 v11 迁移清单/末项期望尚未扩展。最终定向 5 passed，完整迁移回归 48 passed，Ruff、格式和 Pyright 通过。 |
 
-### Action 1.3: 实现设备档案与购买目标仓库 [⭕]
+### Action 1.3: 实现设备档案与购买目标仓库 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.2 |
 | 描述 | 提供档案 upsert/list、购买目标持久化和旧 SelectionProfile 到单件目标的兼容映射 |
 | 涉及文件 | `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_repository.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_repository.py -k "device_profile or purchase_goal or legacy_purchase"` |
 | 验证预期 | 档案版本化、目标哈希和旧任务兼容读取通过 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 4/10 |
+| 完成时间 | 2026-08-05 03:53:16 |
+| 备注 | 重试 1：消除 JSON helper 冲突；重试 2：修正类型收窄/格式；重试 3：旧 schema 行不应强取 workflow_version；重试 4：用明确 IndexError 降级代替 sqlite3.Row.keys() 成员检查。Phase 1 联合回归 132 passed。 |
 
-### Action 1.4: 实现商品报价与数量归一化 [⭕]
+### Action 1.4: 实现商品报价与数量归一化 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.3 |
 | 描述 | 从标题和描述识别套条、单条、拍多件、多规格加价、随机发货、运费和未知价格口径 |
 | 涉及文件 | `src/xianyu_shopping_assistant/purchase.py` `tests/unit/test_purchase.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_purchase.py -k "offer or price or quantity"` |
 | 验证预期 | 套装总价、单价乘数量、加价区间及未知口径不会被误算为最低价 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 1/10 |
+| 完成时间 | 2026-08-05 03:42:12 |
+| 备注 | 计划内 6 项及完整 16 项行为测试、Ruff、Pyright 均通过；补充格式检查要求机械格式化 purchase.py。最终格式复验通过。 |
 
-### Action 1.5: 实现兼容性与组合购买方案生成 [⭕]
+### Action 1.5: 实现兼容性与组合购买方案生成 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.4 |
 | 描述 | 按套条、同商品多件、同卖家同料号、跨卖家同料号生成方案并在方案级评分 |
 | 涉及文件 | `src/xianyu_shopping_assistant/purchase.py` `tests/unit/test_purchase.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_purchase.py -k "compatibility or option or fa506iv"` |
 | 验证预期 | FA506IV 只把满足 16GB×2 硬条件的组合视为完整方案，Rank 仅作为偏好 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 1/10 |
+| 完成时间 | 2026-08-05 03:47:00 |
+| 备注 | 计划内 7 项和完整 23 项行为测试通过；重试 1 修正 Ruff/Pyright 静态问题后全部质量门通过。 |
 
-## Phase 2: 查询校准与 MCP [⭕]
+## Phase 2: 查询校准与 MCP [进行中]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 在正式全量任务前验证关键词，并公开兼容的 v0.2 工具契约
 
-### Action 2.1: 实现关键词校准判定器 [⭕]
+### Action 2.1: 实现关键词校准判定器 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 1.5 |
 | 描述 | 实现最多三次第一页样本、50% 强相关、20% 冲突上限和小样本规则 |
 | 涉及文件 | `src/xianyu_shopping_assistant/calibration.py` `tests/unit/test_calibration.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_calibration.py` |
 | 验证预期 | 16X2 台式机样本被拒绝，笔记本精确词通过，边界样本结论稳定 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-08-05 04:00:11 |
+| 备注 | 重试 1：修正 SO-DIMM 误判并提高强相关规格门槛；重试 2：修正 Counter 不变泛型注解、合并等价分支并格式化。最终 7 passed，Ruff、格式、Pyright 通过。 |
 
-### Action 2.2: 实现研究草稿与预览仓库 [⭕]
+### Action 2.2: 实现研究草稿与预览仓库 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.1 |
 | 描述 | 持久化草稿、尝试次数、样本页和结论，限制总预览导航与最多两个通过关键词 |
 | 涉及文件 | `src/xianyu_shopping_assistant/repository.py` `tests/unit/test_repository.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\unit\test_repository.py -k "research_draft or query_probe"` |
 | 验证预期 | 第四次预览和第三个通过关键词被拒绝，失败草稿不产生正式任务 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-08-05 04:08:09 |
+| 备注 | 重试 1：先提交 expired 状态再拒绝；重试 2：完整 62 项行为回归通过后，将只读嵌套快照参数改为协变 Mapping 并格式化。最终定向 5 passed、完整 62 passed，Ruff、格式、Pyright 通过。 |
 
-### Action 2.3: 接入预览采集并复用通过的第一页 [⭕]
+### Action 2.3: 接入预览采集并复用通过的第一页 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 2.2 |
 | 描述 | 预览只访问第一页并计入安全预算，通过后原样转成正式 query page 1，失败词不再翻页 |
-| 涉及文件 | `src/xianyu_shopping_assistant/collector.py` `src/xianyu_shopping_assistant/search.py` `tests/integration/test_collector.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/collector.py` `src/xianyu_shopping_assistant/search.py` `src/xianyu_shopping_assistant/calibration.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/safety.py` `src/xianyu_shopping_assistant/storage.py` `src/xianyu_shopping_assistant/worker.py` `tests/integration/test_collector.py` `tests/unit/test_storage_migrations.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\integration\test_collector.py -k "preview or calibrated_page"` |
 | 验证预期 | 通过页复用新增导航为 0，失败词总导航为 1，风险后无后续外呼 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-08-05 05:21:54 |
+| 备注 | 草稿预览使用 `job_id=NULL` 的统一搜索预算并绑定唯一 `query_probe`；调用前崩溃可重新预留，调用后崩溃失败并隔离。固定验收 7 passed，相关回归 157 passed，Pyright 0 errors，本 Action 13 个相关文件 Ruff/格式检查通过。全仓 Ruff 仍有未触及的 `tests/contract/test_v02_compatibility.py` 两处既存 SIM300。 |
 
 ### Action 2.4: 扩展 MCP 服务模型与处理器 [⭕]
 

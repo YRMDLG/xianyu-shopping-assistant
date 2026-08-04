@@ -561,6 +561,504 @@ class SafetyRepository:
                 (timestamp, timestamp, *pausable_values),
             )
 
+    def pause_query_probe_for_missing_login(
+        self,
+        probe_id: int,
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """在零平台外呼时暂停当前预览及所有正式活动任务。"""
+        current_time = _ensure_utc(now)
+        timestamp = _format_time(current_time)
+        if type(probe_id) is not int or probe_id < 1:
+            raise SafetyInputError("关键词预览 ID 无效。")
+        self._raise_if_process_failed_closed()
+        self._process_login_paused = True
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            self._raise_if_database_paused()
+            gate = self._connection.execute("SELECT * FROM platform_gate WHERE singleton_id = 1").fetchone()
+            probe = self._connection.execute(
+                """
+                SELECT probe.status, probe.budget_event_id, probe.draft_id, draft.state AS draft_state
+                FROM query_probe probe
+                JOIN research_draft draft ON draft.draft_id = probe.draft_id
+                WHERE probe.probe_id = ?
+                """,
+                (probe_id,),
+            ).fetchone()
+            inflight = self._connection.execute(
+                "SELECT 1 FROM budget_event WHERE outcome IN ('reserved', 'platform_called') LIMIT 1"
+            ).fetchone()
+            if gate is None:
+                raise SafetyStorageError("平台安全闸门缺失，当前进程已停止平台外呼。")
+            if gate["active_operation_id"] is not None or inflight is not None:
+                raise PlatformCallBusyError("已有全局平台调用正在处理，不能切换登录暂停。")
+            if (
+                probe is None
+                or str(probe["status"]) != "collecting"
+                or probe["budget_event_id"] is not None
+                or str(probe["draft_state"]) != "calibrating"
+            ):
+                raise SafetyInputError("关键词预览状态已变化，不能写入登录暂停。")
+            gate_cursor = self._connection.execute(
+                """
+                UPDATE platform_gate
+                SET login_paused = 1, reason_code = 'login_required', detected_at = ?,
+                    cleared_at = NULL, clear_confirmation = NULL, updated_at = ?
+                WHERE singleton_id = 1 AND login_paused = 0
+                """,
+                (timestamp, timestamp),
+            )
+            if gate_cursor.rowcount == 1:
+                self._connection.execute(
+                    """
+                    INSERT INTO risk_event(job_id, event_kind, detected_at, safe_details_json)
+                    VALUES (NULL, 'login_required', ?, '{}')
+                    """,
+                    (timestamp,),
+                )
+            self._connection.execute(
+                """
+                UPDATE query_probe
+                SET status = 'paused_login', decision_reason = 'local_login_required',
+                    finished_at = ?
+                WHERE probe_id = ? AND status = 'collecting' AND budget_event_id IS NULL
+                """,
+                (timestamp, probe_id),
+            )
+            self._connection.execute(
+                """
+                UPDATE research_draft SET state = 'needs_user_input', updated_at = ?
+                WHERE draft_id = ? AND state = 'calibrating'
+                """,
+                (timestamp, str(probe["draft_id"])),
+            )
+            self._pause_active_jobs(
+                target_state=TaskState.PAUSED_LOGIN,
+                pause_reason="本地没有可用登录态，已暂停等待用户扫码。",
+                coverage_conclusion="本地登录态缺失，当前覆盖尚未完成。",
+                timestamp=timestamp,
+            )
+
+    def reserve_query_probe(
+        self,
+        probe_id: int,
+        reservation_id: str,
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> ReservationDecision:
+        """为草稿第一页预览预留搜索预算，不创建临时研究任务。"""
+        current_time = _ensure_utc(now)
+        if type(probe_id) is not int or probe_id < 1:
+            raise SafetyInputError("关键词预览 ID 无效。")
+        _validate_identifier(reservation_id, "预留 ID")
+        self._raise_if_process_blocked()
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            self._raise_if_database_paused()
+            probe = self._query_probe_runtime_row(probe_id)
+            if (
+                str(probe["status"]) != "collecting"
+                or str(probe["draft_state"]) != "calibrating"
+                or current_time >= _parse_time(str(probe["expires_at"]))
+            ):
+                raise SafetyInputError("关键词预览状态已变化，不能预留平台调用。")
+
+            existing = self._connection.execute(
+                "SELECT * FROM budget_event WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["job_id"] is not None
+                    or str(existing["navigation_kind"]) != NavigationKind.SEARCH.value
+                    or probe["budget_event_id"] is None
+                    or int(probe["budget_event_id"]) != int(existing["budget_event_id"])
+                ):
+                    raise ReservationUsedError("预留 ID 已属于其他平台操作。")
+                if str(existing["outcome"]) != ReservationOutcome.RESERVED.value:
+                    raise ReservationUsedError("该关键词预览已经执行或取消，不能重复调用。")
+                self._assert_event_worker_fence(existing, worker_fence)
+                self._assert_active_operation(
+                    reservation_id,
+                    NavigationKind.SEARCH.value,
+                    ReservationOutcome.RESERVED.value,
+                    job_id=None,
+                    worker_fence=worker_fence,
+                )
+                return ReservationDecision(
+                    status=ReservationStatus.GRANTED,
+                    reservation_id=reservation_id,
+                    resume_at=None,
+                    job_revision=0,
+                )
+            if probe["budget_event_id"] is not None:
+                raise ReservationUsedError("关键词预览已有其他预算事件，不能重复预留。")
+            inflight = self._connection.execute(
+                """
+                SELECT 1 FROM budget_event
+                WHERE outcome IN ('reserved', 'platform_called') LIMIT 1
+                """
+            ).fetchone()
+            if inflight is not None:
+                raise PlatformCallBusyError("已有全局平台调用正在处理，请稍后重试。")
+
+            policy = _policy_for_kind(NavigationKind.SEARCH)
+            ready_at = self._calculate_ready_at(NavigationKind.SEARCH, policy, current_time)
+            if ready_at > current_time:
+                return ReservationDecision(
+                    status=ReservationStatus.WAITING,
+                    reservation_id=None,
+                    resume_at=ready_at,
+                    job_revision=0,
+                )
+            event_cursor = self._connection.execute(
+                """
+                INSERT INTO budget_event(
+                    reservation_id, job_id, navigation_kind, units, reserved_at, outcome,
+                    job_revision, worker_owner_id, worker_fencing_token
+                ) VALUES (?, NULL, 'search', 1, ?, 'reserved', 0, ?, ?)
+                """,
+                (
+                    reservation_id,
+                    _format_time(current_time),
+                    worker_fence.owner_id,
+                    worker_fence.fencing_token,
+                ),
+            )
+            budget_event_id = event_cursor.lastrowid
+            if budget_event_id is None:
+                raise SafetyStorageError("预览预算事件缺少数据库标识，当前进程已停止平台外呼。")
+            self._acquire_active_operation(
+                reservation_id,
+                NavigationKind.SEARCH.value,
+                ReservationOutcome.RESERVED.value,
+                job_id=None,
+                acquired_at=current_time,
+                worker_fence=worker_fence,
+            )
+            cursor = self._connection.execute(
+                """
+                UPDATE query_probe SET budget_event_id = ?
+                WHERE probe_id = ? AND status = 'collecting' AND budget_event_id IS NULL
+                """,
+                (int(budget_event_id), probe_id),
+            )
+            if cursor.rowcount != 1:
+                raise SafetyStorageError("关键词预览无法绑定唯一预算事件，当前进程已停止平台外呼。")
+            return ReservationDecision(
+                status=ReservationStatus.GRANTED,
+                reservation_id=reservation_id,
+                resume_at=None,
+                job_revision=0,
+            )
+
+    def authorize_query_probe_call(
+        self,
+        probe_id: int,
+        reservation_id: str,
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """最终复检草稿、预算、单飞槽和 worker 后授权第一页访问。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(reservation_id, "预留 ID")
+        self._raise_if_process_blocked()
+        authorization_error: SafetyError | None = None
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            self._raise_if_database_paused()
+            probe = self._query_probe_runtime_row(probe_id)
+            event = self._query_probe_budget_event(probe_id, reservation_id)
+            if str(event["outcome"]) != ReservationOutcome.RESERVED.value:
+                raise ReservationUsedError("关键词预览授权已经使用，禁止重复外呼。")
+            self._assert_event_worker_fence(event, worker_fence)
+            self._assert_active_operation(
+                reservation_id,
+                NavigationKind.SEARCH.value,
+                ReservationOutcome.RESERVED.value,
+                job_id=None,
+                worker_fence=worker_fence,
+            )
+            stale = (
+                str(probe["status"]) != "collecting"
+                or str(probe["draft_state"]) != "calibrating"
+                or current_time >= _parse_time(str(probe["expires_at"]))
+                or current_time - _parse_time(str(event["reserved_at"])) > _RESERVATION_TTL
+            )
+            if stale:
+                self._connection.execute(
+                    "UPDATE query_probe SET budget_event_id = NULL WHERE probe_id = ? AND budget_event_id = ?",
+                    (probe_id, int(event["budget_event_id"])),
+                )
+                self._connection.execute(
+                    "UPDATE budget_event SET outcome = 'cancelled_without_call' WHERE budget_event_id = ?",
+                    (int(event["budget_event_id"]),),
+                )
+                self._release_active_operation(
+                    reservation_id,
+                    expected_phase=ReservationOutcome.RESERVED.value,
+                    worker_fence=worker_fence,
+                )
+                authorization_error = ReservationUsedError("关键词预览预留已过期或草稿已变化，预留已安全取消。")
+            else:
+                cursor = self._connection.execute(
+                    """
+                    UPDATE budget_event SET outcome = 'platform_called', platform_called_at = ?
+                    WHERE budget_event_id = ? AND outcome = 'reserved'
+                    """,
+                    (_format_time(current_time), int(event["budget_event_id"])),
+                )
+                if cursor.rowcount != 1:
+                    raise ReservationUsedError("关键词预览授权已经使用，禁止重复外呼。")
+                self._advance_active_operation(
+                    reservation_id,
+                    called_at=current_time,
+                    worker_fence=worker_fence,
+                )
+        if authorization_error is not None:
+            raise authorization_error
+
+    def complete_query_probe_call(
+        self,
+        probe_id: int,
+        reservation_id: str,
+        checkpoint: Callable[[sqlite3.Connection, int], None],
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """把预览校准检查点与搜索预算完成原子提交。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(reservation_id, "预留 ID")
+        self._raise_if_process_failed_closed()
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            event = self._query_probe_budget_event(probe_id, reservation_id)
+            if str(event["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value:
+                raise ReservationUsedError("关键词预览不处于可提交状态。")
+            self._assert_event_worker_fence(event, worker_fence)
+            self._assert_active_operation(
+                reservation_id,
+                NavigationKind.SEARCH.value,
+                ReservationOutcome.PLATFORM_CALLED.value,
+                job_id=None,
+                worker_fence=worker_fence,
+            )
+            checkpoint(self._connection, int(event["budget_event_id"]))
+            probe = self._query_probe_runtime_row(probe_id)
+            if str(probe["status"]) not in {"accepted", "rejected"}:
+                raise SafetyStorageError("关键词预览校准检查点未形成终态。")
+            self._assert_worker_lease(worker_fence, current_time)
+            cursor = self._connection.execute(
+                """
+                UPDATE budget_event SET outcome = 'completed'
+                WHERE budget_event_id = ? AND outcome = 'platform_called'
+                  AND worker_owner_id = ? AND worker_fencing_token = ?
+                """,
+                (int(event["budget_event_id"]), worker_fence.owner_id, worker_fence.fencing_token),
+            )
+            if cursor.rowcount != 1:
+                raise WorkerLeaseLostError("worker fencing 已变化，禁止提交关键词预览。")
+            self._release_active_operation(
+                reservation_id,
+                expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
+            )
+
+    def fail_query_probe_call(
+        self,
+        probe_id: int,
+        reservation_id: str,
+        checkpoint: Callable[[sqlite3.Connection, int], None],
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+        fail_closed: bool = False,
+    ) -> None:
+        """把已调用的预览失败与草稿检查点原子收敛。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(reservation_id, "预留 ID")
+        self._raise_if_process_failed_closed()
+        try:
+            with self._transaction():
+                self._assert_worker_lease(worker_fence, current_time)
+                event = self._query_probe_budget_event(probe_id, reservation_id)
+                if str(event["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value:
+                    raise ReservationUsedError("关键词预览不处于可结束状态。")
+                self._assert_event_worker_fence(event, worker_fence)
+                self._assert_active_operation(
+                    reservation_id,
+                    NavigationKind.SEARCH.value,
+                    ReservationOutcome.PLATFORM_CALLED.value,
+                    job_id=None,
+                    worker_fence=worker_fence,
+                )
+                checkpoint(self._connection, int(event["budget_event_id"]))
+                self._assert_query_probe_failed_checkpoint(probe_id, int(event["budget_event_id"]))
+                self._connection.execute(
+                    "UPDATE budget_event SET outcome = 'failed' WHERE budget_event_id = ?",
+                    (int(event["budget_event_id"]),),
+                )
+                self._release_active_operation(
+                    reservation_id,
+                    expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                    worker_fence=worker_fence,
+                )
+        finally:
+            if fail_closed:
+                self._process_latch.trip()
+
+    def cancel_query_probe_without_call(
+        self,
+        probe_id: int,
+        reservation_id: str,
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """释放尚未授权的预览预算，并允许同一 probe 稍后重新预留。"""
+        current_time = _ensure_utc(now)
+        _validate_identifier(reservation_id, "预留 ID")
+        self._raise_if_process_failed_closed()
+        with self._transaction():
+            self._assert_worker_lease(worker_fence, current_time)
+            event = self._query_probe_budget_event(probe_id, reservation_id)
+            if str(event["outcome"]) != ReservationOutcome.RESERVED.value:
+                raise ReservationUsedError("已经发生的关键词预览不能释放预算。")
+            self._assert_event_worker_fence(event, worker_fence)
+            self._assert_active_operation(
+                reservation_id,
+                NavigationKind.SEARCH.value,
+                ReservationOutcome.RESERVED.value,
+                job_id=None,
+                worker_fence=worker_fence,
+            )
+            self._connection.execute(
+                "UPDATE query_probe SET budget_event_id = NULL WHERE probe_id = ? AND budget_event_id = ?",
+                (probe_id, int(event["budget_event_id"])),
+            )
+            self._connection.execute(
+                "UPDATE budget_event SET outcome = 'cancelled_without_call' WHERE budget_event_id = ?",
+                (int(event["budget_event_id"]),),
+            )
+            self._release_active_operation(
+                reservation_id,
+                expected_phase=ReservationOutcome.RESERVED.value,
+                worker_fence=worker_fence,
+            )
+
+    def trip_query_probe_pause(
+        self,
+        probe_id: int,
+        reservation_id: str,
+        signal: RiskSignal,
+        checkpoint: Callable[[sqlite3.Connection, int], None],
+        *,
+        worker_fence: WorkerFenceIdentity,
+        now: datetime | None = None,
+    ) -> None:
+        """原子暂停预览、全局安全闸门及全部正式活动任务。"""
+        current_time = _ensure_utc(now)
+        _validate_risk_signal(signal)
+        if signal.kind is RiskKind.LOGIN_REQUIRED:
+            self._process_login_paused = True
+        else:
+            self._process_risk_paused = True
+        timestamp = _format_time(current_time)
+        checkpoint_failed = False
+        with self._trip_failure_guard(), self._transaction():
+            self._assert_worker_risk_identity(worker_fence, current_time)
+            event = self._query_probe_budget_event(probe_id, reservation_id)
+            if str(event["outcome"]) != ReservationOutcome.PLATFORM_CALLED.value:
+                raise SafetyInputError("风险信号没有对应的已授权关键词预览。")
+            self._assert_event_worker_fence(event, worker_fence)
+            self._assert_active_operation(
+                reservation_id,
+                NavigationKind.SEARCH.value,
+                ReservationOutcome.PLATFORM_CALLED.value,
+                job_id=None,
+                worker_fence=worker_fence,
+            )
+            if signal.kind is RiskKind.LOGIN_REQUIRED:
+                gate_cursor = self._connection.execute(
+                    """
+                    UPDATE platform_gate
+                    SET login_paused = 1, reason_code = 'login_required', detected_at = ?,
+                        cleared_at = NULL, clear_confirmation = NULL, updated_at = ?
+                    WHERE singleton_id = 1 AND login_paused = 0
+                    """,
+                    (timestamp, timestamp),
+                )
+                target_state = TaskState.PAUSED_LOGIN
+                probe_status = "paused_login"
+                pause_reason = "登录态失效，已暂停等待用户扫码。"
+                conclusion = "登录失效导致当前覆盖不完整。"
+            else:
+                gate_cursor = self._connection.execute(
+                    """
+                    UPDATE risk_state
+                    SET paused = 1, reason_code = ?, detected_at = ?, cleared_at = NULL,
+                        clear_confirmation = NULL, updated_at = ?
+                    WHERE singleton_id = 1 AND paused = 0
+                    """,
+                    (signal.kind.value, timestamp, timestamp),
+                )
+                target_state = TaskState.PAUSED_RISK
+                probe_status = "paused_risk"
+                pause_reason = "检测到平台风险，已停止全部平台外呼。"
+                conclusion = "平台风险导致当前覆盖不完整。"
+            if gate_cursor.rowcount == 1:
+                self._connection.execute(
+                    """
+                    INSERT INTO risk_event(job_id, event_kind, detected_at, safe_details_json)
+                    VALUES (NULL, ?, ?, ?)
+                    """,
+                    (signal.kind.value, timestamp, _safe_signal_json(NavigationKind.SEARCH, signal)),
+                )
+            self._connection.execute("SAVEPOINT query_probe_risk_checkpoint")
+            try:
+                checkpoint(self._connection, int(event["budget_event_id"]))
+                self._assert_query_probe_failed_checkpoint(probe_id, int(event["budget_event_id"]))
+            except Exception:
+                self._connection.execute("ROLLBACK TO SAVEPOINT query_probe_risk_checkpoint")
+                self._connection.execute("RELEASE SAVEPOINT query_probe_risk_checkpoint")
+                checkpoint_failed = True
+                self._fallback_query_probe_failure(
+                    probe_id,
+                    budget_event_id=int(event["budget_event_id"]),
+                    status=probe_status,
+                    reason=signal.kind.value,
+                    timestamp=timestamp,
+                )
+            else:
+                self._connection.execute("RELEASE SAVEPOINT query_probe_risk_checkpoint")
+            self._connection.execute(
+                "UPDATE budget_event SET outcome = 'failed' WHERE budget_event_id = ?",
+                (int(event["budget_event_id"]),),
+            )
+            self._connection.execute(
+                "UPDATE budget_event SET outcome = 'cancelled_without_call' WHERE outcome = 'reserved'"
+            )
+            self._release_active_operation(
+                reservation_id,
+                expected_phase=ReservationOutcome.PLATFORM_CALLED.value,
+                worker_fence=worker_fence,
+            )
+            self._pause_active_jobs(
+                target_state=target_state,
+                pause_reason=pause_reason,
+                coverage_conclusion=conclusion,
+                timestamp=timestamp,
+            )
+        if checkpoint_failed:
+            self._process_latch.trip()
+            raise SafetyStorageError("风险暂停已持久化，但预览失败检查点使用了保守降级，当前进程已停止外呼。")
+
     def reserve(
         self,
         job_id: str,
@@ -1856,6 +2354,116 @@ class SafetyRepository:
             task_used=task_used,
         )
 
+    def _query_probe_runtime_row(self, probe_id: int) -> sqlite3.Row:
+        row = self._connection.execute(
+            """
+            SELECT probe.*, draft.state AS draft_state, draft.expires_at,
+                   draft.attempt_count AS draft_attempt_count
+            FROM query_probe probe
+            JOIN research_draft draft ON draft.draft_id = probe.draft_id
+            WHERE probe.probe_id = ?
+            """,
+            (probe_id,),
+        ).fetchone()
+        if row is None:
+            raise SafetyInputError("关键词预览不存在。")
+        return row
+
+    def _query_probe_budget_event(self, probe_id: int, reservation_id: str) -> sqlite3.Row:
+        probe = self._query_probe_runtime_row(probe_id)
+        if probe["budget_event_id"] is None:
+            raise SafetyInputError("关键词预览尚未绑定预算事件。")
+        event = self._connection.execute(
+            "SELECT * FROM budget_event WHERE budget_event_id = ? AND reservation_id = ?",
+            (int(probe["budget_event_id"]), reservation_id),
+        ).fetchone()
+        if event is None or event["job_id"] is not None or str(event["navigation_kind"]) != NavigationKind.SEARCH.value:
+            raise SafetyStorageError("关键词预览与搜索预算事件绑定不一致。")
+        return event
+
+    def _assert_query_probe_failed_checkpoint(self, probe_id: int, budget_event_id: int) -> None:
+        probe = self._connection.execute(
+            """
+            SELECT status, decision_reason, finished_at, budget_event_id
+            FROM query_probe WHERE probe_id = ?
+            """,
+            (probe_id,),
+        ).fetchone()
+        if (
+            probe is None
+            or probe["budget_event_id"] is None
+            or int(probe["budget_event_id"]) != budget_event_id
+            or str(probe["status"]) not in {"partial", "paused_login", "paused_risk", "failed"}
+            or probe["decision_reason"] is None
+            or probe["finished_at"] is None
+        ):
+            raise SafetyStorageError("关键词预览失败检查点未完整结算。")
+
+    def _fallback_query_probe_failure(
+        self,
+        probe_id: int,
+        *,
+        budget_event_id: int,
+        status: str,
+        reason: str,
+        timestamp: str,
+    ) -> None:
+        probe = self._query_probe_runtime_row(probe_id)
+        cursor = self._connection.execute(
+            """
+            UPDATE query_probe
+            SET status = ?, decision_reason = ?, finished_at = ?
+            WHERE probe_id = ? AND status = 'collecting' AND budget_event_id = ?
+            """,
+            (status, reason, timestamp, probe_id, budget_event_id),
+        )
+        if cursor.rowcount != 1:
+            raise SafetyStorageError("关键词预览保守失败检查点无法持久化。")
+        next_state = (
+            "needs_user_input"
+            if status in {"paused_login", "paused_risk"} or int(probe["draft_attempt_count"]) >= 3
+            else "draft"
+        )
+        self._connection.execute(
+            "UPDATE research_draft SET state = ?, updated_at = ? WHERE draft_id = ?",
+            (next_state, timestamp, str(probe["draft_id"])),
+        )
+
+    def _pause_active_jobs(
+        self,
+        *,
+        target_state: TaskState,
+        pause_reason: str,
+        coverage_conclusion: str,
+        timestamp: str,
+    ) -> None:
+        placeholders = ",".join("?" for _ in _PAUSABLE_PLATFORM_STATES)
+        pausable_values = tuple(state.value for state in sorted(_PAUSABLE_PLATFORM_STATES, key=str))
+        self._connection.execute(
+            f"""
+            UPDATE research_job
+            SET blocked_from_state = CASE
+                    WHEN state = 'waiting_budget' THEN blocked_from_state ELSE state
+                END,
+                state = ?, pause_reason = ?,
+                resume_at = CASE WHEN state = 'waiting_budget' THEN resume_at ELSE NULL END,
+                coverage_state = CASE
+                    WHEN coverage_state = 'not_started' THEN coverage_state ELSE 'partial'
+                END,
+                coverage_conclusion = ?, updated_at = ?,
+                started_at = COALESCE(started_at, ?), revision = revision + 1
+            WHERE state IN ({placeholders})
+            """,
+            (
+                target_state.value,
+                pause_reason,
+                coverage_conclusion,
+                timestamp,
+                timestamp,
+                *pausable_values,
+            ),
+        )
+
     def _acquire_active_operation(
         self,
         operation_id: str,
@@ -2448,6 +3056,176 @@ class GuardedPlatformNavigator:
     def _stage_time(self, unfenced_time: datetime | None) -> datetime | None:
         if self._worker_fence is None:
             return unfenced_time
+        return _ensure_utc(self._clock())
+
+
+class GuardedQueryProbeNavigator:
+    """为无正式 job 的关键词第一页预览提供完整安全状态机。"""
+
+    def __init__(
+        self,
+        repository: SafetyRepository,
+        worker_fence: WorkerFenceIdentity,
+        *,
+        operation_timeout_seconds: float = RESEARCH_TRANSPORT_TIMEOUT_SECONDS,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if operation_timeout_seconds <= 0:
+            raise SafetyInputError("平台传输超时必须大于零。")
+        self._repository = repository
+        self._worker_fence = worker_fence
+        self._operation_timeout_seconds = operation_timeout_seconds
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._platform_lock = asyncio.Lock()
+
+    async def execute[T](
+        self,
+        *,
+        probe_id: int,
+        operation_key: str,
+        operation: Callable[[], Awaitable[NavigationResponse[T]]],
+        commit_success: Callable[[sqlite3.Connection, T, int], None],
+        failure_checkpoint: Callable[[sqlite3.Connection, int, str, str], None],
+        now: datetime | None = None,
+    ) -> T:
+        """只访问第一页，并在返回前原子结算 probe 与统一预算账本。"""
+        async with self._platform_lock:
+            reserve_time = self._stage_time(now)
+            decision = self._repository.reserve_query_probe(
+                probe_id,
+                operation_key,
+                worker_fence=self._worker_fence,
+                now=reserve_time,
+            )
+            if decision.status is ReservationStatus.WAITING:
+                if decision.resume_at is None:
+                    raise SafetyStorageError("预览预算等待结果缺少恢复时间。")
+                raise BudgetWaitingError(decision.resume_at)
+            self._repository.authorize_query_probe_call(
+                probe_id,
+                operation_key,
+                worker_fence=self._worker_fence,
+                now=self._stage_time(now),
+            )
+            try:
+                async with asyncio.timeout(self._operation_timeout_seconds):
+                    raw_response = await operation()
+            except RiskHandoffError as error:
+                self._trip_pause(
+                    probe_id,
+                    operation_key,
+                    error.signal,
+                    failure_checkpoint,
+                    now=now,
+                )
+                if error.cancelled:
+                    raise asyncio.CancelledError from None
+                if error.signal.kind is RiskKind.LOGIN_REQUIRED:
+                    raise LoginPausedError("登录态失效，已持久暂停并停止后续平台外呼。") from None
+                raise RiskPausedError("检测到平台风险，已持久暂停并停止后续平台外呼。") from None
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                raise PlatformNavigationError("预览导航超过固定超时，调用结果未知且禁止自动重试。") from None
+            except SafetyInputError:
+                self._fail_call(
+                    probe_id,
+                    operation_key,
+                    failure_checkpoint,
+                    reason="invalid_transport_evidence",
+                    fail_closed=True,
+                    now=now,
+                )
+                raise SafetyStorageError("预览传输证据无效，当前进程已停止平台外呼。") from None
+            except Exception:
+                self._fail_call(
+                    probe_id,
+                    operation_key,
+                    failure_checkpoint,
+                    reason="platform_navigation_failed",
+                    now=now,
+                )
+                raise PlatformNavigationError("关键词预览导航失败，原始异常已丢弃。") from None
+
+            try:
+                response = cast(NavigationResponse[T], _require_navigation_response(raw_response))
+                signal = classify_risk(response.evidence)
+            except (SafetyInputError, TypeError):
+                self._fail_call(
+                    probe_id,
+                    operation_key,
+                    failure_checkpoint,
+                    reason="invalid_transport_evidence",
+                    fail_closed=True,
+                    now=now,
+                )
+                raise SafetyStorageError("预览传输证据无效，当前进程已停止平台外呼。") from None
+            if signal is not None:
+                self._trip_pause(
+                    probe_id,
+                    operation_key,
+                    signal,
+                    failure_checkpoint,
+                    now=now,
+                )
+                if signal.kind is RiskKind.LOGIN_REQUIRED:
+                    raise LoginPausedError("登录态失效，已持久暂停并停止后续平台外呼。")
+                raise RiskPausedError("检测到平台风险，已持久暂停并停止后续平台外呼。")
+
+            self._repository.complete_query_probe_call(
+                probe_id,
+                operation_key,
+                lambda connection, event_id: commit_success(connection, response.value, event_id),
+                worker_fence=self._worker_fence,
+                now=self._stage_time(now),
+            )
+            return response.value
+
+    def _fail_call(
+        self,
+        probe_id: int,
+        operation_key: str,
+        failure_checkpoint: Callable[[sqlite3.Connection, int, str, str], None],
+        *,
+        reason: str,
+        fail_closed: bool = False,
+        now: datetime | None,
+    ) -> None:
+        self._repository.fail_query_probe_call(
+            probe_id,
+            operation_key,
+            lambda connection, event_id: failure_checkpoint(connection, event_id, "failed", reason),
+            worker_fence=self._worker_fence,
+            now=self._stage_time(now),
+            fail_closed=fail_closed,
+        )
+
+    def _trip_pause(
+        self,
+        probe_id: int,
+        operation_key: str,
+        signal: RiskSignal,
+        failure_checkpoint: Callable[[sqlite3.Connection, int, str, str], None],
+        *,
+        now: datetime | None,
+    ) -> None:
+        status = "paused_login" if signal.kind is RiskKind.LOGIN_REQUIRED else "paused_risk"
+        self._repository.trip_query_probe_pause(
+            probe_id,
+            operation_key,
+            signal,
+            lambda connection, event_id: failure_checkpoint(
+                connection,
+                event_id,
+                status,
+                signal.kind.value,
+            ),
+            worker_fence=self._worker_fence,
+            now=self._stage_time(now),
+        )
+
+    def _stage_time(self, unfenced_time: datetime | None) -> datetime:
+        del unfenced_time
         return _ensure_utc(self._clock())
 
 
