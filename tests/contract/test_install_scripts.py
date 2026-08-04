@@ -460,6 +460,47 @@ def test_install_uses_fixed_user_paths_without_mutating_path_launcher_or_system_
     assert "reg.exe export" not in lower and "reg.exe import" not in lower
 
 
+def test_install_and_update_stop_companion_before_runtime_switch() -> None:
+    for script_path in (INSTALL_PATH, UPDATE_PATH):
+        script = _script_text(script_path)
+        stop_call = re.search(r"(?im)^\s*Stop-InstalledCompanion\s*$", script)
+        assert stop_call is not None
+        lock_position = script.index("Enter-ExclusiveLifecycleLock")
+        recovery_position = script.index("Invoke-LifecycleTransactionRecovery", stop_call.start())
+        assert lock_position < stop_call.start() < recovery_position
+        assert script.index("Assert-NoFixedRuntimeProcess", stop_call.end()) < recovery_position
+        assert "xianyu_shopping_assistant.companion_client stop --confirm" in script
+        assert "companion-auth.dpapi" in script
+        assert "$VenvPythonw" in script and "pythonw.exe" in script
+        assert "Name = 'python.exe' OR Name = 'pythonw.exe'" in script
+
+
+def test_lifecycle_scripts_install_no_service_scheduled_task_or_autostart() -> None:
+    combined = "\n".join(_script_text(path) for path in (INSTALL_PATH, UPDATE_PATH))
+    for forbidden in (
+        r"(?i)\bNew-Service\b",
+        r"(?i)\bsc(?:\.exe)?\s+create\b",
+        r"(?i)\bRegister-ScheduledTask\b",
+        r"(?i)\bschtasks(?:\.exe)?\b",
+        r"(?i)CurrentVersion\\Run(?:Once)?\b",
+        r"(?i)Start Menu\\Programs\\Startup",
+    ):
+        assert re.search(forbidden, combined) is None
+
+
+def test_update_rollback_after_companion_stop_uses_existing_transaction_recovery() -> None:
+    update = _script_text(UPDATE_PATH)
+    stop_call = re.search(r"(?im)^\s*Stop-InstalledCompanion\s*$", update)
+    assert stop_call is not None
+    journal_position = update.index("New-LifecycleTransactionJournal", stop_call.end())
+    switch_position = update.index("Switch-FixedDirectory -LivePath $VenvRoot", journal_position)
+    catch_position = update.index("catch {", switch_position)
+    rollback_position = update.index("Invoke-LifecycleTransactionRecovery", catch_position)
+    assert stop_call.start() < journal_position < switch_position < catch_position < rollback_position
+    assert "-ForceRollback" in update[rollback_position : rollback_position + 700]
+    assert not re.search(r"(?i)Remove-(?:Item|SafeDirectory)[^\r\n]*CompanionAuthPath", update)
+
+
 def test_install_requires_hash_locked_dependencies_and_no_deps_project_install() -> None:
     install = _script_text(INSTALL_PATH)
     lock = LOCK_PATH.read_text(encoding="utf-8")

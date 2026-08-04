@@ -16,9 +16,17 @@ from xianyu_shopping_assistant.companion import (
     CompanionHost,
     WindowsCompanionMutex,
 )
-from xianyu_shopping_assistant.ipc import IPC_AUTH_TOKEN_BYTES, PipeAddress, ServeOutcome
+from xianyu_shopping_assistant.companion_client import stop_existing_companion
+from xianyu_shopping_assistant.config import load_config
+from xianyu_shopping_assistant.ipc import (
+    IPC_AUTH_TOKEN_BYTES,
+    NamedPipeServer,
+    PipeAddress,
+    ServeOutcome,
+)
 from xianyu_shopping_assistant.registry import RegistryResult
 from xianyu_shopping_assistant.runtime import RuntimeActivitySnapshot
+from xianyu_shopping_assistant.session import WindowsDpapiProtector
 
 
 class ReversingProtector:
@@ -255,3 +263,31 @@ def test_companion_auth_store_encrypts_and_reuses_token(tmp_path: Path) -> None:
     assert second == first
     assert first not in path.read_bytes()
     assert store.load() == first
+
+
+@pytest.mark.asyncio
+async def test_stop_existing_companion_uses_authenticated_pipe_without_starting_replacement(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    config.paths.ensure_directories()
+    runtime = FakeRuntime(_activity(nonterminal=1, waiting=0))
+    auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
+
+    def server_factory(address: PipeAddress, token: bytes) -> NamedPipeServer:
+        return NamedPipeServer(address, token, timeout_seconds=2)
+
+    host = CompanionHost(
+        runtime_factory=lambda: runtime,
+        auth_provider=auth_store,
+        singleton=WindowsCompanionMutex(),
+        server_factory=server_factory,
+        address=PipeAddress.for_current_user(),
+        idle_timeout_seconds=1,
+        monitor_interval_seconds=0.01,
+    )
+    run_task = asyncio.create_task(host.run())
+    await asyncio.wait_for(runtime.started.wait(), timeout=1)
+
+    assert await stop_existing_companion(config, confirm=True, shutdown_timeout_seconds=2) is True
+    assert await asyncio.wait_for(run_task, timeout=2) is CompanionExitReason.STOP_REQUESTED
+    assert runtime.stop_calls == 1
+    assert await stop_existing_companion(config, confirm=True, shutdown_timeout_seconds=2) is False

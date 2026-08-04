@@ -244,19 +244,19 @@
 | 完成时间 | 2026-08-05 07:41:01 |
 | 备注 | 重试 1：预检发现测试误用了不存在的 `open_database(..., read_only=True)` 参数，改为只执行查询的独立普通连接；同时按 Ruff 整理新增导入并删除未使用项。重试 2：固定验收的隔离 `LOCALAPPDATA` 子目录尚未创建，而安全配置不会替调用方递归创建系统根；测试先显式创建隔离根目录。重试 3：真实启动链发现 companion 的 600 秒工具 Pipe 超时超过 Action 3.1 的 120 秒上限；扫码登录合法等待本身为 180 秒，因此把仅限当前用户 IPC 的显式硬上限提升为 600 秒，平台采集预算保持不变。重试 4：严格 Pyright 发现 companion runtime 结果和附件 JSON 字典仍残留部分未知类型；收紧为 `RegistryResult`，并在附件边界验证字符串键后显式收窄。重试 5：类型收紧后结果已必为 JSON 字典，删除 Pyright 标出的冗余 `isinstance` 分支。最终固定验收 2 passed，真实验证 stdio Job 退出后 companion/worker 租约继续且第二客户端可读取同一任务；相关 MCP/companion/runtime/IPC 回归 149 passed；严格 Pyright 0 errors；Ruff、格式、敏感文件检查通过且无测试 companion 残留。 |
 
-### Action 3.4: 更新安装与升级生命周期 [⭕]
+### Action 3.4: 更新安装与升级生命周期 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.3 |
 | 描述 | 安装和升级能够发现并优雅停止 companion，失败时事务回滚且不创建服务或自启动项 |
 | 涉及文件 | `install.ps1` `update.ps1` `tests/contract/test_install_scripts.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\contract\test_install_scripts.py -k "companion or no_service or rollback"` |
 | 验证预期 | 安装/升级只部署按需入口，生命周期失败完整回滚 |
 | 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 完成时间 | 2026-08-05 07:54:03 |
+| 备注 | 固定验收 3 passed；完整安装/事务/companion 回归 55 passed；PowerShell 语法解析、严格 Pyright、Ruff、格式与敏感文件检查通过。安装和升级只在取得独占生命周期锁后使用 DPAPI 认证 Pipe 显式停止已有 companion，再确认固定 venv 的 `python.exe` 与 `pythonw.exe` 均退出；`-CheckOnly` 不停止进程。未注册服务、计划任务或自启动项，更新失败继续使用既有 journal 强制回滚。 |
 
 ### Action 3.5: 更新诊断与卸载生命周期 [⭕]
 

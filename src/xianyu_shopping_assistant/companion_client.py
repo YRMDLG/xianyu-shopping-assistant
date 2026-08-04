@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import importlib
@@ -18,7 +19,7 @@ from xianyu_shopping_assistant.companion import (
     CompanionError,
     WindowsCompanionMutex,
 )
-from xianyu_shopping_assistant.config import AppConfig
+from xianyu_shopping_assistant.config import AppConfig, load_config
 from xianyu_shopping_assistant.ipc import IpcError, NamedPipeClient, PipeAddress
 from xianyu_shopping_assistant.session import WindowsDpapiProtector
 
@@ -157,6 +158,45 @@ class CompanionClientManager:
         raise CompanionClientError("companion 未在固定时间内建立当前用户 Named Pipe。")
 
 
+async def stop_existing_companion(
+    config: AppConfig,
+    *,
+    confirm: bool,
+    shutdown_timeout_seconds: float = 30.0,
+) -> bool:
+    """只停止已经运行的 companion；不存在时不创建新进程。"""
+    if not confirm:
+        raise CompanionClientError("停止 companion 必须显式确认。")
+    if shutdown_timeout_seconds <= 0:
+        raise ValueError("companion 关闭超时必须大于零。")
+    if not await asyncio.to_thread(_companion_mutex_is_owned):
+        return False
+    auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
+    deadline = time.monotonic() + shutdown_timeout_seconds
+    token = await asyncio.to_thread(auth_store.load)
+    while token is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+        token = await asyncio.to_thread(auth_store.load)
+    if token is None:
+        raise CompanionClientError("运行中的 companion 未提供可验证认证令牌。")
+    client = NamedPipeClient(
+        PipeAddress.for_current_user(),
+        token,
+        timeout_seconds=COMPANION_CALL_TIMEOUT_SECONDS,
+    )
+    try:
+        result = await asyncio.to_thread(client.call, "stop", {"confirm": True})
+    except IpcError as error:
+        raise CompanionClientError("companion 未能完成认证关闭。") from error
+    if result.get("stopping") is not True:
+        raise CompanionClientError("companion 返回了无效的关闭确认。")
+    while await asyncio.to_thread(_companion_mutex_is_owned):
+        if time.monotonic() >= deadline:
+            raise CompanionClientError("companion 已确认关闭，但未在固定时间内完成收尾。")
+        await asyncio.sleep(0.05)
+    return True
+
+
 def _pythonw_executable() -> Path:
     executable = Path(sys.executable).resolve()
     pythonw = executable.with_name("pythonw.exe")
@@ -172,3 +212,25 @@ def _companion_mutex_is_owned() -> bool:
     finally:
         mutex.release()
     return False
+
+
+def main(argv: list[str] | None = None) -> int:
+    """提供安装、升级和卸载脚本使用的显式 companion 生命周期入口。"""
+    parser = argparse.ArgumentParser(prog="xianyu-companion-client")
+    parser.add_argument("command", choices=("stop",))
+    parser.add_argument("--confirm", action="store_true")
+    arguments = parser.parse_args(argv)
+    if arguments.command == "stop" and not arguments.confirm:
+        parser.error("停止 companion 必须提供 --confirm。")
+    try:
+        config = load_config()
+        stopped = asyncio.run(stop_existing_companion(config, confirm=True))
+    except CompanionError:
+        print("companion 生命周期操作失败，内部异常内容已隐藏。", file=sys.stderr)
+        return 1
+    print("companion 已安全停止。" if stopped else "companion 当前未运行。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

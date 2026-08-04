@@ -20,6 +20,8 @@ $LifecycleHelper = Join-Path $ProjectRoot "scripts\lifecycle_transaction.ps1"
 $PythonExe = Join-Path $RuntimeRoot "python\python.exe"
 $VenvRoot = Join-Path $RuntimeRoot "venv"
 $VenvPython = Join-Path $RuntimeRoot "venv\Scripts\python.exe"
+$VenvPythonw = Join-Path $RuntimeRoot "venv\Scripts\pythonw.exe"
+$CompanionAuthPath = Join-Path $RuntimeRoot "data\companion-auth.dpapi"
 $DatabasePath = Join-Path $RuntimeRoot "data\research.sqlite3"
 $LockFile = Join-Path $ProjectRoot "requirements.lock"
 $PluginSource = Join-Path $ProjectRoot "plugin\xianyu-shopping-assistant"
@@ -320,17 +322,37 @@ function Assert-PluginBundle {
 }
 
 function Assert-NoFixedRuntimeProcess {
+    $fixedExecutables = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+    )
+    foreach ($executable in ($VenvPython, $VenvPythonw)) {
+        $null = $fixedExecutables.Add([System.IO.Path]::GetFullPath($executable))
+    }
     $runningPython = @(
-        Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction Stop | Where-Object {
-            $_.ExecutablePath -and [System.IO.Path]::GetFullPath([string]$_.ExecutablePath).Equals(
-                [System.IO.Path]::GetFullPath($VenvPython),
-                [System.StringComparison]::OrdinalIgnoreCase
-            )
-        }
+        Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction Stop |
+            Where-Object {
+                $_.ExecutablePath -and $fixedExecutables.Contains(
+                    [System.IO.Path]::GetFullPath([string]$_.ExecutablePath)
+                )
+            }
     )
     if ($runningPython.Count -gt 0) {
-        throw "固定 venv 仍有 Python 进程运行，请先关闭全部 Codex 任务。"
+        throw "固定 venv 仍有 Python 进程运行，已拒绝替换运行时。"
     }
+}
+
+function Stop-InstalledCompanion {
+    if (-not (Test-Path -LiteralPath $CompanionAuthPath -PathType Leaf)) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $VenvPython -PathType Leaf)) {
+        throw "检测到 companion 认证态，但固定 venv 不可用，已拒绝更新。"
+    }
+    $stopOutput = & $VenvPython -m xianyu_shopping_assistant.companion_client stop --confirm 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "companion 无法安全停止：$stopOutput"
+    }
+    Write-Host "[维护] $stopOutput"
 }
 
 function Assert-LifecycleIdle {
@@ -483,6 +505,8 @@ Assert-SafeFixedPath -Candidate $LifecycleDirectory -Root $env:LOCALAPPDATA -Lab
 Assert-SafeFixedPath -Candidate $PythonExe -Root $env:LOCALAPPDATA -Label "固定 Python"
 Assert-SafeFixedPath -Candidate $VenvRoot -Root $env:LOCALAPPDATA -Label "当前 venv"
 Assert-SafeFixedPath -Candidate $VenvPython -Root $env:LOCALAPPDATA -Label "venv 解释器"
+Assert-SafeFixedPath -Candidate $VenvPythonw -Root $env:LOCALAPPDATA -Label "venv 无窗口解释器"
+Assert-SafeFixedPath -Candidate $CompanionAuthPath -Root $env:LOCALAPPDATA -Label "companion 认证态"
 Assert-SafeFixedPath -Candidate $DatabasePath -Root $env:LOCALAPPDATA -Label "研究数据库"
 Assert-SafeFixedPath -Candidate $PluginTarget -Root $env:USERPROFILE -Label "插件源码目录"
 Assert-SafeFixedPath -Candidate $MarketplacePath -Root $env:USERPROFILE -Label "个人 marketplace"
@@ -535,6 +559,8 @@ $CodexCommandPath = $null
 $maintenanceLock = $null
 try {
     $maintenanceLock = Enter-ExclusiveLifecycleLock -Path $LifecycleLockPath
+    Stop-InstalledCompanion
+    Assert-NoFixedRuntimeProcess
     $pendingLifecycle = Read-LifecycleJournalObject -LifecycleDirectory $LifecycleDirectory `
         -LocalAppData $env:LOCALAPPDATA -UserProfile $env:USERPROFILE -PluginName $PluginName
     if ($null -ne $pendingLifecycle -and [string]$pendingLifecycle.operation_kind -ne "install-venv") {
