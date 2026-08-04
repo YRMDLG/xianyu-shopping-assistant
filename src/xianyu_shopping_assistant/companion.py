@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import os
 import re
@@ -28,12 +29,14 @@ from xianyu_shopping_assistant.ipc import (
     current_user_namespace_digest,
     current_user_security_attributes,
 )
+from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError, validate_json_object
+from xianyu_shopping_assistant.registry import CONTRACT_TOOL_NAMES, RegistryResult, RichToolResult
 from xianyu_shopping_assistant.runtime import AssistantRuntime, RuntimeActivitySnapshot, create_runtime
 from xianyu_shopping_assistant.session import DataProtector, WindowsDpapiProtector
 
 DEFAULT_COMPANION_IDLE_SECONDS: Final = 10 * 60.0
 DEFAULT_COMPANION_MONITOR_SECONDS: Final = 1.0
-DEFAULT_COMPANION_PIPE_TIMEOUT_SECONDS: Final = 5.0
+DEFAULT_COMPANION_PIPE_TIMEOUT_SECONDS: Final = 10 * 60.0
 
 _AUTH_FILE_HEADER: Final = b"XSA-COMPANION-AUTH\x00\x01"
 _MAX_AUTH_FILE_BYTES: Final = 64 * 1024
@@ -80,6 +83,8 @@ class CompanionRuntime(Protocol):
     def companion_activity(self) -> RuntimeActivitySnapshot: ...
 
     async def release_idle_platform(self) -> None: ...
+
+    async def invoke_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> RegistryResult: ...
 
 
 class CompanionSingleton(Protocol):
@@ -281,6 +286,8 @@ class CompanionHost:
         self._client_lock = threading.Lock()
         self._last_client_at = 0.0
         self._server: CompanionPipeServer | None = None
+        self._runtime: CompanionRuntime | None = None
+        self._event_loop: asyncio.AbstractEventLoop | None = None
         self._exit_reason: CompanionExitReason | None = None
         self._running = False
         self._ran = False
@@ -299,6 +306,8 @@ class CompanionHost:
         self._running = True
         try:
             runtime = self._runtime_factory()
+            self._runtime = runtime
+            self._event_loop = asyncio.get_running_loop()
             auth_token = self._auth_provider.load_or_create()
             if len(auth_token) != IPC_AUTH_TOKEN_BYTES:
                 raise CompanionAuthError("companion 认证提供方返回了无效令牌。")
@@ -340,6 +349,8 @@ class CompanionHost:
             if runtime_started and runtime is not None:
                 await runtime.stop()
             self._server = None
+            self._runtime = None
+            self._event_loop = None
             self._running = False
             self._singleton.release()
 
@@ -406,7 +417,57 @@ class CompanionHost:
         if method == "stop" and dict(params) == {"confirm": True}:
             self._stop_after_response.set()
             return {"stopping": True}
+        if method == "tool_call":
+            return self._handle_tool_call(params)
         raise CompanionStateError("companion IPC 方法或参数无效。")
+
+    def _handle_tool_call(self, params: Mapping[str, JsonValue]) -> Mapping[str, object]:
+        if set(params) != {"name", "arguments"}:
+            raise CompanionStateError("companion 工具调用参数结构无效。")
+        name = params.get("name")
+        arguments = params.get("arguments")
+        if not isinstance(name, str) or name not in CONTRACT_TOOL_NAMES or not isinstance(arguments, dict):
+            raise CompanionStateError("companion 工具调用不在显式白名单中。")
+        runtime = self._runtime
+        event_loop = self._event_loop
+        if runtime is None or event_loop is None:
+            raise CompanionStateError("companion runtime 尚未启动。")
+        try:
+            protected_arguments = validate_json_object(arguments)
+        except Exception:
+            raise CompanionStateError("companion 工具参数不是有效 JSON 对象。") from None
+        future = asyncio.run_coroutine_threadsafe(runtime.invoke_tool(name, protected_arguments), event_loop)
+        try:
+            result = future.result()
+        except ToolError as error:
+            return {"tool_ok": False, "error": error.error.to_payload()}
+        except Exception as error:
+            envelope = ErrorEnvelope(
+                code="tool_execution_failed",
+                message="工具执行失败，内部异常内容已被隐藏。",
+                retryable=False,
+                details={"tool_name": name, "error_type": type(error).__name__},
+            )
+            return {"tool_ok": False, "error": envelope.to_payload()}
+        if isinstance(result, RichToolResult):
+            return {
+                "tool_ok": True,
+                "result_kind": "rich",
+                "payload": validate_json_object(result.payload),
+                "attachments": [
+                    {
+                        "mime_type": attachment.mime_type,
+                        "data": base64.b64encode(attachment.data).decode("ascii"),
+                    }
+                    for attachment in result.attachments
+                ],
+            }
+        return {
+            "tool_ok": True,
+            "result_kind": "json",
+            "payload": validate_json_object(result),
+            "attachments": [],
+        }
 
     def _record_authenticated_client(self) -> None:
         with self._client_lock:

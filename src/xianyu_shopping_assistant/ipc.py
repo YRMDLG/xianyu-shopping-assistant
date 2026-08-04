@@ -27,6 +27,7 @@ IPC_PROTOCOL_VERSION: Final = 1
 IPC_AUTH_TOKEN_BYTES: Final = 32
 MAX_IPC_FRAME_BYTES: Final = 48 * 1024 * 1024
 DEFAULT_IPC_TIMEOUT_SECONDS: Final = 15.0
+MAX_IPC_TIMEOUT_SECONDS: Final = 10 * 60.0
 
 _FRAME_HEADER: Final = struct.Struct(">I")
 _PIPE_INSTANCE_PATTERN: Final = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -527,8 +528,8 @@ def _validate_timeout(timeout_seconds: float) -> float:
     if type(timeout_seconds) is bool:
         raise TypeError("IPC 超时必须是数值。")
     normalized = float(timeout_seconds)
-    if not 0 < normalized <= 120:
-        raise ValueError("IPC 超时必须大于 0 且不超过 120 秒。")
+    if not 0 < normalized <= MAX_IPC_TIMEOUT_SECONDS:
+        raise ValueError("IPC 超时必须大于 0 且不超过 600 秒。")
     return normalized
 
 

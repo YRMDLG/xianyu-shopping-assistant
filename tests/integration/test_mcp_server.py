@@ -12,6 +12,7 @@ import subprocess
 import sys
 import sysconfig
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -29,11 +30,19 @@ from pydantic import JsonValue
 
 from xianyu_shopping_assistant import storage
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
+from xianyu_shopping_assistant.companion import CompanionAuthStore
+from xianyu_shopping_assistant.config import load_config
 from xianyu_shopping_assistant.details import POLICY_VERSION
 from xianyu_shopping_assistant.doctor import diagnose_database
+from xianyu_shopping_assistant.ipc import NamedPipeClient, PipeAddress
 from xianyu_shopping_assistant.logging import redact_text
-from xianyu_shopping_assistant.mcp_server import ContractFastMCP, create_mcp_server
-from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
+from xianyu_shopping_assistant.mcp_server import (
+    CompanionToolProxy,
+    ContractFastMCP,
+    create_mcp_server,
+    create_proxy_mcp_server,
+)
+from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState, ToolError
 from xianyu_shopping_assistant.registry import MAX_TOOL_JSON_BYTES
 from xianyu_shopping_assistant.repository import (
     JobRecord,
@@ -57,6 +66,7 @@ from xianyu_shopping_assistant.session import (
     LoginState,
     SessionFailureStage,
     SessionStateError,
+    WindowsDpapiProtector,
 )
 from xianyu_shopping_assistant.storage import apply_migrations, initialize_database, open_database
 
@@ -66,6 +76,16 @@ PLUGIN_ROOT = PROJECT_ROOT / "plugin" / "xianyu-shopping-assistant"
 PLUGIN_MCP_PATH = PLUGIN_ROOT / ".mcp.json"
 NOW = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
 CHINESE_CHARACTER = re.compile(r"[\u3400-\u9fff]")
+
+
+class ScriptedCompanionCaller:
+    def __init__(self, response: Mapping[str, object]) -> None:
+        self.response = response
+        self.calls: list[tuple[str, Mapping[str, object]]] = []
+
+    async def call(self, method: str, params: Mapping[str, object]) -> dict[str, JsonValue]:
+        self.calls.append((method, params))
+        return cast(dict[str, JsonValue], self.response)
 
 
 def _make_clean_jpeg() -> bytes:
@@ -282,6 +302,140 @@ async def test_v02_handlers_are_published_through_the_explicit_contract(
 
 
 @pytest.mark.asyncio
+async def test_stdio_proxy_rebuilds_json_images_and_tool_errors() -> None:
+    caller = ScriptedCompanionCaller(
+        {
+            "tool_ok": True,
+            "result_kind": "json",
+            "payload": {"status": "ok"},
+            "attachments": [],
+        }
+    )
+    server = create_proxy_mcp_server(CompanionToolProxy(caller), manifest_path=MANIFEST_PATH)
+
+    json_result = await server.call_tool("xianyu_get_status", {})
+    assert _success_payload(json_result) == {"status": "ok"}
+    assert caller.calls[0] == ("tool_call", {"name": "xianyu_get_status", "arguments": {}})
+
+    caller.response = {
+        "tool_ok": True,
+        "result_kind": "rich",
+        "payload": {"item_id": "123"},
+        "attachments": [{"mime_type": "image/jpeg", "data": base64.b64encode(JPEG_BYTES).decode("ascii")}],
+    }
+    image_result = await server.call_tool(
+        "xianyu_get_candidate_images",
+        {"job_id": "0" * 32, "item_id": "123", "image_indexes": [0]},
+    )
+    assert image_result.isError is False
+    assert any(
+        isinstance(content, ImageContent) and base64.b64decode(content.data) == JPEG_BYTES
+        for content in image_result.content
+    )
+
+    caller.response = {
+        "tool_ok": False,
+        "error": {
+            "code": "risk_paused",
+            "message": "检测到平台风险，已暂停。",
+            "retryable": False,
+            "details": {},
+        },
+    }
+    failed = await server.call_tool("xianyu_get_status", {})
+    assert _error_payload(failed)["code"] == "risk_paused"
+
+    with pytest.raises(ToolError):
+        await CompanionToolProxy(caller).invoke("not_allowed", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="companion Named Pipe 与 WMI 仅支持 Windows")
+async def test_stdio_proxy_disconnect_keeps_companion_worker_for_second_client(tmp_path: Path) -> None:
+    local_app_data = (tmp_path / "local-app-data").resolve()
+    local_app_data.mkdir()
+    config = load_config({"LOCALAPPDATA": str(local_app_data)})
+    config.paths.ensure_directories()
+    connection = initialize_database(config.paths.database_path)
+    resume_at = datetime.now(UTC) + timedelta(hours=1)
+    created = (
+        ResearchRepository(connection)
+        .create_or_reuse_job(
+            ResearchRequest(original_keyword="companion stdio 断开测试"),
+            now=datetime.now(UTC),
+        )
+        .job
+    )
+    connection.execute(
+        """
+        UPDATE research_job
+        SET state = 'waiting_budget', blocked_from_state = 'collecting_search',
+            resume_at = ?, pause_reason = '达到固定安全等待窗口', revision = revision + 1
+        WHERE job_id = ?
+        """,
+        (_format_time(resume_at), created.job_id),
+    )
+    connection.commit()
+    connection.close()
+
+    environment = dict(os.environ)
+    environment.update(
+        {
+            "LOCALAPPDATA": str(local_app_data),
+            "PYTHONPATH": str((PROJECT_ROOT / "src").resolve()),
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONUTF8": "1",
+        }
+    )
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "xianyu_shopping_assistant.mcp_server"],
+        env=environment,
+        cwd=PROJECT_ROOT,
+        encoding="utf-8",
+        encoding_error_handler="strict",
+    )
+    auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
+    token: bytes | None = None
+    stderr_path = tmp_path / "stdio-proxy-stderr.log"
+    try:
+        with stderr_path.open("w", encoding="utf-8") as stderr:
+            async with stdio_client(parameters, errlog=stderr) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    first = await session.call_tool("xianyu_list_research_jobs", {"limit": 10})
+                    assert created.job_id in json.dumps(_success_payload(first), ensure_ascii=False)
+
+        token = auth_store.load()
+        assert token is not None
+        client = NamedPipeClient(PipeAddress.for_current_user(), token, timeout_seconds=2)
+        assert (await asyncio.to_thread(client.call, "ping", {}))["status"] == "running"
+        observer = open_database(config.paths.database_path)
+        try:
+            lease = observer.execute(
+                "SELECT owner_id, expires_at FROM worker_lease WHERE lease_name = 'platform'"
+            ).fetchone()
+            assert lease is not None and str(lease["owner_id"])
+            assert datetime.fromisoformat(str(lease["expires_at"]).replace("Z", "+00:00")) > datetime.now(UTC)
+        finally:
+            observer.close()
+
+        with stderr_path.open("a", encoding="utf-8") as stderr:
+            async with stdio_client(parameters, errlog=stderr) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    second = await session.call_tool("xianyu_list_research_jobs", {"limit": 10})
+                    assert created.job_id in json.dumps(_success_payload(second), ensure_ascii=False)
+    finally:
+        if token is None:
+            token = auth_store.load()
+        if token is not None:
+            stop_client = NamedPipeClient(PipeAddress.for_current_user(), token, timeout_seconds=2)
+            with suppress(Exception):
+                await asyncio.to_thread(stop_client.call, "stop", {"confirm": True})
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(os.name != "nt", reason="插件 PowerShell 启动链仅支持 Windows")
 async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) -> None:
     local_app_data = tmp_path / "local-app-data"
@@ -394,6 +548,16 @@ async def test_real_stdio_handshake_keeps_stdout_protocol_clean(tmp_path: Path) 
     assert not re.search(r"(?i)(cookie|authorization|token|password|secret)\s*[:=]", stderr_text)
     database_path = local_app_data / "XianyuShoppingAssistant" / "data" / "research.sqlite3"
     wal_path = database_path.with_name(f"{database_path.name}-wal")
+    runtime_config = load_config({"LOCALAPPDATA": str(local_app_data)})
+    auth_store = CompanionAuthStore(runtime_config.paths.companion_auth_path, WindowsDpapiProtector())
+    token = auth_store.load()
+    assert token is not None
+    stop_client = NamedPipeClient(PipeAddress.for_current_user(), token, timeout_seconds=2)
+    assert (await asyncio.to_thread(stop_client.call, "stop", {"confirm": True}))["stopping"] is True
+    for _attempt in range(100):
+        if not wal_path.exists() or wal_path.stat().st_size == 0:
+            break
+        await asyncio.sleep(0.02)
     assert not wal_path.exists() or wal_path.stat().st_size == 0
     assert diagnose_database(database_path).active_operation is False
 

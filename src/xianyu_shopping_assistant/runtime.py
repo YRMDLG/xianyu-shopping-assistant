@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from typing import Protocol, cast
+
+from pydantic import JsonValue
 
 from xianyu_shopping_assistant.analysis import ResearchAnalyzer
 from xianyu_shopping_assistant.collector import CollectorPlatform, ResearchCollector
@@ -29,6 +31,7 @@ from xianyu_shopping_assistant.maintenance import (
     run_retention_cleanup,
 )
 from xianyu_shopping_assistant.platform import GoofishPagePlatform, PageSession
+from xianyu_shopping_assistant.registry import RegistryResult
 from xianyu_shopping_assistant.safety import SafetyRepository
 from xianyu_shopping_assistant.service import AssistantService, LoginSession
 from xianyu_shopping_assistant.session import (
@@ -211,6 +214,10 @@ class AssistantRuntime:
             release = getattr(self._platform, "release_idle_page", None)
             if callable(release):
                 await cast(Callable[[], Awaitable[None]], release)()
+
+    async def invoke_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> RegistryResult:
+        """在 companion 事件循环中调用唯一 service 的显式白名单工具。"""
+        return await self.service.registry.invoke(name, arguments)
 
     async def stop(self) -> None:
         """幂等停止 worker，等待页面清理后依次关闭两个数据库连接。"""

@@ -8,7 +8,7 @@ import sys
 from collections.abc import Mapping
 from importlib import resources
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 import anyio
 from mcp.server import Server
@@ -25,12 +25,20 @@ from mcp.types import (
 )
 from pydantic import JsonValue
 
+from xianyu_shopping_assistant.companion import CompanionError
+from xianyu_shopping_assistant.companion_client import CompanionClientManager
 from xianyu_shopping_assistant.config import AppConfig, load_config
 from xianyu_shopping_assistant.lifecycle_lock import LifecycleLockBusyError, acquire_runtime_lifecycle_lock
 from xianyu_shopping_assistant.logging import configure_logging, log_event
-from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError
-from xianyu_shopping_assistant.registry import CONTRACT_TOOL_NAMES, RichToolResult, ToolRegistry
-from xianyu_shopping_assistant.runtime import AssistantRuntime, create_runtime
+from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError, validate_json_object
+from xianyu_shopping_assistant.registry import (
+    CONTRACT_TOOL_NAMES,
+    MAX_TOOL_ATTACHMENT_BYTES,
+    BinaryAttachment,
+    RegistryResult,
+    RichToolResult,
+)
+from xianyu_shopping_assistant.runtime import AssistantRuntime
 from xianyu_shopping_assistant.service import AssistantService
 
 _SERVER_NAME: Final = "xianyu-shopping-assistant"
@@ -49,10 +57,75 @@ _READ_ONLY_TOOLS: Final = frozenset(
 _DESTRUCTIVE_TOOLS: Final = frozenset({"xianyu_cancel_research"})
 
 
+class McpToolInvoker(Protocol):
+    """供本地 Registry 与 companion 代理共同实现的 MCP 调用端口。"""
+
+    @property
+    def names(self) -> tuple[str, ...]: ...
+
+    async def invoke(self, name: str, arguments: Mapping[str, JsonValue]) -> RegistryResult: ...
+
+
+class CompanionCaller(Protocol):
+    """CompanionToolProxy 所需的异步 IPC 调用端口。"""
+
+    async def call(self, method: str, params: Mapping[str, object]) -> dict[str, JsonValue]: ...
+
+
+class CompanionToolProxy:
+    """将 MCP 工具调用转发给 companion，并严格重建本地 RegistryResult。"""
+
+    def __init__(self, caller: CompanionCaller) -> None:
+        self._caller = caller
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """按唯一公开契约顺序返回工具名。"""
+        return CONTRACT_TOOL_NAMES
+
+    async def invoke(self, name: str, arguments: Mapping[str, JsonValue]) -> RegistryResult:
+        """发送白名单工具调用；IPC 失败不重试可能已生效的操作。"""
+        if name not in CONTRACT_TOOL_NAMES:
+            raise ToolError(
+                ErrorEnvelope(
+                    code="tool_not_allowed",
+                    message="请求的工具不在只读契约白名单中。",
+                    retryable=False,
+                    details={"allowed": False},
+                )
+            )
+        try:
+            protected_arguments = validate_json_object(arguments)
+        except Exception:
+            raise ToolError(
+                ErrorEnvelope(
+                    code="invalid_tool_arguments",
+                    message="工具参数包含无法序列化的数据。",
+                    retryable=False,
+                    details={"tool_name": name},
+                )
+            ) from None
+        try:
+            response = await self._caller.call(
+                "tool_call",
+                {"name": name, "arguments": protected_arguments},
+            )
+        except CompanionError as error:
+            raise ToolError(
+                ErrorEnvelope(
+                    code="companion_unavailable",
+                    message="后台 companion 暂时不可用，未自动重试结果不明的调用。",
+                    retryable=True,
+                    details={"error_type": type(error).__name__},
+                )
+            ) from None
+        return _decode_companion_tool_result(response)
+
+
 class ContractFastMCP:
     """使用低层 MCP Server 和项目 Registry 实现严格契约边界。"""
 
-    def __init__(self, registry: ToolRegistry, tools: tuple[MCPTool, ...]) -> None:
+    def __init__(self, registry: McpToolInvoker, tools: tuple[MCPTool, ...]) -> None:
         self._contract_registry = registry
         self._contract_tools = tools
         self._server: Server[object] = Server(
@@ -132,6 +205,17 @@ def create_mcp_server(
     return ContractFastMCP(service.registry, tools)
 
 
+def create_proxy_mcp_server(
+    proxy: CompanionToolProxy,
+    *,
+    manifest_path: Path | None = None,
+) -> ContractFastMCP:
+    """从固定 manifest 创建不持有 SQLite、worker 或 Chrome 的 stdio 代理。"""
+    manifest = _load_manifest(manifest_path)
+    tools = _manifest_tools(manifest, proxy)
+    return ContractFastMCP(proxy, tools)
+
+
 async def run_runtime_stdio_async(runtime: AssistantRuntime) -> None:
     """让 stdio 协议与唯一 worker 同生共死，并在退出前完成资源收尾。"""
     server_task: asyncio.Task[None] | None = None
@@ -163,8 +247,9 @@ async def run_runtime_stdio_async(runtime: AssistantRuntime) -> None:
 
 
 async def _run_default_stdio_async(config: AppConfig) -> None:
-    runtime = create_runtime(config)
-    await run_runtime_stdio_async(runtime)
+    manager = CompanionClientManager(config)
+    await manager.ensure_running()
+    await create_proxy_mcp_server(CompanionToolProxy(manager)).run_stdio_async()
 
 
 def main() -> None:
@@ -211,7 +296,7 @@ def _load_manifest(manifest_path: Path | None) -> dict[str, object]:
     return cast(dict[str, object], unknown_mapping)
 
 
-def _manifest_tools(manifest: Mapping[str, object], registry: ToolRegistry) -> tuple[MCPTool, ...]:
+def _manifest_tools(manifest: Mapping[str, object], registry: McpToolInvoker) -> tuple[MCPTool, ...]:
     if manifest.get("server") != _SERVER_NAME:
         raise ValueError("MCP 工具清单的服务名不匹配。")
     raw_tools = manifest.get("tools")
@@ -280,6 +365,78 @@ def _error_result(error: ErrorEnvelope) -> CallToolResult:
         content=[_text_content(payload)],
         structuredContent=payload,
         isError=True,
+    )
+
+
+def _decode_companion_tool_result(response: Mapping[str, JsonValue]) -> RegistryResult:
+    tool_ok = response.get("tool_ok")
+    if tool_ok is False:
+        raw_error = response.get("error")
+        try:
+            envelope = ErrorEnvelope.model_validate(raw_error, strict=True)
+        except Exception:
+            raise ToolError(
+                ErrorEnvelope(
+                    code="invalid_tool_result",
+                    message="companion 返回了无效的工具错误结构。",
+                    retryable=False,
+                    details={},
+                )
+            ) from None
+        raise ToolError(envelope)
+    if tool_ok is not True:
+        raise _invalid_companion_result()
+    result_kind = response.get("result_kind")
+    raw_payload = response.get("payload")
+    raw_attachments = response.get("attachments")
+    if not isinstance(raw_payload, dict) or not isinstance(raw_attachments, list):
+        raise _invalid_companion_result()
+    try:
+        payload = validate_json_object(raw_payload)
+    except Exception:
+        raise _invalid_companion_result() from None
+    if result_kind == "json":
+        if raw_attachments:
+            raise _invalid_companion_result()
+        return payload
+    if result_kind != "rich" or len(raw_attachments) > 50:
+        raise _invalid_companion_result()
+    attachments: list[BinaryAttachment] = []
+    for raw_attachment in cast(list[object], raw_attachments):
+        if not isinstance(raw_attachment, dict):
+            raise _invalid_companion_result()
+        unknown_attachment = cast(dict[object, object], raw_attachment)
+        if any(not isinstance(key, str) for key in unknown_attachment):
+            raise _invalid_companion_result()
+        attachment_mapping = cast(dict[str, object], unknown_attachment)
+        if set(attachment_mapping) != {"mime_type", "data"}:
+            raise _invalid_companion_result()
+        mime_type = attachment_mapping.get("mime_type")
+        encoded = attachment_mapping.get("data")
+        if mime_type not in {"image/jpeg", "image/png", "image/webp"} or not isinstance(encoded, str):
+            raise _invalid_companion_result()
+        try:
+            data = base64.b64decode(encoded, validate=True)
+            attachment = BinaryAttachment(
+                mime_type=cast(Literal["image/jpeg", "image/png", "image/webp"], mime_type),
+                data=data,
+            )
+        except (ValueError, TypeError):
+            raise _invalid_companion_result() from None
+        attachments.append(attachment)
+    if sum(len(attachment.data) for attachment in attachments) > MAX_TOOL_ATTACHMENT_BYTES:
+        raise _invalid_companion_result()
+    return RichToolResult(payload=payload, attachments=tuple(attachments))
+
+
+def _invalid_companion_result() -> ToolError:
+    return ToolError(
+        ErrorEnvelope(
+            code="invalid_tool_result",
+            message="companion 返回了无效的工具结果结构。",
+            retryable=False,
+            details={},
+        )
     )
 
 

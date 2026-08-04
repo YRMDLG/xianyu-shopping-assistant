@@ -230,19 +230,19 @@
 | 完成时间 | 2026-08-05 07:09:36 |
 | 备注 | 重试 1：Action 级回归发现既有 IPC 安全测试仍使用 Action 3.1 的私有 DACL helper；公开该能力供 mutex 复用时保留内部兼容转发，避免无关测试/API 断裂。重试 2：Ruff 发现 companion 模块残留未使用的 `cast` 导入，已删除。重试 3：严格 Pyright 要求兼容 helper 也必须被生产路径引用；Named Pipe 保持调用旧 helper，mutex 调用公开 helper。最终固定验收 4 passed；相关 runtime/session/IPC 回归 138 passed；严格 Pyright 0 errors；变更范围 Ruff、格式与敏感文件检查通过。扩展全仓 Ruff 另发现既有 `tests/contract/test_v02_compatibility.py` 两处 SIM300，未归因于本 Action，留待 Phase 5 全量质量门收敛。 |
 
-### Action 3.3: 将 MCP stdio 改为 Companion 代理 [⭕]
+### Action 3.3: 将 MCP stdio 改为 Companion 代理 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.2 |
 | 描述 | stdio 只代理清单和工具调用，缺少 companion 时安全拉起，断开时不关闭后台任务 |
 | 涉及文件 | `src/xianyu_shopping_assistant/mcp_server.py` `src/xianyu_shopping_assistant/ipc.py` `tests/integration/test_mcp_server.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\integration\test_mcp_server.py -k "companion or stdio_proxy"` |
 | 验证预期 | 真实 stdio 握手后退出，后台任务与租约仍存在并可由第二客户端继续读取 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 5/10 |
+| 完成时间 | 2026-08-05 07:41:01 |
+| 备注 | 重试 1：预检发现测试误用了不存在的 `open_database(..., read_only=True)` 参数，改为只执行查询的独立普通连接；同时按 Ruff 整理新增导入并删除未使用项。重试 2：固定验收的隔离 `LOCALAPPDATA` 子目录尚未创建，而安全配置不会替调用方递归创建系统根；测试先显式创建隔离根目录。重试 3：真实启动链发现 companion 的 600 秒工具 Pipe 超时超过 Action 3.1 的 120 秒上限；扫码登录合法等待本身为 180 秒，因此把仅限当前用户 IPC 的显式硬上限提升为 600 秒，平台采集预算保持不变。重试 4：严格 Pyright 发现 companion runtime 结果和附件 JSON 字典仍残留部分未知类型；收紧为 `RegistryResult`，并在附件边界验证字符串键后显式收窄。重试 5：类型收紧后结果已必为 JSON 字典，删除 Pyright 标出的冗余 `isinstance` 分支。最终固定验收 2 passed，真实验证 stdio Job 退出后 companion/worker 租约继续且第二客户端可读取同一任务；相关 MCP/companion/runtime/IPC 回归 149 passed；严格 Pyright 0 errors；Ruff、格式、敏感文件检查通过且无测试 companion 残留。 |
 
 ### Action 3.4: 更新安装与升级生命周期 [⭕]
 

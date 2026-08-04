@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Final
+
+from pydantic import JsonValue
+
+from xianyu_shopping_assistant.companion import (
+    CompanionAlreadyRunningError,
+    CompanionAuthStore,
+    CompanionError,
+    WindowsCompanionMutex,
+)
+from xianyu_shopping_assistant.config import AppConfig
+from xianyu_shopping_assistant.ipc import IpcError, NamedPipeClient, PipeAddress
+from xianyu_shopping_assistant.session import WindowsDpapiProtector
+
+COMPANION_START_TIMEOUT_SECONDS: Final = 15.0
+COMPANION_PROBE_TIMEOUT_SECONDS: Final = 0.5
+COMPANION_CALL_TIMEOUT_SECONDS: Final = 10 * 60.0
+
+
+class CompanionClientError(CompanionError):
+    """表示 MCP stdio 代理无法连接当前用户 companion。"""
+
+
+class CompanionLaunchError(CompanionClientError):
+    """表示 WMI 无法按需创建脱离 stdio Job 的 companion。"""
+
+
+class WmiCompanionLauncher:
+    """通过 WMI 系统宿主按需创建不属于 stdio Job Object 的 companion。"""
+
+    def __init__(self, config: AppConfig) -> None:
+        self._config = config
+
+    def launch(self) -> int:
+        """创建一个隐藏的当前用户 companion 进程并返回 PID。"""
+        command_line = self._command_line()
+        try:
+            client = importlib.import_module("win32com.client")
+            service = client.GetObject("winmgmts:{impersonationLevel=impersonate}!//./root/cimv2")
+            process_class = service.Get("Win32_Process")
+            method = process_class.Methods_("Create")
+            input_parameters = method.InParameters.SpawnInstance_()
+            input_parameters.Properties_.Item("CommandLine").Value = command_line
+            output = service.ExecMethod("Win32_Process", "Create", input_parameters)
+            return_value = int(output.Properties_.Item("ReturnValue").Value)
+            process_id = int(output.Properties_.Item("ProcessId").Value)
+        except Exception:
+            raise CompanionLaunchError("无法通过 Windows WMI 按需启动 companion。") from None
+        if return_value != 0 or process_id <= 0:
+            raise CompanionLaunchError(f"Windows WMI 启动 companion 失败，错误码：{return_value}。")
+        return process_id
+
+    def _command_line(self) -> str:
+        executable = _pythonw_executable()
+        source_root = Path(__file__).resolve().parents[1]
+        local_app_data = self._config.paths.root.parent
+        bootstrap = (
+            "import os,sys\n"
+            f"os.environ['LOCALAPPDATA']={str(local_app_data)!r}\n"
+            f"sys.path.insert(0,{str(source_root)!r})\n"
+            "from xianyu_shopping_assistant.companion import main\n"
+            "raise SystemExit(main())\n"
+        )
+        encoded = base64.b64encode(bootstrap.encode("utf-8")).decode("ascii")
+        expression = f"import base64;exec(base64.b64decode('{encoded}'))"
+        return subprocess.list2cmdline([str(executable), "-c", expression])
+
+
+class CompanionClientManager:
+    """为每次 MCP 工具调用确认 companion 存活并建立独立 IPC 连接。"""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        launcher: WmiCompanionLauncher | None = None,
+        start_timeout_seconds: float = COMPANION_START_TIMEOUT_SECONDS,
+        poll_interval_seconds: float = 0.05,
+    ) -> None:
+        if start_timeout_seconds <= 0 or poll_interval_seconds <= 0:
+            raise ValueError("companion 启动超时和轮询间隔必须大于零。")
+        self._config = config
+        self._address = PipeAddress.for_current_user()
+        self._auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
+        self._launcher = WmiCompanionLauncher(config) if launcher is None else launcher
+        self._start_timeout_seconds = start_timeout_seconds
+        self._poll_interval_seconds = poll_interval_seconds
+        self._startup_lock = asyncio.Lock()
+
+    async def ensure_running(self) -> bytes:
+        """复用现有 companion；不存在时只启动一个并等待认证 Pipe 就绪。"""
+        async with self._startup_lock:
+            token = await asyncio.to_thread(self._auth_store.load)
+            if token is not None and await self._ping(token):
+                return token
+            if await asyncio.to_thread(_companion_mutex_is_owned):
+                if token is not None:
+                    return token
+                return await self._wait_for_existing_token()
+            await asyncio.to_thread(self._launcher.launch)
+            return await self._wait_until_ready()
+
+    async def call(self, method: str, params: Mapping[str, object]) -> dict[str, JsonValue]:
+        """确认宿主存在后执行一次有界 IPC 调用，不对结果不明的调用自动重试。"""
+        token = await self.ensure_running()
+        client = NamedPipeClient(
+            self._address,
+            token,
+            timeout_seconds=COMPANION_CALL_TIMEOUT_SECONDS,
+        )
+        try:
+            return await asyncio.to_thread(client.call, method, params)
+        except IpcError as error:
+            raise CompanionClientError("companion IPC 调用失败，未自动重试结果不明的操作。") from error
+
+    async def _ping(self, token: bytes) -> bool:
+        client = NamedPipeClient(
+            self._address,
+            token,
+            timeout_seconds=COMPANION_PROBE_TIMEOUT_SECONDS,
+        )
+        try:
+            result = await asyncio.to_thread(client.call, "ping", {})
+        except IpcError:
+            return False
+        return result.get("status") == "running"
+
+    async def _wait_for_existing_token(self) -> bytes:
+        deadline = time.monotonic() + self._start_timeout_seconds
+        while time.monotonic() < deadline:
+            token = await asyncio.to_thread(self._auth_store.load)
+            if token is not None:
+                return token
+            await asyncio.sleep(self._poll_interval_seconds)
+        raise CompanionClientError("companion 正在启动，但认证令牌未在固定时间内就绪。")
+
+    async def _wait_until_ready(self) -> bytes:
+        deadline = time.monotonic() + self._start_timeout_seconds
+        last_token: bytes | None = None
+        while time.monotonic() < deadline:
+            last_token = await asyncio.to_thread(self._auth_store.load)
+            if last_token is not None and await self._ping(last_token):
+                return last_token
+            await asyncio.sleep(self._poll_interval_seconds)
+        if last_token is not None and await asyncio.to_thread(_companion_mutex_is_owned):
+            return last_token
+        raise CompanionClientError("companion 未在固定时间内建立当前用户 Named Pipe。")
+
+
+def _pythonw_executable() -> Path:
+    executable = Path(sys.executable).resolve()
+    pythonw = executable.with_name("pythonw.exe")
+    return pythonw if pythonw.is_file() else executable
+
+
+def _companion_mutex_is_owned() -> bool:
+    mutex = WindowsCompanionMutex()
+    try:
+        mutex.acquire()
+    except CompanionAlreadyRunningError:
+        return True
+    finally:
+        mutex.release()
+    return False

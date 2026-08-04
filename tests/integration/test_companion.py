@@ -17,6 +17,7 @@ from xianyu_shopping_assistant.companion import (
     WindowsCompanionMutex,
 )
 from xianyu_shopping_assistant.ipc import IPC_AUTH_TOKEN_BYTES, PipeAddress, ServeOutcome
+from xianyu_shopping_assistant.registry import RegistryResult
 from xianyu_shopping_assistant.runtime import RuntimeActivitySnapshot
 
 
@@ -103,6 +104,10 @@ class FakeRuntime:
     async def release_idle_platform(self) -> None:
         self.release_calls += 1
         self.released.set()
+
+    async def invoke_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> RegistryResult:
+        del name, arguments
+        return {"status": "ok"}
 
 
 class ResumingFakeRuntime(FakeRuntime):
