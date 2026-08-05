@@ -433,8 +433,9 @@ def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branc
     state_lines = {state: _state_line(body, state) for state in service_states}
 
     for state in ("queued", "collecting_search", "collecting_details"):
-        assert "xianyu_get_research_progress" in state_lines[state]
-        assert any(term in state_lines[state] for term in ("继续轮询", "等待并轮询", "保持轮询"))
+        assert "heartbeat" in state_lines[state]
+        assert "10 分钟" in state_lines[state]
+        assert "v02.next_effective_check_at" in state_lines[state]
 
     waiting = state_lines["waiting_budget"]
     assert {"resume_at", "counts"} <= ResearchProgressOutput.model_fields.keys()
@@ -447,20 +448,21 @@ def test_skill_state_machine_covers_every_service_state_with_explicit_safe_branc
     assert "扫描证明" in awaiting and "计数闭包" in awaiting
 
     enriching = state_lines["enriching"]
-    assert "xianyu_get_research_progress" in enriching
+    assert "heartbeat" in enriching
     assert "shortlist" in enriching
-    assert any(term in enriching for term in ("继续轮询", "等待并轮询", "保持轮询"))
+    assert "10 分钟" in enriching
 
     for state in ("completed", "partial"):
         assert "xianyu_get_research_report" in state_lines[state]
+        assert "删除" in state_lines[state] and "heartbeat" in state_lines[state]
     assert any(term in state_lines["partial"] for term in ("有限推荐", "部分覆盖", "覆盖不足"))
 
     paused_login = state_lines["paused_login"]
-    assert "登录" in paused_login and any(term in paused_login for term in ("停止", "暂停"))
+    assert "登录" in paused_login and "删除" in paused_login and "heartbeat" in paused_login
     paused_risk = state_lines["paused_risk"]
-    assert "停止" in paused_risk and any(term in paused_risk for term in ("不得绕过", "禁止绕过", "不得解除"))
+    assert "删除" in paused_risk and any(term in paused_risk for term in ("不绕过", "禁止绕过", "不得解除"))
     for state in ("failed", "cancelled"):
-        assert "停止" in state_lines[state]
+        assert "删除" in state_lines[state] and "heartbeat" in state_lines[state]
         assert any(term in state_lines[state] for term in ("不推荐", "不得推荐", "不读取报告", "不得读取报告"))
 
 
@@ -534,7 +536,7 @@ def test_skill_emits_only_a_bounded_provisional_preview_then_keeps_polling_long_
     assert "暂定" in output_context
     assert all(term in output_context for term in ("attempted_details", "successful_details", "remaining_details"))
     assert all(term in output_context for term in ("样本", "不是正式推荐", "不能声称全量"))
-    assert all(term in output_context for term in ("继续", "xianyu_get_research_progress", "长尾"))
+    assert all(term in output_context for term in ("update", "heartbeat", "companion", "长尾"))
     assert all(term in output_context for term in ("零持久评分", "零持久排名", "零扫描证明", "零短名单"))
 
 
@@ -561,32 +563,20 @@ def test_skill_exposes_first_page_snapshot_once_without_calling_candidate_tools(
     assert all(
         term in context for term in ("每个任务最多展示一次", "原始关键词第一页", "不调用 `xianyu_list_candidates`")
     )
-    assert all(term in context for term in ("未核验", "不是购买建议", "继续轮询"))
+    assert all(term in context for term in ("未核验", "不是购买建议", "后续检查"))
     assert all(term in context for term in ("raw_items", "retained_items", "excluded_items", "price_statistics"))
 
 
-def test_skill_uses_bounded_revision_long_poll_without_stopping_on_unchanged_state() -> None:
+def test_skill_followup_uses_one_zero_wait_progress_read_per_wakeup() -> None:
     _, body = _load_skill()
     _, tools = _load_manifest_tools()
 
-    long_poll_context = _contexts(body, "after_revision", radius=8)
-    compact = re.sub(r"[\s`]+", "", long_poll_context)
-    assert "revision" in long_poll_context
-    assert re.search(r"after_revision=(?:当前|上次|最新)?revision", compact)
-    assert "wait_seconds=60" in compact
-    assert any(term in long_poll_context for term in ("有界长轮询", "有界等待", "最长等待"))
-
-    for state in ("queued", "collecting_search", "collecting_details", "waiting_budget", "enriching"):
-        state_context = _contexts(body, f"`{state}`", radius=3)
-        assert "after_revision" in state_context
-        assert "wait_seconds=60" in re.sub(r"[\s`]+", "", state_context)
-
-    timeout_context = _contexts(body, "同一 `revision`", radius=3)
-    assert "超时" in timeout_context
-    assert any(term in timeout_context for term in ("继续下一次", "再次发起", "下一轮有界"))
-    assert any(term in timeout_context for term in ("不得结束本轮", "不能结束本轮", "不结束本轮"))
-    assert "不得忙轮询" in body
-    assert not re.search(r"状态不变.{0,80}结束本轮", body)
+    wakeup_context = _contexts(body, "每次 heartbeat 唤醒只调用一次", radius=5)
+    compact = re.sub(r"[\s`]+", "", wakeup_context)
+    assert "xianyu_get_research_progress(job_id,wait_seconds=0)" in compact
+    assert all(term in wakeup_context for term in ("不使用 60 秒长轮询", "不得忙轮询", "同一 automation"))
+    assert all(term in wakeup_context for term in ("绝不再 create 第二个", "相同 revision", "不重复发送"))
+    assert "wait_seconds=60" not in re.sub(r"[\s`]+", "", body)
 
     progress_fields = ResearchProgressOutput.model_fields
     progress_properties = _input_properties(tools["xianyu_get_research_progress"])
@@ -594,6 +584,58 @@ def test_skill_uses_bounded_revision_long_poll_without_stopping_on_unchanged_sta
     assert progress_properties["after_revision"]["minimum"] == 0
     assert progress_properties["wait_seconds"]["minimum"] == 0
     assert progress_properties["wait_seconds"]["maximum"] == 60
+
+
+def test_skill_followup_uses_one_current_thread_heartbeat_per_job() -> None:
+    _, body = _load_skill()
+    context = _contexts(body, "xianyu-followup:<job_id>", radius=8)
+
+    assert all(term in context for term in ("automation_update", "thread heartbeat", "targetThreadId=当前对话"))
+    assert all(term in context for term in ("同一 `job_id`", "最多一个", "automation `id`", "update"))
+    assert all(term in context for term in ("绑定其他对话", "不创建第二个", "不存在时才创建"))
+    assert all(term in context for term in ("不得创建 standalone/cron", "不手写原始 RRULE", "不得让 MCP"))
+    assert all(term in context for term in ("Cookie", "Token", "不得写入"))
+
+
+def test_skill_followup_active_states_schedule_about_ten_minutes() -> None:
+    _, body = _load_skill()
+
+    for state in ("queued", "collecting_search", "collecting_details", "enriching"):
+        context = _contexts(body, f"`{state}`", radius=2)
+        assert "heartbeat" in context
+        assert "10 分钟" in context
+        assert "v02.next_effective_check_at" in context
+    awaiting = _contexts(body, "`awaiting_shortlist`", radius=2)
+    assert all(term in awaiting for term in ("本回合", "全部方案", "提交", "立刻读取一次进度"))
+    assert all(term in awaiting for term in ("enriching", "heartbeat", "绝不创建第二个检查"))
+
+
+def test_skill_waiting_budget_schedules_at_resume_at_without_fixed_polling() -> None:
+    _, body = _load_skill()
+    context = _contexts(body, "`waiting_budget`", radius=3)
+
+    assert all(term in context for term in ("counts", "resume_at", "v02.next_effective_check_at"))
+    assert all(term in context for term in ("不早于", "最晚时间", "不得固定每 10 分钟检查"))
+    assert all(term in context for term in ("同一 `job_id`", "唯一 heartbeat", "不得", "重复任务"))
+
+
+def test_skill_followup_terminal_states_return_then_delete_the_same_heartbeat() -> None:
+    _, body = _load_skill()
+
+    for state in ("completed", "partial"):
+        context = _contexts(body, f"`{state}`", radius=2)
+        assert all(term in context for term in ("报告", "analysis_revision", "完整方案"))
+        assert all(term in context for term in ("最终答复", "删除", "heartbeat"))
+    delete_context = _contexts(body, "删除 heartbeat 不取消研究任务", radius=2)
+    assert all(term in delete_context for term in ("用户明确", "xianyu_cancel_research(confirm=true)"))
+
+
+def test_skill_paused_risk_deletes_followup_and_performs_zero_retries() -> None:
+    _, body = _load_skill()
+    context = _contexts(body, "`paused_risk`", radius=3)
+
+    assert all(term in context for term in ("安全暂停", "不输出购买推荐", "删除 heartbeat"))
+    assert all(term in context for term in ("不绕过", "重试", "换词", "所有后续平台调用归零"))
 
 
 def test_skill_scans_every_stable_candidate_page_before_enrichment() -> None:

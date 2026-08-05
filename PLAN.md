@@ -291,19 +291,19 @@
 | 完成时间 | 2026-08-05 09:09:30 |
 | 备注 | 重试 1：补充完整 Skill 回归发现 4 个 v0.1 断言未随方案扫描顺序更新。重试 2：回归仅余状态机摘要缺少“扫描证明、计数闭包”两个既有安全门槛术语。最终固定验收 6 passed，完整 Skill 回归 29 passed，官方 quick_validate、Ruff、格式、严格 Pyright、diff 与敏感赋值扫描通过。 |
 
-### Action 4.2: 增加同对话唯一后续检查协议 [⭕]
+### Action 4.2: 增加同对话唯一后续检查协议 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.1 |
 | 描述 | Skill 为 job_id 创建或更新唯一同对话后续检查，按状态决定重约、补证据、终止或返回结果 |
 | 涉及文件 | `plugin/xianyu-shopping-assistant/skills/xianyu-buying-assistant/SKILL.md` `tests/contract/test_skill_workflow.py` |
 | 验证命令 | `$env:PYTHONUTF8='1'; .runtime\python.exe -m pytest -q tests\contract\test_skill_workflow.py -k "followup or waiting_budget or paused_risk"` |
 | 验证预期 | 活跃/预算/短名单/终态/暂停分支均有唯一且有界的后续动作，不固定高频轮询 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 同对话调度使用 Codex automation/heartbeat 能力，不由 MCP 伪造 Codex 消息 |
+| 重试次数 | 1/10 |
+| 完成时间 | 2026-08-05 09:22:15 |
+| 备注 | 重试 1：完整 Skill 回归发现预算状态的禁止重复措辞与首屏快照仍保留旧轮询术语，已改成唯一 heartbeat 后续检查。最终固定验收 6 passed，完整 Skill 回归 34 passed，官方 Codex manual 的同聊天 scheduled task 边界已核对，quick_validate、Ruff、格式、严格 Pyright、diff 与敏感赋值扫描通过。调度只使用当前对话 heartbeat，不由 MCP 伪造消息。 |
 
 ### Action 4.3: 更新用户文档与安全边界 [⭕]
 
