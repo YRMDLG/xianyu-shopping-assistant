@@ -197,9 +197,9 @@
 | 完成时间 | 2026-08-05 06:31:09 |
 | 备注 | OpenAPI 升级为 0.2.0 并严格发布 16 个工具；新增设备档案、关键词预览和购买方案 schema，start 的 draft_id/purchase_goal 成对约束及 preview 新建/继续形状均经 Draft 2020-12 验证。固定验收 21 passed；MCP 发布集成 2 passed、相关 handler 回归 5 passed；Ruff、格式、严格 Pyright 与差异检查通过。 |
 
-## Phase 3: 按需后台 Companion [进行中]
+## Phase 3: 按需后台 Companion [已完成]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 将平台 worker 从单个 MCP stdio 会话中拆出并保持当前用户边界
 
 ### Action 3.1: 实现当前用户 Named Pipe 传输 [✅]
@@ -258,19 +258,19 @@
 | 完成时间 | 2026-08-05 07:54:03 |
 | 备注 | 固定验收 3 passed；完整安装/事务/companion 回归 55 passed；PowerShell 语法解析、严格 Pyright、Ruff、格式与敏感文件检查通过。安装和升级只在取得独占生命周期锁后使用 DPAPI 认证 Pipe 显式停止已有 companion，再确认固定 venv 的 `python.exe` 与 `pythonw.exe` 均退出；`-CheckOnly` 不停止进程。未注册服务、计划任务或自启动项，更新失败继续使用既有 journal 强制回滚。 |
 
-### Action 3.5: 更新诊断与卸载生命周期 [⭕]
+### Action 3.5: 更新诊断与卸载生命周期 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 3.4 |
 | 描述 | doctor 报告 companion/pipe/任务状态，卸载先优雅停止且默认保留数据 |
-| 涉及文件 | `doctor.ps1` `uninstall.ps1` `tests/contract/test_lifecycle_scripts.py` |
+| 涉及文件 | `doctor.ps1` `uninstall.ps1` `src/xianyu_shopping_assistant/companion.py` `src/xianyu_shopping_assistant/companion_client.py` `src/xianyu_shopping_assistant/doctor.py` `tests/contract/test_lifecycle_scripts.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\contract\test_lifecycle_scripts.py -k "companion or pipe or purge"` |
 | 验证预期 | 活动任务不会被静默破坏，PurgeData 仍需显式参数，残留 pipe/进程为零 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 4/10 |
+| 完成时间 | 2026-08-05 08:36:51 |
+| 备注 | 重试 1：固定验收发现 `doctor.py` 直接导入 companion/IPC/session 后破坏原有纯标准库诊断边界，最小生命周期 venv 因缺少 `pydantic` 无法运行，连带卸载空闲检查失败；测试 companion 已清理。改为由独立完整运行入口探测认证 Pipe，数据库 doctor 保持无浏览器和第三方运行依赖。重试 2：数据库 doctor 与既有 purge 回归已恢复，剩余三个失败均为测试隔离 venv 调用完整 companion CLI 时未装载运行依赖；`finally` 已清理测试 companion，继续修正测试运行环境。重试 3：固定验收仅剩“默认卸载保留认证态后再次显式 Purge”失败；首次卸载已经安全删除 venv，后续停机入口不可用。仅允许在插件已不存在且有效卸载收据存在时跳过停机，其余缺失 venv 情况继续失败关闭。重试 4：功能回归已通过，质量门发现一处格式化、导入排序和 `SIM105` 测试样式问题；按 Ruff 建议机械修正。最终固定验收 13 passed；完整生命周期、doctor、companion 与维护安全回归 89 passed；严格 Pyright 0 errors；变更范围 Ruff/格式、PowerShell 语法、diff 与 99 个发布文件敏感扫描通过；测试 companion 进程 0，当前 companion/Named Pipe 未运行。全仓 Ruff 仍仅有已记录的两处 `test_v02_compatibility.py` SIM300，全仓格式仍仅有未改动的 `test_openapi_contract.py` 基线问题，留待 Phase 5 收敛。 |
 
 ## Phase 4: Skill 自动回话 [⭕]
 

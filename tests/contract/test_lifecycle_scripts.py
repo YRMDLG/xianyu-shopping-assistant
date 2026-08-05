@@ -8,20 +8,26 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
+from xianyu_shopping_assistant.companion import CompanionAuthStore, CompanionError
 from xianyu_shopping_assistant.config import APP_DIRECTORY_NAME
+from xianyu_shopping_assistant.ipc import IpcError, NamedPipeClient, PipeAddress
 from xianyu_shopping_assistant.lifecycle_lock import acquire_runtime_lifecycle_lock
+from xianyu_shopping_assistant.session import WindowsDpapiProtector
 from xianyu_shopping_assistant.storage import initialize_database
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_PATH = ROOT / "update.ps1"
 UNINSTALL_PATH = ROOT / "uninstall.ps1"
 INSTALL_PATH = ROOT / "install.ps1"
+DOCTOR_PATH = ROOT / "doctor.ps1"
 PLUGIN_SOURCE = ROOT / "plugin" / "xianyu-shopping-assistant"
 PLUGIN_NAME = "xianyu-shopping-assistant"
 MARKETPLACE_NAME = "private-catalog"
@@ -183,6 +189,16 @@ def _run_restore_function(
 def _set_environment_value(environment: dict[str, str], name: str, value: str) -> None:
     existing = next((key for key in environment if key.casefold() == name.casefold()), name)
     environment[existing] = value
+
+
+def _enable_runtime_dependencies(sandbox: LifecycleSandbox) -> None:
+    config_path = sandbox.runtime_root / "venv" / "pyvenv.cfg"
+    config = config_path.read_text(encoding="utf-8")
+    assert "include-system-site-packages = false" in config
+    config_path.write_text(
+        config.replace("include-system-site-packages = false", "include-system-site-packages = true"),
+        encoding="utf-8",
+    )
 
 
 def _prepare_sandbox(tmp_path: Path) -> LifecycleSandbox:
@@ -413,6 +429,111 @@ def _run_script(
     )
 
 
+def _start_test_companion(
+    sandbox: LifecycleSandbox,
+    tmp_path: Path,
+) -> tuple[subprocess.Popen[bytes], NamedPipeClient]:
+    helper = tmp_path / "test_companion.py"
+    helper.write_text(
+        """
+import asyncio
+from datetime import UTC, datetime
+
+from xianyu_shopping_assistant.companion import (
+    CompanionAuthStore,
+    CompanionHost,
+    WindowsCompanionMutex,
+)
+from xianyu_shopping_assistant.config import load_config
+from xianyu_shopping_assistant.ipc import NamedPipeServer, PipeAddress
+from xianyu_shopping_assistant.runtime import RuntimeActivitySnapshot
+from xianyu_shopping_assistant.session import WindowsDpapiProtector
+
+
+class TestRuntime:
+    def __init__(self):
+        self.stopped = asyncio.Event()
+
+    async def start(self):
+        return None
+
+    async def wait_failed(self):
+        await self.stopped.wait()
+
+    async def stop(self):
+        self.stopped.set()
+
+    def companion_activity(self):
+        return RuntimeActivitySnapshot(
+            nonterminal_jobs=2,
+            waiting_budget_jobs=1,
+            next_resume_at=datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC),
+            platform_operation_active=False,
+        )
+
+    async def release_idle_platform(self):
+        return None
+
+    async def invoke_tool(self, name, arguments):
+        raise AssertionError("测试 companion 不接受工具调用")
+
+
+config = load_config()
+config.paths.ensure_directories()
+auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
+host = CompanionHost(
+    runtime_factory=TestRuntime,
+    auth_provider=auth_store,
+    singleton=WindowsCompanionMutex(),
+    server_factory=lambda address, token: NamedPipeServer(address, token, timeout_seconds=2),
+    address=PipeAddress.for_current_user(),
+    idle_timeout_seconds=600,
+    monitor_interval_seconds=0.01,
+)
+asyncio.run(host.run())
+""".lstrip(),
+        encoding="utf-8",
+    )
+    auth_path = sandbox.runtime_root / "data" / "companion-auth.dpapi"
+    auth_path.unlink(missing_ok=True)
+    process = subprocess.Popen(
+        [sys.executable, str(helper)],
+        cwd=ROOT,
+        env=sandbox.environment,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    store = CompanionAuthStore(auth_path, WindowsDpapiProtector())
+    deadline = time.monotonic() + 10
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f"测试 companion 提前退出：{process.returncode}")
+        try:
+            token = store.load()
+            if token is not None:
+                client = NamedPipeClient(PipeAddress.for_current_user(), token, timeout_seconds=1)
+                if client.call("ping", {}).get("status") == "running":
+                    return process, client
+        except (CompanionError, IpcError) as error:
+            last_error = error
+        time.sleep(0.05)
+    process.terminate()
+    process.wait(timeout=5)
+    raise AssertionError(f"测试 companion 未就绪：{type(last_error).__name__ if last_error else '无响应'}")
+
+
+def _stop_test_companion(process: subprocess.Popen[bytes], client: NamedPipeClient) -> None:
+    if process.poll() is None:
+        with suppress(IpcError):
+            client.call("stop", {"confirm": True})
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        process.wait(timeout=5)
+
+
 def _tree_snapshot(root: Path, *, ignored: set[Path] | None = None) -> dict[str, str]:
     ignored_resolved = {path.resolve(strict=False) for path in (ignored or set())}
     snapshot: dict[str, str] = {}
@@ -480,6 +601,131 @@ def test_lifecycle_scripts_parse_and_use_only_fixed_user_paths() -> None:
 
     assert re.search(r"(?i)\[switch\]\s*\$PurgeData\b", uninstall)
     assert re.search(r"(?i)\[switch\]\s*\$Confirm\b", uninstall)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="companion 与 Named Pipe 诊断仅支持 Windows")
+def test_doctor_reports_companion_pipe_and_task_status_without_starting_companion(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    _enable_runtime_dependencies(sandbox)
+    (sandbox.runtime_root / "data" / "companion-auth.dpapi").write_bytes(b"encrypted-auth-sentinel")
+    database_path = sandbox.runtime_root / "data" / "research.sqlite3"
+    connection = sqlite3.connect(database_path)
+    connection.execute(
+        """
+        INSERT INTO research_job(
+            job_id, normalized_request_hash, original_keyword, state, created_at, updated_at
+        ) VALUES (?, ?, ?, 'queued', ?, ?)
+        """,
+        ("a" * 32, "b" * 64, "测试关键词", "2030-01-02T03:04:05.000Z", "2030-01-02T03:04:05.000Z"),
+    )
+    connection.commit()
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    connection.close()
+    before = _tree_snapshot(sandbox.root)
+
+    result = _run_script(DOCTOR_PATH, [], environment=sandbox.environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    assert "companion：未运行" in output
+    assert "Named Pipe：未连接" in output
+    assert "非终态任务：1" in output
+    assert "等待预算任务：0" in output
+    assert _tree_snapshot(sandbox.root) == before
+    assert "CompanionClientManager" not in _script_text(ROOT / "src/xianyu_shopping_assistant/doctor.py")
+    uninstall = _script_text(UNINSTALL_PATH)
+    assert "pythonw.exe" in uninstall
+    assert "Name = 'python.exe' OR Name = 'pythonw.exe'" in uninstall
+
+
+@pytest.mark.skipif(os.name != "nt", reason="companion 与 Named Pipe 诊断仅支持 Windows")
+def test_doctor_reads_running_companion_pipe_status_without_touching_active_database(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    _enable_runtime_dependencies(sandbox)
+    process, client = _start_test_companion(sandbox, tmp_path)
+    try:
+        database_path = sandbox.runtime_root / "data" / "research.sqlite3"
+        wal_path = database_path.with_name(f"{database_path.name}-wal")
+        wal_path.write_bytes(b"active-wal-sentinel")
+        before = _tree_snapshot(sandbox.root)
+
+        result = _run_script(DOCTOR_PATH, [], environment=sandbox.environment)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        output = result.stdout + result.stderr
+        assert "companion：运行中" in output
+        assert "Named Pipe：已认证连接" in output
+        assert "非终态任务：2" in output
+        assert "等待预算任务：1" in output
+        assert "2030-01-02T03:04:05.000Z" in output
+        assert _tree_snapshot(sandbox.root) == before
+    finally:
+        _stop_test_companion(process, client)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="companion 与 Named Pipe 生命周期仅支持 Windows")
+def test_uninstall_stops_authenticated_companion_pipe_before_mutation(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    _enable_runtime_dependencies(sandbox)
+    process, client = _start_test_companion(sandbox, tmp_path)
+    auth_path = sandbox.runtime_root / "data" / "companion-auth.dpapi"
+    auth_before = auth_path.read_bytes()
+    try:
+        result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert process.wait(timeout=5) == 0
+        with pytest.raises(IpcError):
+            client.call("ping", {})
+        assert auth_path.read_bytes() == auth_before
+        assert not sandbox.plugin_target.exists()
+    finally:
+        _stop_test_companion(process, client)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="companion 与 Named Pipe 生命周期仅支持 Windows")
+def test_uninstall_companion_pipe_stop_failure_precedes_all_mutation(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    auth_path = sandbox.runtime_root / "data" / "companion-auth.dpapi"
+    auth_path.write_bytes(b"encrypted-auth-sentinel")
+    stub_root = tmp_path / "failing-stop"
+    package = stub_root / "xianyu_shopping_assistant"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "companion_client.py").write_text("raise SystemExit(41)\n", encoding="utf-8")
+    environment = dict(sandbox.environment)
+    _set_environment_value(environment, "PYTHONPATH", f"{stub_root}{os.pathsep}{ROOT / 'src'}")
+    before = _tree_snapshot(sandbox.root, ignored={sandbox.codex_log})
+
+    result = _run_script(UNINSTALL_PATH, [], environment=environment)
+
+    assert result.returncode != 0
+    assert "companion 无法安全停止" in result.stdout + result.stderr
+    assert _tree_snapshot(sandbox.root, ignored={sandbox.codex_log}) == before
+    assert _codex_calls(sandbox).strip() == ""
+    assert sandbox.plugin_target.is_dir()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="companion 数据清理仅支持 Windows")
+def test_default_uninstall_preserves_companion_auth_until_confirmed_purge(tmp_path: Path) -> None:
+    sandbox = _prepare_sandbox(tmp_path)
+    _enable_runtime_dependencies(sandbox)
+    auth_path = sandbox.runtime_root / "data" / "companion-auth.dpapi"
+    auth_path.write_bytes(b"encrypted-auth-sentinel")
+
+    default_result = _run_script(UNINSTALL_PATH, [], environment=sandbox.environment)
+
+    assert default_result.returncode == 0, default_result.stdout + default_result.stderr
+    assert auth_path.read_bytes() == b"encrypted-auth-sentinel"
+
+    purge_result = _run_script(
+        UNINSTALL_PATH,
+        ["-PurgeData", "-Confirm"],
+        environment=sandbox.environment,
+    )
+
+    assert purge_result.returncode == 0, purge_result.stdout + purge_result.stderr
+    assert not sandbox.runtime_root.exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="重解析点回归仅适用于 Windows")

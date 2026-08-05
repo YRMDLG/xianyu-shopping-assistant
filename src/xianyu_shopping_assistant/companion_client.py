@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
@@ -26,6 +28,7 @@ from xianyu_shopping_assistant.session import WindowsDpapiProtector
 COMPANION_START_TIMEOUT_SECONDS: Final = 15.0
 COMPANION_PROBE_TIMEOUT_SECONDS: Final = 0.5
 COMPANION_CALL_TIMEOUT_SECONDS: Final = 10 * 60.0
+COMPANION_DIAGNOSTIC_TIMEOUT_SECONDS: Final = 2.0
 
 
 class CompanionClientError(CompanionError):
@@ -34,6 +37,35 @@ class CompanionClientError(CompanionError):
 
 class CompanionLaunchError(CompanionClientError):
     """表示 WMI 无法按需创建脱离 stdio Job 的 companion。"""
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionStatus:
+    """不泄露认证令牌的当前用户 companion 与 Pipe 摘要。"""
+
+    running: bool
+    pipe_connected: bool
+    nonterminal_job_count: int | None = None
+    waiting_budget_job_count: int | None = None
+    next_resume_at: datetime | None = None
+    platform_operation_active: bool | None = None
+
+    def lines(self) -> tuple[str, ...]:
+        """生成 companion、Pipe 和活动任务的中文诊断行。"""
+        lines = [
+            f"[诊断] companion：{'运行中' if self.running else '未运行'}",
+            f"[诊断] Named Pipe：{'已认证连接' if self.pipe_connected else '未连接'}",
+        ]
+        if self.pipe_connected:
+            lines.extend(
+                (
+                    f"[诊断] 非终态任务：{self.nonterminal_job_count}",
+                    f"[诊断] 等待预算任务：{self.waiting_budget_job_count}",
+                    f"[诊断] 最早预算恢复时间：{_format_optional_time(self.next_resume_at)}",
+                    f"[诊断] companion 活动平台操作：{'有' if self.platform_operation_active else '无'}",
+                )
+            )
+        return tuple(lines)
 
 
 class WmiCompanionLauncher:
@@ -104,7 +136,7 @@ class CompanionClientManager:
             token = await asyncio.to_thread(self._auth_store.load)
             if token is not None and await self._ping(token):
                 return token
-            if await asyncio.to_thread(_companion_mutex_is_owned):
+            if await asyncio.to_thread(is_companion_running):
                 if token is not None:
                     return token
                 return await self._wait_for_existing_token()
@@ -153,7 +185,7 @@ class CompanionClientManager:
             if last_token is not None and await self._ping(last_token):
                 return last_token
             await asyncio.sleep(self._poll_interval_seconds)
-        if last_token is not None and await asyncio.to_thread(_companion_mutex_is_owned):
+        if last_token is not None and await asyncio.to_thread(is_companion_running):
             return last_token
         raise CompanionClientError("companion 未在固定时间内建立当前用户 Named Pipe。")
 
@@ -169,7 +201,7 @@ async def stop_existing_companion(
         raise CompanionClientError("停止 companion 必须显式确认。")
     if shutdown_timeout_seconds <= 0:
         raise ValueError("companion 关闭超时必须大于零。")
-    if not await asyncio.to_thread(_companion_mutex_is_owned):
+    if not await asyncio.to_thread(is_companion_running):
         return False
     auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
     deadline = time.monotonic() + shutdown_timeout_seconds
@@ -190,7 +222,7 @@ async def stop_existing_companion(
         raise CompanionClientError("companion 未能完成认证关闭。") from error
     if result.get("stopping") is not True:
         raise CompanionClientError("companion 返回了无效的关闭确认。")
-    while await asyncio.to_thread(_companion_mutex_is_owned):
+    while await asyncio.to_thread(is_companion_running):
         if time.monotonic() >= deadline:
             raise CompanionClientError("companion 已确认关闭，但未在固定时间内完成收尾。")
         await asyncio.sleep(0.05)
@@ -203,8 +235,12 @@ def _pythonw_executable() -> Path:
     return pythonw if pythonw.is_file() else executable
 
 
-def _companion_mutex_is_owned() -> bool:
-    mutex = WindowsCompanionMutex()
+def is_companion_running() -> bool:
+    """只检查当前用户 companion mutex，不创建进程、Pipe 或运行目录。"""
+    try:
+        mutex = WindowsCompanionMutex()
+    except IpcError as error:
+        raise CompanionClientError("无法确认当前用户 companion 单实例状态。") from error
     try:
         mutex.acquire()
     except CompanionAlreadyRunningError:
@@ -214,16 +250,86 @@ def _companion_mutex_is_owned() -> bool:
     return False
 
 
+def diagnose_existing_companion(config: AppConfig) -> CompanionStatus:
+    """只探测现有 companion；不会调用按需启动器或创建认证态。"""
+    if not is_companion_running():
+        return CompanionStatus(running=False, pipe_connected=False)
+    auth_store = CompanionAuthStore(config.paths.companion_auth_path, WindowsDpapiProtector())
+    try:
+        token = auth_store.load()
+    except CompanionError:
+        return CompanionStatus(running=True, pipe_connected=False)
+    if token is None:
+        return CompanionStatus(running=True, pipe_connected=False)
+    client = NamedPipeClient(
+        PipeAddress.for_current_user(),
+        token,
+        timeout_seconds=COMPANION_DIAGNOSTIC_TIMEOUT_SECONDS,
+    )
+    try:
+        payload = client.call("ping", {})
+    except IpcError:
+        return CompanionStatus(running=True, pipe_connected=False)
+    try:
+        if payload.get("status") != "running":
+            raise ValueError
+        nonterminal_jobs = _nonnegative_int(payload.get("nonterminal_jobs"))
+        waiting_budget_jobs = _nonnegative_int(payload.get("waiting_budget_jobs"))
+        active_operation = payload.get("platform_operation_active")
+        if type(active_operation) is not bool:
+            raise ValueError
+        next_resume_at = _parse_optional_time(payload.get("next_resume_at"))
+    except (TypeError, ValueError):
+        return CompanionStatus(running=True, pipe_connected=False)
+    return CompanionStatus(
+        running=True,
+        pipe_connected=True,
+        nonterminal_job_count=nonterminal_jobs,
+        waiting_budget_job_count=waiting_budget_jobs,
+        next_resume_at=next_resume_at,
+        platform_operation_active=active_operation,
+    )
+
+
+def _nonnegative_int(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("companion 任务计数无效。")
+    return value
+
+
+def _parse_optional_time(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("companion 恢复时间格式无效。")
+    text = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("companion 恢复时间缺少时区。")
+    return parsed.astimezone(UTC)
+
+
+def _format_optional_time(value: datetime | None) -> str:
+    if value is None:
+        return "无"
+    return value.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def main(argv: list[str] | None = None) -> int:
     """提供安装、升级和卸载脚本使用的显式 companion 生命周期入口。"""
     parser = argparse.ArgumentParser(prog="xianyu-companion-client")
-    parser.add_argument("command", choices=("stop",))
+    parser.add_argument("command", choices=("status", "stop"))
     parser.add_argument("--confirm", action="store_true")
     arguments = parser.parse_args(argv)
     if arguments.command == "stop" and not arguments.confirm:
         parser.error("停止 companion 必须提供 --confirm。")
     try:
         config = load_config()
+        if arguments.command == "status":
+            status = diagnose_existing_companion(config)
+            for line in status.lines():
+                print(line)
+            return 0 if status.pipe_connected else 3
         stopped = asyncio.run(stop_existing_companion(config, confirm=True))
     except CompanionError:
         print("companion 生命周期操作失败，内部异常内容已隐藏。", file=sys.stderr)

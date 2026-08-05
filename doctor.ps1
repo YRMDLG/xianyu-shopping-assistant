@@ -19,6 +19,7 @@ $VenvScripts = Join-Path $VenvRoot "Scripts"
 $PythonExe = Join-Path $VenvScripts "python.exe"
 $DataDirectory = Join-Path $RuntimeRoot "data"
 $DatabasePath = Join-Path $DataDirectory "research.sqlite3"
+$CompanionAuthPath = Join-Path $DataDirectory "companion-auth.dpapi"
 $PluginRoot = Join-Path (Join-Path $env:USERPROFILE "plugins") "xianyu-shopping-assistant"
 $MarketplaceDirectory = Join-Path (Join-Path $env:USERPROFILE ".agents") "plugins"
 $MarketplacePath = Join-Path $MarketplaceDirectory "marketplace.json"
@@ -76,6 +77,7 @@ foreach ($fixedPath in (
     $PythonExe,
     $DataDirectory,
     $DatabasePath,
+    $CompanionAuthPath,
     $PluginRoot,
     $MarketplaceDirectory,
     $MarketplacePath
@@ -125,6 +127,33 @@ if ($ResumeRisk -and $Confirm) {
 }
 $doctorExitCode = 2
 try {
+    if (-not $ResumeRisk) {
+        if (Test-Path -LiteralPath $CompanionAuthPath -PathType Leaf) {
+            $previousErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $companionOutput = & $PythonExe -m xianyu_shopping_assistant.companion_client status 2>&1
+                $companionExitCode = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $previousErrorActionPreference
+            }
+            foreach ($line in @($companionOutput)) {
+                Write-Host $line
+            }
+            if ($companionExitCode -eq 0) {
+                exit 0
+            }
+            if ($companionExitCode -ne 3) {
+                Write-Error "companion/Pipe 状态无法安全诊断。"
+                exit 2
+            }
+        }
+        else {
+            Write-Host "[诊断] companion：未运行"
+            Write-Host "[诊断] Named Pipe：未连接"
+        }
+    }
     & $PythonExe @arguments
     $doctorExitCode = $LASTEXITCODE
 }

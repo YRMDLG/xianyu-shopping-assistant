@@ -413,7 +413,22 @@ class CompanionHost:
     def _handle_request(self, method: str, params: Mapping[str, JsonValue]) -> Mapping[str, object]:
         self._record_authenticated_client()
         if method == "ping" and not params:
-            return {"status": "running"}
+            runtime = self._runtime
+            if runtime is None:
+                raise CompanionStateError("companion runtime 尚未启动。")
+            activity = runtime.companion_activity()
+            next_resume_at = activity.next_resume_at
+            return {
+                "status": "running",
+                "nonterminal_jobs": activity.nonterminal_jobs,
+                "waiting_budget_jobs": activity.waiting_budget_jobs,
+                "next_resume_at": (
+                    None
+                    if next_resume_at is None
+                    else next_resume_at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                ),
+                "platform_operation_active": activity.platform_operation_active,
+            }
         if method == "stop" and dict(params) == {"confirm": True}:
             self._stop_after_response.set()
             return {"stopping": True}

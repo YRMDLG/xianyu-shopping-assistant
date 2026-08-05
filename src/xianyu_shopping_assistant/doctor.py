@@ -46,6 +46,9 @@ class Diagnosis:
     risk_event_count: int
     worker_lease_expires_at: datetime | None
     quarantine_until: datetime | None
+    nonterminal_job_count: int
+    waiting_budget_job_count: int
+    next_resume_at: datetime | None
 
     def lines(self) -> tuple[str, ...]:
         """生成只包含脱敏状态的中文诊断行。"""
@@ -53,6 +56,7 @@ class Diagnosis:
         login_state = "已暂停" if self.login_paused else "未暂停"
         lease_text = _format_optional_time(self.worker_lease_expires_at)
         quarantine_text = _format_optional_time(self.quarantine_until)
+        next_resume_text = _format_optional_time(self.next_resume_at)
         return (
             f"[诊断] 风险闸门：{risk_state}；原因：{self.risk_reason or '无'}",
             f"[诊断] 登录闸门：{login_state}；原因：{self.login_reason or '无'}",
@@ -66,6 +70,9 @@ class Diagnosis:
             f"[诊断] 历史风险事件：{self.risk_event_count}",
             f"[诊断] worker 租约到期时间：{lease_text}",
             f"[诊断] 恢复隔离截止时间：{quarantine_text}",
+            f"[诊断] 非终态任务：{self.nonterminal_job_count}",
+            f"[诊断] 等待预算任务：{self.waiting_budget_job_count}",
+            f"[诊断] 最早预算恢复时间：{next_resume_text}",
         )
 
 
@@ -252,6 +259,18 @@ def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
     )
     risk_event_count = _count(connection, "SELECT count(*) FROM risk_event")
     lease = connection.execute("SELECT expires_at FROM worker_lease WHERE lease_name = 'platform'").fetchone()
+    jobs = connection.execute(
+        """
+        SELECT
+            count(*) AS nonterminal_jobs,
+            coalesce(sum(CASE WHEN state = 'waiting_budget' THEN 1 ELSE 0 END), 0) AS waiting_budget_jobs,
+            min(CASE WHEN state = 'waiting_budget' THEN resume_at END) AS next_resume_at
+        FROM research_job
+        WHERE state NOT IN ('completed', 'partial', 'failed', 'cancelled')
+        """
+    ).fetchone()
+    if jobs is None:
+        raise DoctorError("数据库任务状态查询未返回结果。")
     return Diagnosis(
         risk_paused=bool(int(risk["paused"])),
         risk_reason=_optional_text(risk["reason_code"]),
@@ -267,6 +286,9 @@ def _read_diagnosis(connection: sqlite3.Connection) -> Diagnosis:
         risk_event_count=risk_event_count,
         worker_lease_expires_at=_parse_optional_time(None if lease is None else lease["expires_at"]),
         quarantine_until=_parse_optional_time(gate["quarantine_until"]),
+        nonterminal_job_count=int(jobs["nonterminal_jobs"]),
+        waiting_budget_job_count=int(jobs["waiting_budget_jobs"]),
+        next_resume_at=_parse_optional_time(jobs["next_resume_at"]),
     )
 
 
