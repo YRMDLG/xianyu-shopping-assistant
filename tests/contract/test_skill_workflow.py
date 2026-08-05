@@ -16,9 +16,13 @@ from xianyu_shopping_assistant.service import (
     CandidateImagesOutput,
     CandidatePageOutput,
     CandidateSummaryOutput,
+    DeviceProfilePageOutput,
     FirstPageSnapshotOutput,
     PlatformNavigationCountsOutput,
+    PreviewResearchOutput,
     ProvisionalPreviewOutput,
+    PurchaseGoalDefinitionOutput,
+    PurchaseOptionPageOutput,
     ResearchJobPageOutput,
     ResearchProgressOutput,
     ResearchReportOutput,
@@ -175,28 +179,188 @@ def test_skill_metadata_is_legal_and_supports_implicit_domain_triggering() -> No
     assert isinstance(dependency_description, str) and len(dependency_description.strip()) >= 10
 
 
-def test_skill_preserves_original_keyword_and_allows_only_one_non_replacing_alias() -> None:
+def test_skill_calibration_distinguishes_natural_request_and_explicit_keyword() -> None:
     _, body = _load_skill()
     _, tools = _load_manifest_tools()
+    preview_properties = _input_properties(tools["xianyu_preview_research"])
     start_properties = _input_properties(tools["xianyu_start_research"])
     original = start_properties["original_keyword"]
     alias = start_properties["alias_keyword"]
 
+    assert {
+        "xianyu_upsert_device_profile",
+        "xianyu_list_device_profiles",
+        "xianyu_preview_research",
+        "xianyu_list_purchase_options",
+    } <= set(tools)
+    assert {
+        "draft_id",
+        "request_text",
+        "keyword",
+        "explicit_keyword",
+        "device_profile_id",
+        "purchase_goal",
+    } == set(preview_properties)
     assert {"original_keyword", "alias_keyword"} <= set(start_properties)
     assert not {"keywords", "keyword_3"} & set(start_properties)
     example = original.get("example")
     assert isinstance(example, str) and example
-    assert example in body, "Skill 必须保留 manifest 中的首个在线测试原始关键词示例"
+    assert example in body, "Skill 必须保留 manifest 中的显式关键词示例"
 
-    original_context = _contexts(body, "original_keyword", radius=2)
-    assert "逐字" in original_context
-    assert "第一个" in original_context
-    assert any(term in original_context for term in ("不得改写", "不能改写", "不改写"))
+    request_context = _contexts(body, "request_text", radius=4)
+    assert all(term in request_context for term in ("自然语言需求", "不是搜索关键词", "不能把整句"))
+    explicit_context = _contexts(body, "explicit_keyword", radius=4)
+    assert all(term in explicit_context for term in ("用户明确", "逐字", "第一次", "keyword"))
+    assert "不得改" in explicit_context
+    assert any(term in explicit_context for term in ("不能把整句", "不得因为", "误标"))
+
+    accepted_context = _contexts(body, "第一个通过校准的关键词", radius=3)
+    assert "original_keyword" in accepted_context
+    assert all(term in accepted_context for term in ("自然语言原句", "被拒绝", "不得"))
 
     alias_context = _contexts(body, "alias_keyword", radius=2)
     assert alias.get("type") == ["string", "null"]
     assert any(term in alias_context for term in ("最多一个", "至多一个", "最多 1 个", "至多 1 个"))
     assert any(term in alias_context for term in ("不得替代", "不能替代", "不替代"))
+
+
+def test_skill_calibration_rejects_16x2_and_reuses_accepted_first_page() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    preview_properties = _input_properties(tools["xianyu_preview_research"])
+    start_properties = _input_properties(tools["xianyu_start_research"])
+
+    assert {"draft_id", "purchase_goal"} <= set(start_properties)
+    assert PreviewResearchOutput.model_fields.keys() >= {
+        "calibration",
+        "current_probe",
+        "purchase_goal",
+        "device_profile_id",
+    }
+    preview_context = _contexts(body, "xianyu_preview_research", radius=5)
+    assert all(term in preview_context for term in ("新草稿", "继续同一草稿", "draft_id", "current_probe.status"))
+    assert all(term in preview_context for term in ("最多自动修正两次", "最多三次", "16X2", "台式机条"))
+    assert all(term in preview_context for term in ("DDR4 3200 16G 笔记本内存", "错误词继续翻页"))
+    assert all(term in preview_context for term in ("第一页", "直接复用", "新增导航必须为 0"))
+    assert preview_properties["explicit_keyword"]["type"] == ["string", "null"]
+
+    start_context = _contexts(body, "不得省略 `draft_id`/`purchase_goal`", radius=3)
+    assert all(term in start_context for term in ("逐字段完全一致", "original_keyword", "第一个通过"))
+    assert "绕过校准" in start_context
+
+
+def test_skill_purchase_goal_maps_fa506iv_memory_requirements() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    list_profile_properties = _input_properties(tools["xianyu_list_device_profiles"])
+    upsert_properties = _input_properties(tools["xianyu_upsert_device_profile"])
+    preview_goal = _input_properties(tools["xianyu_preview_research"])["purchase_goal"]
+
+    assert list_profile_properties["limit"]["maximum"] == 100
+    assert upsert_properties["confirm"]["const"] is True
+    assert preview_goal["type"] == ["object", "null"]
+    assert set(PurchaseGoalDefinitionOutput.model_fields) == {
+        "component_type",
+        "target_quantity",
+        "total_budget_min",
+        "total_budget_max",
+        "hard_constraints",
+        "preferences",
+        "allowed_option_kinds",
+    }
+    assert set(DeviceProfilePageOutput.model_fields) == {"items", "total", "truncated"}
+
+    profile_context = _contexts(body, "xianyu_list_device_profiles", radius=4)
+    assert all(term in profile_context for term in ("component_type", "limit=50", "用户已确认", "明确确认"))
+    assert all(term in profile_context for term in ("xianyu_upsert_device_profile", "confirm=true", "不得把", "推断"))
+
+    goal_context = _contexts(body, "FA506IV", radius=4)
+    for literal in (
+        "component_type=memory",
+        "target_quantity=2",
+        "memory.generation=DDR4",
+        "memory.form_factor=SO-DIMM",
+        "memory.capacity_gb=16",
+        "memory.jedec_speed_mt_s=3200",
+        "memory.voltage_v=1.2",
+        "memory.ecc=false",
+        "16GB × 2",
+        "总计 32GB",
+    ):
+        assert literal in goal_context
+    assert all(term in goal_context for term in ("memory.device_width=x8", "memory.rank=2R", "max_premium"))
+    assert all(term in goal_context for term in ("弱偏好", "不能成为绝对硬条件"))
+
+
+def test_skill_purchase_options_scan_every_page_and_use_total_price() -> None:
+    _, body = _load_skill()
+    _, tools = _load_manifest_tools()
+    properties = _input_properties(tools["xianyu_list_purchase_options"])
+
+    assert properties["limit"]["maximum"] == 20
+    assert properties["statuses"]["default"] == ["complete", "conditional"]
+    assert set(PurchaseOptionPageOutput.model_fields) == {
+        "job_id",
+        "snapshot_revision",
+        "items",
+        "price_basis",
+        "quantity_evidence",
+        "compatibility_matrix",
+        "next_cursor",
+        "has_more",
+        "total",
+    }
+
+    option_context = _contexts(body, "xianyu_list_purchase_options", radius=7)
+    assert all(term in option_context for term in ("cursor=null", "limit=20", "complete", "conditional"))
+    assert all(term in option_context for term in ("has_more=true", "next_cursor", "has_more=false", "total"))
+    assert all(term in option_context for term in ("不得在第一页", "提前停止", "全部方案"))
+    assert all(term in option_context for term in ("price_basis", "quantity_evidence", "compatibility_matrix"))
+
+    price_context = _contexts(body, "页面最低单条价", radius=4)
+    assert all(term in price_context for term in ("items[].quantity", "真实总价", "两根", "32GB"))
+    assert all(term in price_context for term in ("total_price_min", "total_price_max", "目标数量"))
+
+
+def test_skill_compatibility_never_promotes_unknown_pairing_or_single_stick() -> None:
+    _, body = _load_skill()
+
+    direct_context = _contexts(body, "status=complete", radius=6)
+    assert all(
+        term in direct_context
+        for term in (
+            "compatibility_status=pass",
+            "quantity_evidence",
+            "total_price_min",
+            "total_price_max",
+            "完整料号",
+            "pairing_confidence=exact",
+        )
+    )
+    assert all(term in direct_context for term in ("status=conditional", "兼容性 `unknown`", "随机发货"))
+    assert all(term in direct_context for term in ("数量不能闭包", "配对证据不足", "只能作为条件备选"))
+
+    output_context = body.split("## 7. 给出 0–3 个购买建议", 1)[1]
+    assert all(term in output_context for term in ("单条商品", "单条页面价", "不能冒充", "两条/32GB"))
+    assert all(term in output_context for term in ("conditional", "条件备选", "不能混入直接推荐排名"))
+
+
+def test_skill_purchase_can_recommend_zero_or_new_instead_of_padding() -> None:
+    _, body = _load_skill()
+    output_context = body.split("## 7. 给出 0–3 个购买建议", 1)[1]
+
+    assert all(term in output_context for term in ("最多 3 个完整购买方案", "不凑数", "推荐 0 个"))
+    assert all(term in output_context for term in ("建议购买全新", "可靠", "不得自行编造价差"))
+    assert all(
+        term in output_context
+        for term in (
+            "option_kind",
+            "组成商品",
+            "每项购买数量",
+            "真实 `total_price_min`/`total_price_max`",
+            "兼容性矩阵",
+        )
+    )
 
 
 def test_skill_structures_every_executable_qualification_or_ranking_requirement() -> None:
@@ -496,7 +660,7 @@ def test_skill_keeps_a_bounded_rolling_shortlist_and_reads_details_only_after_sc
     enrich_position = shortlist_section.index("xianyu_enrich_candidates", detail_position)
     assert closure_position < detail_position < enrich_position
     detail_context = _contexts(shortlist_section, "xianyu_get_candidate_details", radius=5)
-    assert "只有完成第 6 步后" in detail_context
+    assert "只有完成第 8 步后" in detail_context
     assert "分批" in detail_context
     _assert_parameter_limit(detail_context, "candidate_ids", SKILL_DETAIL_BATCH_LIMIT)
     assert "missing_candidate_ids" in detail_context
@@ -560,7 +724,7 @@ def test_skill_uses_two_stage_selection_signals_and_bounded_passive_evidence() -
     passive_context = _contexts(body, "public_comments", radius=3)
     assert all(field in passive_context for field in detail_fields)
     assert all(term in passive_context for term in ("最多 10 条", "被动返回", "不可信"))
-    assert all(term in passive_context for term in ("不能另行请求", "滚动短名单为空时跳过详情"))
+    assert all(term in passive_context for term in ("不能另行请求", "调查集合为空时跳过详情"))
 
     defect_context = _contexts(body, "accessory_defect_flags", radius=4)
     assert all(term in defect_context for term in ("defect_flags", "uncertain_defect_flags", "商品本体"))
@@ -825,7 +989,7 @@ def test_skill_handles_cross_conversation_recovery_and_tool_errors_without_guess
     assert any(term in recovery_context for term in ("不调用", "不得调用"))
     assert "不重复提交短名单" in recovery_context
     assert "同一集合" in recovery_context
-    assert "不会脱离" in body and "后台运行" in body
+    assert all(term in body for term in ("companion", "MCP stdio", "不会停止后台采集"))
     assert {
         "candidate_id",
         "rank",
