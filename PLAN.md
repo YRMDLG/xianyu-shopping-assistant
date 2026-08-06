@@ -272,9 +272,9 @@
 | 完成时间 | 2026-08-05 08:36:51 |
 | 备注 | 重试 1：固定验收发现 `doctor.py` 直接导入 companion/IPC/session 后破坏原有纯标准库诊断边界，最小生命周期 venv 因缺少 `pydantic` 无法运行，连带卸载空闲检查失败；测试 companion 已清理。改为由独立完整运行入口探测认证 Pipe，数据库 doctor 保持无浏览器和第三方运行依赖。重试 2：数据库 doctor 与既有 purge 回归已恢复，剩余三个失败均为测试隔离 venv 调用完整 companion CLI 时未装载运行依赖；`finally` 已清理测试 companion，继续修正测试运行环境。重试 3：固定验收仅剩“默认卸载保留认证态后再次显式 Purge”失败；首次卸载已经安全删除 venv，后续停机入口不可用。仅允许在插件已不存在且有效卸载收据存在时跳过停机，其余缺失 venv 情况继续失败关闭。重试 4：功能回归已通过，质量门发现一处格式化、导入排序和 `SIM105` 测试样式问题；按 Ruff 建议机械修正。最终固定验收 13 passed；完整生命周期、doctor、companion 与维护安全回归 89 passed；严格 Pyright 0 errors；变更范围 Ruff/格式、PowerShell 语法、diff 与 99 个发布文件敏感扫描通过；测试 companion 进程 0，当前 companion/Named Pipe 未运行。全仓 Ruff 仍仅有已记录的两处 `test_v02_compatibility.py` SIM300，全仓格式仍仅有未改动的 `test_openapi_contract.py` 基线问题，留待 Phase 5 收敛。 |
 
-## Phase 4: Skill 自动回话 [进行中]
+## Phase 4: Skill 自动回话 [已完成]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 让一次自然语言请求完成澄清、校准、后台等待、组合筛选和原对话返回
 
 ### Action 4.1: 更新 Skill 的需求与组合采购工作流 [✅]
@@ -305,19 +305,19 @@
 | 完成时间 | 2026-08-05 09:22:15 |
 | 备注 | 重试 1：完整 Skill 回归发现预算状态的禁止重复措辞与首屏快照仍保留旧轮询术语，已改成唯一 heartbeat 后续检查。最终固定验收 6 passed，完整 Skill 回归 34 passed，官方 Codex manual 的同聊天 scheduled task 边界已核对，quick_validate、Ruff、格式、严格 Pyright、diff 与敏感赋值扫描通过。调度只使用当前对话 heartbeat，不由 MCP 伪造消息。 |
 
-### Action 4.3: 更新用户文档与安全边界 [⭕]
+### Action 4.3: 更新用户文档与安全边界 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.2 |
 | 描述 | 说明按需后台、睡眠/重启行为、可见 Chrome、组合价格证据和自动回话前提 |
 | 涉及文件 | `README.md` `docs/SAFETY.md` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\contract\test_distribution_build.py -k "readme or safety"` |
 | 验证预期 | 文档不承诺零风险、绝对全量、无电脑运行或未知价格的确定推荐 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 1/10 |
+| 完成时间 | 2026-08-07 00:40:11 |
+| 备注 | 重试 1：固定文档验收发现 README 的组合价格段缺少“页面最低单条价”精确表述，已补充并重试通过。最终文档契约 3 passed；Ruff、格式、严格 Pyright、diff 与敏感赋值扫描通过。README 和 SAFETY 已明确按需 companion、Named Pipe、唯一 heartbeat、睡眠/重启、可见 Chrome、关键词校准、组合总价与兼容证据边界，不承诺零风险、绝对全量、脱离电脑运行或未知价格的确定推荐。 |
 
 ## Phase 5: 验收与发布 [⭕]
 
