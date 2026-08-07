@@ -1,16 +1,29 @@
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 README_PATH = ROOT / "README.md"
 SAFETY_PATH = ROOT / "docs" / "SAFETY.md"
+CHANGELOG_PATH = ROOT / "CHANGELOG.md"
+THIRD_PARTY_NOTICES_PATH = ROOT / "THIRD_PARTY_NOTICES.md"
+PLUGIN_MANIFEST_PATH = ROOT / "plugin" / "xianyu-shopping-assistant" / ".codex-plugin" / "plugin.json"
+RELEASE_VERSION = "0.2.0"
 SDIST_SOURCE_DIRECTORIES = ("src", "generated")
-SDIST_SOURCE_FILES = ("pyproject.toml", "README.md", "LICENSE", "NOTICE")
+SDIST_SOURCE_FILES = (
+    "pyproject.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE",
+    "NOTICE",
+)
 FORBIDDEN_SDIST_DIRECTORIES = (
     ".runtime",
     ".test-tmp",
@@ -24,6 +37,31 @@ FORBIDDEN_SDIST_DIRECTORIES = (
     "sbom",
     "state",
 )
+
+
+def test_v02_release_metadata_and_materials_are_consistent() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    manifest = json.loads(PLUGIN_MANIFEST_PATH.read_text(encoding="utf-8"))
+    readme = README_PATH.read_text(encoding="utf-8")
+    changelog = CHANGELOG_PATH.read_text(encoding="utf-8")
+    third_party_notices = THIRD_PARTY_NOTICES_PATH.read_text(encoding="utf-8")
+
+    assert project["version"] == RELEASE_VERSION
+    assert manifest["name"] == project["name"] == "xianyu-shopping-assistant"
+    assert manifest["version"] == RELEASE_VERSION
+    assert f'component.version -ne "{RELEASE_VERSION}"' in readme
+    assert f"## [{RELEASE_VERSION}] - 2026-08-08" in changelog
+    assert all(term in changelog for term in ("升级与回滚", "已知限制", "部分覆盖", "v0.1 非终态任务"))
+    assert all(
+        term in third_party_notices
+        for term in (
+            "dd65adff42b31aaa6271069445d9d798dd3f61bd",
+            "125614626f122606a7b3441aca65a59f4d5b039f",
+            "c2e8b05b1a73ce9902b34c547565bebb879adc5b",
+            "XianYuApis",
+            "CycloneDX SBOM",
+        )
+    )
 
 
 def test_readme_documents_v02_background_and_combination_workflow() -> None:
@@ -139,6 +177,7 @@ def test_sdist_excludes_runtime_directories_without_git_metadata(tmp_path: Path)
 
     archives = tuple(output_dir.glob("*.tar.gz"))
     assert len(archives) == 1
+    assert archives[0].name == f"xianyu_shopping_assistant-{RELEASE_VERSION}.tar.gz"
     with tarfile.open(archives[0], mode="r:gz") as archive:
         relative_names = {
             member.name.partition("/")[2] for member in archive.getmembers() if member.name.partition("/")[2]
@@ -146,5 +185,7 @@ def test_sdist_excludes_runtime_directories_without_git_metadata(tmp_path: Path)
 
     assert "pyproject.toml" in relative_names
     assert "src/xianyu_shopping_assistant/__init__.py" in relative_names
+    assert "CHANGELOG.md" in relative_names
+    assert "THIRD_PARTY_NOTICES.md" in relative_names
     for directory in FORBIDDEN_SDIST_DIRECTORIES:
         assert not any(name == directory or name.startswith(f"{directory}/") for name in relative_names)

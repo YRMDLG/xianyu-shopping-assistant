@@ -366,19 +366,19 @@
 | 完成时间 | 2026-08-08 04:45:20 |
 | 备注 | 在线关键词由校准流程生成；错误 16X2 样本最多访问第一页。重试 1：`update.ps1` 在替换前发现两个旧架构 Codex 任务仍各自持有安装版 MCP 进程，事务已自动回滚，旧 venv、插件源码和 Codex 版本均未改变；精确收敛固定运行目录下的 4 个旧 `mcp_server` 子进程后重试。重试 2：更新成功切换至 `0.1.0+codex.20260807195205`，wheel、依赖和插件校验通过；随后 doctor 按只读边界拒绝旧 schema。使用新安装版幂等初始化器只迁移 SQLite 后重跑，不启动 companion、worker 或 Chrome。重试 3：真实 canary 已证明 `16X2` 一页拒绝、修正词通过及正式任务零导航复用第一页；Codex stdio 退出后 detached companion 持续推进详情，但对外进度仍把内部 runtime 硬编码为 `mode=embedded`，现由已认证 stdio 代理只改写传输拓扑字段并补不修改原始 IPC 响应的回归。最终 canary 草稿 `eddef9b4a25a4a5c97310be4155aadb7` 先以 `16X2` 得到 30 条样本、0 条强相关并被拒绝，再以 `DDR4 3200 16G 笔记本内存` 得到 29 条样本、15 条强相关并通过；正式任务 `bb74d4f7530a4b828cd273b08a267c4c` 复用预览第一页时新增导航为 0，stdio 退出后 companion 独立完成 1 页搜索和 20/20 个详情。完整扫描闭包为 29 项（相关 2、不确定 18、排除 9），方案为完整 0、条件 1、拒绝 1；唯一 399 元套条由详情确认是 `8G×2`，未冒充 `16GB×2`，空短名单安全收敛为 `partial`，导航固定为 `1/20/0/21`。终态十分钟内精确复跑返回同一 job、`cache_reused=true`、相同请求指纹与筛选 revision，新增导航 0。互斥消除后 companion/MCP 回归 74 passed；固定 `update.ps1 + doctor.ps1` 成功安装唯一版本 `0.1.0+codex.20260807203454`，安装版发布 16 个工具并真实回显 `mode=companion`，doctor、diff、运行态和疑似凭据扫描通过。由于查询在第一页后以 `fetch_error` 停止，在线结论仅为部分覆盖，不把它记作完整市场兼容性通过。 |
 
-### Action 5.4: 固定 v0.2 版本与发布材料 [⭕]
+### Action 5.4: 固定 v0.2 版本与发布材料 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 5.3 |
 | 描述 | 更新版本、变更记录、SBOM 和发布说明，记录迁移、回滚及已知边界 |
-| 涉及文件 | `pyproject.toml` `CHANGELOG.md` `THIRD_PARTY_NOTICES.md` |
+| 涉及文件 | `pyproject.toml` `plugin/xianyu-shopping-assistant/.codex-plugin/plugin.json` `README.md` `CHANGELOG.md` `THIRD_PARTY_NOTICES.md` `tests/contract/test_distribution_build.py` `sbom/cyclonedx.json`（忽略提交产物） `PLAN.md` |
 | 验证命令 | `.runtime\python.exe -m build --no-isolation; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pytest -q tests\contract\test_distribution_build.py` |
 | 验证预期 | v0.2 构建元数据、许可证、依赖和发布说明一致 |
 | 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 完成时间 | 2026-08-08 04:57:23 |
+| 备注 | 项目包、插件基础 manifest、OpenAPI 与 README 的 SBOM 校验口径统一为 `0.2.0`；新增变更记录及第三方声明，明确 v0.1 非终态任务、迁移/手动降级、在线分页仅部分覆盖和安全暂停边界。固定验证成功构建 `xianyu_shopping_assistant-0.2.0` 的 sdist/wheel，分发契约 4 passed，官方插件校验、Ruff、格式与 diff 检查通过。忽略提交的 CycloneDX 1.6 SBOM 根组件为 `0.2.0`，包含 81 个锁定组件和 18 个根依赖，SHA-256 为 `e0a5a6af90ed7289fb1d828ae86b87916be8547503ac24523e7b87e77c1ae274`；发布集合 102 个文件及 57 个可达提交未发现运行态路径或疑似凭据。 |
 
 ### Action 5.5: 提交、推送并发布 GitHub v0.2 [⭕]
 

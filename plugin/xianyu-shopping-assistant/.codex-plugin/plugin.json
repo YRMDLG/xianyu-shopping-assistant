@@ -1,6 +1,6 @@
 {
   "name": "xianyu-shopping-assistant",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "在 Codex 对话中按需研究闲鱼公开商品并提供可追溯的二手选品建议。",
   "author": {
     "name": "YRMDLG"

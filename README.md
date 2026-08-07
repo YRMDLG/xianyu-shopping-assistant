@@ -292,7 +292,7 @@ $bom = Get-Content -Raw -Encoding utf8 .\sbom\cyclonedx.json | ConvertFrom-Json
 if ($bom.bomFormat -ne "CycloneDX" -or $bom.specVersion -ne "1.6") {
     throw "SBOM 格式或规范版本不正确。"
 }
-if ($bom.metadata.component.name -ne "xianyu-shopping-assistant" -or $bom.metadata.component.version -ne "0.1.0") {
+if ($bom.metadata.component.name -ne "xianyu-shopping-assistant" -or $bom.metadata.component.version -ne "0.2.0") {
     throw "SBOM 项目根组件名称或版本不正确。"
 }
 $lockedComponentCount = @(
