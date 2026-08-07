@@ -352,19 +352,19 @@
 | 完成时间 | 2026-08-08 03:44:47 |
 | 备注 | 本 Action 为最终 Gate，允许超过 30 秒；不得用定向测试替代。重试 1：首次完整 Gate 的工具最大运行时间误设为 1 秒，约 5 秒后以退出码 124 被外层终止，未形成测试结论；确认无遗留 pytest 进程后改用足够长的超时重跑。重试 2：完整 Gate 为 1368 passed、1 failed；Windows companion 的 Named Pipe 线程直接读取事件循环线程创建的 SQLite 连接，导致 stdio 断开后的第二客户端 `ping` 返回脱敏 `handler_failed`，其余测试通过。改为把活动状态读取调度回 companion 事件循环，原失败场景及 companion 回归分别为 1 passed 和 6 passed。最终完整 Gate 为 1369 passed；全仓 Ruff、69 文件格式、严格 Pyright 0 errors，sdist/wheel 构建成功。MCP manifest、依赖、官方插件/Skill 校验、diff、敏感赋值及跟踪运行态路径扫描全部通过；同时机械收敛两处既有 SIM300 和一个既有格式文件。 |
 
-### Action 5.3: 完成安装版内存选购 Canary [⭕]
+### Action 5.3: 完成安装版内存选购 Canary [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 5.2 |
 | 描述 | 更新唯一安装版，用 FA506IV 16GB×2 场景验证校准、后台恢复、组合推荐和同查询缓存 |
-| 涉及文件 | `PLAN.md` |
+| 涉及文件 | `src/xianyu_shopping_assistant/mcp_server.py` `tests/integration/test_mcp_server.py` `PLAN.md` |
 | 验证命令 | `powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; powershell -NoProfile -ExecutionPolicy Bypass -File .\doctor.ps1` |
 | 验证预期 | 安装版唯一、doctor 通过；在线风险则只认可安全暂停，不伪造完整兼容性通过 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 在线关键词由校准流程生成；错误 16X2 样本最多访问第一页 |
+| 重试次数 | 3/10 |
+| 完成时间 | 2026-08-08 04:45:20 |
+| 备注 | 在线关键词由校准流程生成；错误 16X2 样本最多访问第一页。重试 1：`update.ps1` 在替换前发现两个旧架构 Codex 任务仍各自持有安装版 MCP 进程，事务已自动回滚，旧 venv、插件源码和 Codex 版本均未改变；精确收敛固定运行目录下的 4 个旧 `mcp_server` 子进程后重试。重试 2：更新成功切换至 `0.1.0+codex.20260807195205`，wheel、依赖和插件校验通过；随后 doctor 按只读边界拒绝旧 schema。使用新安装版幂等初始化器只迁移 SQLite 后重跑，不启动 companion、worker 或 Chrome。重试 3：真实 canary 已证明 `16X2` 一页拒绝、修正词通过及正式任务零导航复用第一页；Codex stdio 退出后 detached companion 持续推进详情，但对外进度仍把内部 runtime 硬编码为 `mode=embedded`，现由已认证 stdio 代理只改写传输拓扑字段并补不修改原始 IPC 响应的回归。最终 canary 草稿 `eddef9b4a25a4a5c97310be4155aadb7` 先以 `16X2` 得到 30 条样本、0 条强相关并被拒绝，再以 `DDR4 3200 16G 笔记本内存` 得到 29 条样本、15 条强相关并通过；正式任务 `bb74d4f7530a4b828cd273b08a267c4c` 复用预览第一页时新增导航为 0，stdio 退出后 companion 独立完成 1 页搜索和 20/20 个详情。完整扫描闭包为 29 项（相关 2、不确定 18、排除 9），方案为完整 0、条件 1、拒绝 1；唯一 399 元套条由详情确认是 `8G×2`，未冒充 `16GB×2`，空短名单安全收敛为 `partial`，导航固定为 `1/20/0/21`。终态十分钟内精确复跑返回同一 job、`cache_reused=true`、相同请求指纹与筛选 revision，新增导航 0。互斥消除后 companion/MCP 回归 74 passed；固定 `update.ps1 + doctor.ps1` 成功安装唯一版本 `0.1.0+codex.20260807203454`，安装版发布 16 个工具并真实回显 `mode=companion`，doctor、diff、运行态和疑似凭据扫描通过。由于查询在第一页后以 `fetch_error` 停止，在线结论仅为部分覆盖，不把它记作完整市场兼容性通过。 |
 
 ### Action 5.4: 固定 v0.2 版本与发布材料 [⭕]
 

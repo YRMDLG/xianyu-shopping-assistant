@@ -119,7 +119,10 @@ class CompanionToolProxy:
                     details={"error_type": type(error).__name__},
                 )
             ) from None
-        return _decode_companion_tool_result(response)
+        result = _decode_companion_tool_result(response)
+        if isinstance(result, RichToolResult):
+            return result
+        return _mark_companion_transport(result)
 
 
 class ContractFastMCP:
@@ -427,6 +430,23 @@ def _decode_companion_tool_result(response: Mapping[str, JsonValue]) -> Registry
     if sum(len(attachment.data) for attachment in attachments) > MAX_TOOL_ATTACHMENT_BYTES:
         raise _invalid_companion_result()
     return RichToolResult(payload=payload, attachments=tuple(attachments))
+
+
+def _mark_companion_transport(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """让代理返回的 v0.2 进度反映真实的 detached companion 拓扑。"""
+    v02 = payload.get("v02")
+    if not isinstance(v02, dict):
+        return payload
+    companion = v02.get("companion")
+    if not isinstance(companion, dict):
+        return payload
+    updated_companion = dict(companion)
+    updated_companion["mode"] = "companion"
+    updated_v02 = dict(v02)
+    updated_v02["companion"] = updated_companion
+    updated_payload = dict(payload)
+    updated_payload["v02"] = updated_v02
+    return validate_json_object(updated_payload)
 
 
 def _invalid_companion_result() -> ToolError:

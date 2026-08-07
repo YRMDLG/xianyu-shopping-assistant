@@ -307,14 +307,39 @@ async def test_stdio_proxy_rebuilds_json_images_and_tool_errors() -> None:
         {
             "tool_ok": True,
             "result_kind": "json",
-            "payload": {"status": "ok"},
+            "payload": {
+                "status": "ok",
+                "v02": {
+                    "companion": {
+                        "mode": "embedded",
+                        "state": "running",
+                        "connected": True,
+                    }
+                },
+            },
             "attachments": [],
         }
     )
     server = create_proxy_mcp_server(CompanionToolProxy(caller), manifest_path=MANIFEST_PATH)
 
     json_result = await server.call_tool("xianyu_get_status", {})
-    assert _success_payload(json_result) == {"status": "ok"}
+    assert _success_payload(json_result) == {
+        "status": "ok",
+        "v02": {
+            "companion": {
+                "mode": "companion",
+                "state": "running",
+                "connected": True,
+            }
+        },
+    }
+    assert cast(dict[str, object], caller.response["payload"])["v02"] == {
+        "companion": {
+            "mode": "embedded",
+            "state": "running",
+            "connected": True,
+        }
+    }
     assert caller.calls[0] == ("tool_call", {"name": "xianyu_get_status", "arguments": {}})
 
     caller.response = {
