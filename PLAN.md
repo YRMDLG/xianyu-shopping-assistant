@@ -3,7 +3,7 @@
 > 生成时间: 2026-08-05 09:00
 > 需求来源: 用户确认的“自动研究与组合采购”实施方案
 > 项目路径: `F:\MyCode\xianyu-ai-monitor`
-> 整体状态: 进行中
+> 整体状态: 已完成
 > 技术栈: Python 3.12.10, MCP, Playwright, SQLite, Pydantic, pytest, PowerShell 5.1
 
 ## 固定范围与执行协议
@@ -394,9 +394,9 @@
 | 完成时间 | 2026-08-08 05:30:38 |
 | 备注 | 提交前禁止包含 data、state、logs、images、Cookie、Token 或本地安装态。重试 1：候选提交 `8a79ce4` 推送后，CI 的 1369 项离线测试为 1365 passed、4 failed；4 项均为生命周期测试沙箱从 CI 父 venv 创建无 pip 子 venv后，错误假设 `include-system-site-packages=true` 会继承父 venv，导致 `companion_client` 缺少 `pydantic`。重试 2：首次改为通过 `.pth` 引入父 venv `site-packages` 后导入探测通过，但嵌套 `.pth` 不会再次处理 `pywin32.pth`，底层诊断仍因缺少 `win32api` 安全失败；继续改为继承当前解释器已经展开的运行依赖路径并显式执行 `pywin32_bootstrap`。重试 3：CI 原失败的 4 项及完整生命周期 40 项行为回归通过，Ruff 仅要求机械合并一处嵌套条件；修复提交 `d1d9b33` 的 GitHub Actions run `31219728356` 随后完整通过离线测试、Ruff、格式、严格 Pyright、构建和 `pip check`。annotated tag `v0.2.0` 精确指向 `d1d9b333ed2db49d47cdefa8208a85410a402904`，正式 Release 为 `https://github.com/YRMDLG/xianyu-shopping-assistant/releases/tag/v0.2.0`。从 GitHub 重新下载的 wheel、sdist、SBOM 和 `SHA256SUMS.txt` 共 4 个资产均与本地 SHA-256 一致；对应哈希依次为 `6039dbcca1256be21c2d0674a6992c70e55a5ec48ee6ceb47688211de957d81b`、`caf769d7c13e9edda054e4999cfbf1ac791fa98740c00a9ef9da6c82483c3f99`、`e0a5a6af90ed7289fb1d828ae86b87916be8547503ac24523e7b87e77c1ae274` 和 `d6c5680035ed2d55feb6c90fa86e7f6f2358dee5944724fb8811ead295392f99`。生产 companion、风险闸门和生命周期脚本未修改。 |
 
-## Phase 6: v0.2.1 在线分页补丁 [进行中]
+## Phase 6: v0.2.1 在线分页补丁 [已完成]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 收敛 v0.2.0 真实 canary 第二页 `fetch_error`，完成最终安装与多页在线验收
 
 ### Action 6.1: 修复连续搜索第二页 `fetch_error` [✅]
@@ -427,16 +427,16 @@
 | 完成时间 | 2026-08-08 07:28:26 |
 | 备注 | 在线 canary 不提高访问速率，不解除或规避风险闸门；出现挑战、403、429 或登录失效立即停止。重试 1：首次新 stdio MCP 已成功启动 16 工具 companion，但一次性审计脚本误把仅存在于研究进度 `v02` 扩展中的 companion 状态当作 `xianyu_get_status` 顶层字段，读取时 KeyError；该次在创建任务前终止，doctor 证明非终态任务和活动平台操作均为 0。重试 2：修正状态投影后确认 16 工具、`logged_in`、无风险暂停和 0 活动任务，但 PowerShell 5.1 管道把中文请求转换成 `?`，多个排除词因此触发重复词校验；显式设置 UTF-8 后严格本地模型校验通过，该次仍未创建任务。重试 3：真实任务 `076cccaa32d04d7fb8ccd0f41593f62a` 首次导航成功落盘 30 项并进入短页间 `waiting_budget`；companion 按原策略释放 Chrome 后，恢复第一页因实时列表变化无法通过持久指纹校验，搜索以 2 次导航、1 页、`parse_error` 终止并已人工取消。必须在搜索阶段预算等待期间保留唯一页面上下文，再重新 canary。重试 4：首次 companion 回归有 6 项通过、1 项因真实 canary companion 仍持有全局单实例 mutex 而超时；这是测试前置未收敛，不是断言回归，先通过认证 Pipe 正常停止 companion 后原命令重试。重试 5：真实任务 `9a7728a9e9324860a217c129cf42a673` 证明搜索等待保页生效（第一页未重放），但第二页仍在一次点击后以 `fetch_error` 结束；任务以 2 次搜索导航、1 个持久页终结并已人工取消。30 秒失败窗口与 Playwright 点击等待一致，后续请求可能省略关键词而未进入精确身份集合；修复仅在已观察到同一动作后的目标搜索 API 请求时消费后续证据，不接受未绑定网络正文、不重放点击，并只允许页码校验后的 DOM 降级。重试 6：安装版任务 `67735b4c51974f18b093ac9cc121deb7` 第一页 30 项正常且确认没有重放第一页，但第二页仍为 `fetch_error`；任务在取消竞争窗口内共发生 2 次搜索和 1 次详情导航，随后已取消并安全停止 companion。仅扩大点击超时后的目标请求证明不足以定位根因，先增加独立固定 `companion.log` 和不含关键词、URL、请求体、响应正文、商品文本的阶段布尔诊断，再进行下一次在线尝试。重试 7：诊断任务 `fda37c451a8c4f79899e95049668030e` 再现失败，固定日志明确为 `stage=next_button_click`、`TimeoutError`、`target_request_seen=false`、`identity_request_seen=false`、`page_risk_seen=false`，证明 Playwright actionability 等待期间从未真正触发下一页请求；任务在取消竞争窗口内共发生 2 次搜索和 2 次详情导航，随后已取消并安全停止 companion。改为在按钮唯一、可见、启用且无已知挑战时仅执行一次 DOM `button.click()` 激活，不先做失败点击、不重放动作、不改变平台频率。相关 76 项回归、Ruff、格式及严格 Pyright 通过；静态门首次只拒绝测试引用私有常量，改用固定脚本文本后复验通过。最终安装版任务 `201dcb7b5ab64e1b940bdbeac2b69c7c` 连续持久化 3 页、90 项，3 次搜索导航、0 次详情导航；两次下一页都同时取得精确请求、精确响应、网络正文和 DOM。第二次相同请求返回同一任务、`cache_reused=true`、同一请求指纹 `40299f27871ff958842555cf165b33bcb9adf19ff1c8b166ce58502128516fa9`，等待预算期间复验导航保持 3 不变。任务随后取消并安全停止 companion；固定 doctor 与 `update.ps1 -CheckOnly` 均通过。 |
 
-### Action 6.3: 全量 Gate、发布并核验 v0.2.1 [🚧]
+### Action 6.3: 全量 Gate、发布并核验 v0.2.1 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 进行中 |
+| 状态 | 已验证 |
 | 依赖 | Action 6.2 |
 | 描述 | 运行完整离线 Gate，审计敏感文件，提交推送 v0.2.1，等待 CI，发布并回读校验资产，最后核验本机安装版本 |
 | 涉及文件 | `PLAN.md` 及 Action 6.1–6.2 的发布差异 |
 | 验证命令 | `gh run list --limit 1 --json status,conclusion,headSha; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; gh release view v0.2.1 --json tagName,isDraft,assets` |
 | 验证预期 | 远端 main、成功 CI、v0.2.1 tag/release 和下载资产一致，本机唯一安装版为 `0.2.1+codex.*` |
 | 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 只有真实多页证据、发布资产和最终安装三者均通过后，v0.2 目标才可重新标记完成。 |
+| 完成时间 | 2026-08-08 07:55:00 |
+| 备注 | 完整本地 Gate 通过：OpenAPI/工具清单一致，1375 项离线测试通过，Ruff、格式、严格 Pyright、构建、`pip check` 和 `git diff --check` 均通过；102 个跟踪文件未发现运行态路径或疑似敏感值。发布提交 `50132bf9cfe0f130f4982fc99a52738a8cd0354e` 的 GitHub Actions run `31228175253` 完整成功；annotated tag `v0.2.1` 精确指向该提交，正式 Release 为 `https://github.com/YRMDLG/xianyu-shopping-assistant/releases/tag/v0.2.1`。CycloneDX 1.6 SBOM 包含 81 个锁定组件和 18 个根依赖；从 GitHub 重新下载的 wheel、sdist、SBOM 和 `SHA256SUMS.txt` 与本地逐项一致，SHA-256 依次为 `140471f58fe3059f7654981b04e4d2da75675b0ece1ec9643fd85874eb3b26bc`、`b43986e9b98d7d4f84613ae501390d3864965d411c4408fd3f20d4f69c173956`、`53378632cc782604720807d7f6e252802e0f0c970ad9bfa9b53939eb49b21c1d` 和 `38ba0051f506d37fb1af83275b0babd97d1cdc6e64875599d9ff79b6c6620de9`，下载集自身校验通过。本机唯一安装版为 `0.2.1+codex.20260807231715`；最终 doctor 显示 companion 与 Named Pipe 未运行、风险/登录闸门正常、非终态任务和活动/未收敛操作均为 0。固定验证命令回读最新成功 CI 和非草稿 v0.2.1 Release 通过。 |
