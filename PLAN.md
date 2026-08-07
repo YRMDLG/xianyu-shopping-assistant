@@ -380,11 +380,11 @@
 | 完成时间 | 2026-08-08 04:57:23 |
 | 备注 | 项目包、插件基础 manifest、OpenAPI 与 README 的 SBOM 校验口径统一为 `0.2.0`；新增变更记录及第三方声明，明确 v0.1 非终态任务、迁移/手动降级、在线分页仅部分覆盖和安全暂停边界。固定验证成功构建 `xianyu_shopping_assistant-0.2.0` 的 sdist/wheel，分发契约 4 passed，官方插件校验、Ruff、格式与 diff 检查通过。忽略提交的 CycloneDX 1.6 SBOM 根组件为 `0.2.0`，包含 81 个锁定组件和 18 个根依赖，SHA-256 为 `e0a5a6af90ed7289fb1d828ae86b87916be8547503ac24523e7b87e77c1ae274`；发布集合 102 个文件及 57 个可达提交未发现运行态路径或疑似凭据。 |
 
-### Action 5.5: 提交、推送并发布 GitHub v0.2 [⭕]
+### Action 5.5: 提交、推送并发布 GitHub v0.2 [🚧]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 进行中 |
 | 依赖 | Action 5.4 |
 | 描述 | 审计差异和敏感文件，创建 Conventional Commit，推送 main，验证 CI 并创建 v0.2 release |
 | 涉及文件 | `PLAN.md` |

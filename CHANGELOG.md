@@ -45,5 +45,5 @@
 - 首次公开版本：提供只读闲鱼研究 MCP、Codex Skill、两阶段采集、SQLite 缓存、风险闸门及 Windows 安装/诊断/更新/卸载脚本。
 
 [Unreleased]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/YRMDLG/xianyu-shopping-assistant/releases/tag/v0.1.0
+[0.2.0]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/0ada59a6ee353abf472d66922954421ec51393e4...v0.2.0
+[0.1.0]: https://github.com/YRMDLG/xianyu-shopping-assistant/tree/0ada59a6ee353abf472d66922954421ec51393e4
