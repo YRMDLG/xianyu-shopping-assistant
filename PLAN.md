@@ -338,19 +338,19 @@
 | 完成时间 | 2026-08-08 03:21:02 |
 | 备注 | 预检发现 v0.2 报价归一化与组合算法尚未接入终态分析落库；本 Action 先补齐真实生产链，再执行离线端到端验收。重试 1：生产链首轮 Quick-check 发现新增兼容证据提取器和单元测试需要 Ruff 机械换行。重试 2：Ruff 发现采购模块的 `EvidenceSource` 与报告证据枚举同名，已改为显式别名。重试 3：别名修复后 Ruff 要求机械整理导入顺序。重试 4：功能测试发现 `SO-DIMM` 内部的 `DIMM` 被重复识别成台式机外形，已改为先剔除 SO-DIMM 片段再检测独立 DIMM。重试 5：E2E 首跑发现生产 runtime 未把预览提交器接入唯一 worker，直接 collector 又因缺少 fence 安全失败；改为 worker 内部排队并由现有租约串行执行。重试 6：主流程断言误用了内部 `conflict_count`，已按 MCP 契约改为 `conflict_items`。重试 7：第二轮预览命中正常安全页间隔；生产 worker 改为保留阻塞预览并在 `resume_at` 到期后恢复，截止前不会重复进入执行器，离线 harness 推进受控时钟。重试 8：正式任务仓库仍强迫已失败的显式关键词成为首个正式词，已改为只采用按尝试顺序通过校准的关键词。重试 9：终态断言误把草稿预览导航计入正式 job；正式任务复用第一页的新增搜索导航应为 0，草稿两次导航由校准审计单列。最终固定 E2E 3 passed；worker 预览 2 passed、草稿/正式任务 3 passed、采购单元 25 passed；Ruff、格式、严格 Pyright、diff、敏感赋值和运行态路径扫描全部通过。 |
 
-### Action 5.2: 运行完整质量与构建 Gate [⭕]
+### Action 5.2: 运行完整质量与构建 Gate [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 5.1 |
 | 描述 | 运行全量 pytest、Ruff、格式、严格 Pyright、构建、插件/Skill 校验和敏感文件扫描 |
 | 涉及文件 | `PLAN.md` |
 | 验证命令 | `$env:PYTHONUTF8='1'; .runtime\python.exe -m pytest -q tests --basetemp .test-tmp\v02-full -p no:cacheprovider; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m ruff format --check .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m pyright; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .runtime\python.exe -m build --no-isolation` |
 | 验证预期 | 全量测试、静态检查、类型检查和 sdist/wheel 构建全部通过 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | 本 Action 为最终 Gate，允许超过 30 秒；不得用定向测试替代 |
+| 重试次数 | 2/10 |
+| 完成时间 | 2026-08-08 03:44:47 |
+| 备注 | 本 Action 为最终 Gate，允许超过 30 秒；不得用定向测试替代。重试 1：首次完整 Gate 的工具最大运行时间误设为 1 秒，约 5 秒后以退出码 124 被外层终止，未形成测试结论；确认无遗留 pytest 进程后改用足够长的超时重跑。重试 2：完整 Gate 为 1368 passed、1 failed；Windows companion 的 Named Pipe 线程直接读取事件循环线程创建的 SQLite 连接，导致 stdio 断开后的第二客户端 `ping` 返回脱敏 `handler_failed`，其余测试通过。改为把活动状态读取调度回 companion 事件循环，原失败场景及 companion 回归分别为 1 passed 和 6 passed。最终完整 Gate 为 1369 passed；全仓 Ruff、69 文件格式、严格 Pyright 0 errors，sdist/wheel 构建成功。MCP manifest、依赖、官方插件/Skill 校验、diff、敏感赋值及跟踪运行态路径扫描全部通过；同时机械收敛两处既有 SIM300 和一个既有格式文件。 |
 
 ### Action 5.3: 完成安装版内存选购 Canary [⭕]
 

@@ -414,9 +414,18 @@ class CompanionHost:
         self._record_authenticated_client()
         if method == "ping" and not params:
             runtime = self._runtime
-            if runtime is None:
+            event_loop = self._event_loop
+            if runtime is None or event_loop is None:
                 raise CompanionStateError("companion runtime 尚未启动。")
-            activity = runtime.companion_activity()
+            activity_future = asyncio.run_coroutine_threadsafe(
+                self._read_runtime_activity(runtime),
+                event_loop,
+            )
+            try:
+                activity = activity_future.result()
+            except Exception:
+                activity_future.cancel()
+                raise CompanionStateError("companion 无法读取当前活动状态。") from None
             next_resume_at = activity.next_resume_at
             return {
                 "status": "running",
@@ -435,6 +444,10 @@ class CompanionHost:
         if method == "tool_call":
             return self._handle_tool_call(params)
         raise CompanionStateError("companion IPC 方法或参数无效。")
+
+    async def _read_runtime_activity(self, runtime: CompanionRuntime) -> RuntimeActivitySnapshot:
+        """在 companion 事件循环线程读取其 SQLite 活动快照。"""
+        return runtime.companion_activity()
 
     def _handle_tool_call(self, params: Mapping[str, JsonValue]) -> Mapping[str, object]:
         if set(params) != {"name", "arguments"}:

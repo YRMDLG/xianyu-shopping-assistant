@@ -741,9 +741,7 @@ def test_response_schemas_preserve_real_nullable_and_transparent_analysis_fields
     assert "source_key" in metric_source["required"]
     assert metric_source["properties"]["source_key"]["maxLength"] == 100
     assert schemas["PublicMetricEvidence"]["properties"]["sources"]["maxItems"] == 12
-    assert progress_output["properties"]["v02"]["oneOf"][0]["$ref"] == (
-        "#/components/schemas/V02ResearchProgress"
-    )
+    assert progress_output["properties"]["v02"]["oneOf"][0]["$ref"] == ("#/components/schemas/V02ResearchProgress")
     assert report["properties"]["v02"]["oneOf"][0]["$ref"] == "#/components/schemas/V02ResearchReport"
     for schema_name in (
         "DeviceProfile",

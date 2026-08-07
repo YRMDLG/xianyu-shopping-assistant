@@ -58,7 +58,7 @@ def _manifest_tools() -> set[str]:
 
 
 def test_v02_keeps_all_v01_tools() -> None:
-    assert LEGACY_TOOLS <= _manifest_tools()
+    assert _manifest_tools() >= LEGACY_TOOLS
 
 
 def test_v02_keeps_all_v01_task_states() -> None:
@@ -66,7 +66,7 @@ def test_v02_keeps_all_v01_task_states() -> None:
 
 
 def test_v02_keeps_legacy_start_request_shape() -> None:
-    assert LEGACY_START_FIELDS <= set(StartResearchRequest.model_fields)
+    assert set(StartResearchRequest.model_fields) >= LEGACY_START_FIELDS
     request = StartResearchRequest(original_keyword="三星 16GB DDR4 3200MHz")
     assert request.original_keyword == "三星 16GB DDR4 3200MHz"
     assert request.alias_keyword is None
