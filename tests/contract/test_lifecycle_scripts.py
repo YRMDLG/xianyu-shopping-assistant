@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 import time
 from contextlib import suppress
 from dataclasses import dataclass
@@ -192,13 +193,41 @@ def _set_environment_value(environment: dict[str, str], name: str, value: str) -
 
 
 def _enable_runtime_dependencies(sandbox: LifecycleSandbox) -> None:
-    config_path = sandbox.runtime_root / "venv" / "pyvenv.cfg"
-    config = config_path.read_text(encoding="utf-8")
-    assert "include-system-site-packages = false" in config
-    config_path.write_text(
-        config.replace("include-system-site-packages = false", "include-system-site-packages = true"),
+    runtime_site_packages = Path(sysconfig.get_path("purelib")).resolve()
+    sandbox_site_packages = sandbox.runtime_root / "venv" / "Lib" / "site-packages"
+    assert runtime_site_packages.is_dir()
+    assert sandbox_site_packages.is_dir()
+    runtime_import_paths: list[Path] = []
+    for entry in sys.path:
+        if not entry:
+            continue
+        path = Path(entry).resolve()
+        if (
+            path.is_dir()
+            and (path == runtime_site_packages or runtime_site_packages in path.parents)
+            and path not in runtime_import_paths
+        ):
+            runtime_import_paths.append(path)
+    assert runtime_site_packages in runtime_import_paths
+    (sandbox_site_packages / "xianyu-test-runtime.pth").write_text(
+        "\n".join([*(str(path) for path in runtime_import_paths), "import pywin32_bootstrap", ""]),
         encoding="utf-8",
     )
+    probe = subprocess.run(
+        [
+            str(sandbox.runtime_root / "venv" / "Scripts" / "python.exe"),
+            "-c",
+            "import win32api; import xianyu_shopping_assistant.companion_client",
+        ],
+        env=sandbox.environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stdout + probe.stderr
 
 
 def _prepare_sandbox(tmp_path: Path) -> LifecycleSandbox:

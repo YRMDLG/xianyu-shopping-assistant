@@ -387,9 +387,9 @@
 | 状态 | 进行中 |
 | 依赖 | Action 5.4 |
 | 描述 | 审计差异和敏感文件，创建 Conventional Commit，推送 main，验证 CI 并创建 v0.2 release |
-| 涉及文件 | `PLAN.md` |
+| 涉及文件 | `tests/contract/test_lifecycle_scripts.py` `PLAN.md` |
 | 验证命令 | `gh repo view YRMDLG/xianyu-shopping-assistant --json nameWithOwner,defaultBranchRef; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; gh run list --limit 1 --json status,conclusion,headSha` |
 | 验证预期 | 远端 main 指向本地发布提交，最新 CI 成功，v0.2 release 可读取 |
-| 重试次数 | 0/10 |
+| 重试次数 | 3/10 |
 | 完成时间 | - |
-| 备注 | 提交前禁止包含 data、state、logs、images、Cookie、Token 或本地安装态 |
+| 备注 | 提交前禁止包含 data、state、logs、images、Cookie、Token 或本地安装态。重试 1：候选提交 `8a79ce4` 推送后，CI 的 1369 项离线测试为 1365 passed、4 failed；4 项均为生命周期测试沙箱从 CI 父 venv 创建无 pip 子 venv后，错误假设 `include-system-site-packages=true` 会继承父 venv，导致 `companion_client` 缺少 `pydantic`。重试 2：首次改为通过 `.pth` 引入父 venv `site-packages` 后导入探测通过，但嵌套 `.pth` 不会再次处理 `pywin32.pth`，底层诊断仍因缺少 `win32api` 安全失败；继续改为继承当前解释器已经展开的运行依赖路径并显式执行 `pywin32_bootstrap`。重试 3：CI 原失败的 4 项及完整生命周期 40 项行为回归通过，Ruff 仅要求机械合并一处嵌套条件。生产 companion、风险闸门和生命周期脚本未修改。 |
