@@ -3,7 +3,7 @@
 > 生成时间: 2026-08-05 09:00
 > 需求来源: 用户确认的“自动研究与组合采购”实施方案
 > 项目路径: `F:\MyCode\xianyu-ai-monitor`
-> 整体状态: 进行中
+> 整体状态: 已完成
 > 技术栈: Python 3.12.10, MCP, Playwright, SQLite, Pydantic, pytest, PowerShell 5.1
 
 ## 固定范围与执行协议
@@ -319,9 +319,9 @@
 | 完成时间 | 2026-08-07 00:40:11 |
 | 备注 | 重试 1：固定文档验收发现 README 的组合价格段缺少“页面最低单条价”精确表述，已补充并重试通过。最终文档契约 3 passed；Ruff、格式、严格 Pyright、diff 与敏感赋值扫描通过。README 和 SAFETY 已明确按需 companion、Named Pipe、唯一 heartbeat、睡眠/重启、可见 Chrome、关键词校准、组合总价与兼容证据边界，不承诺零风险、绝对全量、脱离电脑运行或未知价格的确定推荐。 |
 
-## Phase 5: 验收与发布 [进行中]
+## Phase 5: 验收与发布 [已完成]
 
-> 状态: 进行中
+> 状态: 已完成
 > 说明: 用离线、安装版和真实内存场景证明完整闭环并发布 v0.2
 
 ### Action 5.1: 完成 v0.2 离线端到端场景 [✅]
@@ -380,16 +380,16 @@
 | 完成时间 | 2026-08-08 04:57:23 |
 | 备注 | 项目包、插件基础 manifest、OpenAPI 与 README 的 SBOM 校验口径统一为 `0.2.0`；新增变更记录及第三方声明，明确 v0.1 非终态任务、迁移/手动降级、在线分页仅部分覆盖和安全暂停边界。固定验证成功构建 `xianyu_shopping_assistant-0.2.0` 的 sdist/wheel，分发契约 4 passed，官方插件校验、Ruff、格式与 diff 检查通过。忽略提交的 CycloneDX 1.6 SBOM 根组件为 `0.2.0`，包含 81 个锁定组件和 18 个根依赖，SHA-256 为 `e0a5a6af90ed7289fb1d828ae86b87916be8547503ac24523e7b87e77c1ae274`；发布集合 102 个文件及 57 个可达提交未发现运行态路径或疑似凭据。 |
 
-### Action 5.5: 提交、推送并发布 GitHub v0.2 [🚧]
+### Action 5.5: 提交、推送并发布 GitHub v0.2 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 进行中 |
+| 状态 | 已验证 |
 | 依赖 | Action 5.4 |
 | 描述 | 审计差异和敏感文件，创建 Conventional Commit，推送 main，验证 CI 并创建 v0.2 release |
 | 涉及文件 | `tests/contract/test_lifecycle_scripts.py` `PLAN.md` |
 | 验证命令 | `gh repo view YRMDLG/xianyu-shopping-assistant --json nameWithOwner,defaultBranchRef; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; gh run list --limit 1 --json status,conclusion,headSha` |
 | 验证预期 | 远端 main 指向本地发布提交，最新 CI 成功，v0.2 release 可读取 |
 | 重试次数 | 3/10 |
-| 完成时间 | - |
-| 备注 | 提交前禁止包含 data、state、logs、images、Cookie、Token 或本地安装态。重试 1：候选提交 `8a79ce4` 推送后，CI 的 1369 项离线测试为 1365 passed、4 failed；4 项均为生命周期测试沙箱从 CI 父 venv 创建无 pip 子 venv后，错误假设 `include-system-site-packages=true` 会继承父 venv，导致 `companion_client` 缺少 `pydantic`。重试 2：首次改为通过 `.pth` 引入父 venv `site-packages` 后导入探测通过，但嵌套 `.pth` 不会再次处理 `pywin32.pth`，底层诊断仍因缺少 `win32api` 安全失败；继续改为继承当前解释器已经展开的运行依赖路径并显式执行 `pywin32_bootstrap`。重试 3：CI 原失败的 4 项及完整生命周期 40 项行为回归通过，Ruff 仅要求机械合并一处嵌套条件。生产 companion、风险闸门和生命周期脚本未修改。 |
+| 完成时间 | 2026-08-08 05:30:38 |
+| 备注 | 提交前禁止包含 data、state、logs、images、Cookie、Token 或本地安装态。重试 1：候选提交 `8a79ce4` 推送后，CI 的 1369 项离线测试为 1365 passed、4 failed；4 项均为生命周期测试沙箱从 CI 父 venv 创建无 pip 子 venv后，错误假设 `include-system-site-packages=true` 会继承父 venv，导致 `companion_client` 缺少 `pydantic`。重试 2：首次改为通过 `.pth` 引入父 venv `site-packages` 后导入探测通过，但嵌套 `.pth` 不会再次处理 `pywin32.pth`，底层诊断仍因缺少 `win32api` 安全失败；继续改为继承当前解释器已经展开的运行依赖路径并显式执行 `pywin32_bootstrap`。重试 3：CI 原失败的 4 项及完整生命周期 40 项行为回归通过，Ruff 仅要求机械合并一处嵌套条件；修复提交 `d1d9b33` 的 GitHub Actions run `31219728356` 随后完整通过离线测试、Ruff、格式、严格 Pyright、构建和 `pip check`。annotated tag `v0.2.0` 精确指向 `d1d9b333ed2db49d47cdefa8208a85410a402904`，正式 Release 为 `https://github.com/YRMDLG/xianyu-shopping-assistant/releases/tag/v0.2.0`。从 GitHub 重新下载的 wheel、sdist、SBOM 和 `SHA256SUMS.txt` 共 4 个资产均与本地 SHA-256 一致；对应哈希依次为 `6039dbcca1256be21c2d0674a6992c70e55a5ec48ee6ceb47688211de957d81b`、`caf769d7c13e9edda054e4999cfbf1ac791fa98740c00a9ef9da6c82483c3f99`、`e0a5a6af90ed7289fb1d828ae86b87916be8547503ac24523e7b87e77c1ae274` 和 `d6c5680035ed2d55feb6c90fa86e7f6f2358dee5944724fb8811ead295392f99`。生产 companion、风险闸门和生命周期脚本未修改。 |
