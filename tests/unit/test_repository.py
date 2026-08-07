@@ -286,6 +286,67 @@ def test_query_probe_three_failures_end_draft_without_formal_job(
         repo.begin_query_probe(draft.draft_id, "第四次", now=now + timedelta(minutes=5))
 
 
+def test_purchase_job_uses_only_keywords_that_passed_calibration(
+    repository: tuple[ResearchRepository, sqlite3.Connection, Path],
+) -> None:
+    repo, connection, _ = repository
+    now = datetime(2026, 8, 8, 1, 10, tzinfo=UTC)
+    goal = _fa506iv_purchase_goal()
+    draft = repo.create_research_draft(
+        "给 FA506IV 买两条 16GB 内存",
+        goal,
+        explicit_keyword="16X2",
+        now=now,
+    )
+    rejected_keyword = "16X2"
+    rejected_samples = tuple(
+        CalibrationSample(
+            item_id=f"desktop-{index}",
+            title="三星 DDR4 3200 16GB 台式机内存 DIMM",
+        )
+        for index in range(6)
+    )
+    rejected_probe = repo.begin_query_probe(draft.draft_id, rejected_keyword, now=now)
+    repo.complete_query_probe(
+        rejected_probe.probe_id,
+        evaluate_keyword_sample(rejected_keyword, goal, rejected_samples),
+        source="network_response",
+        parsed_snapshot={"items": []},
+        fetched_at=now,
+        now=now,
+    )
+
+    accepted_keyword = "DDR4 3200 16G 笔记本内存"
+    accepted_at = now + timedelta(minutes=1)
+    accepted_probe = repo.begin_query_probe(draft.draft_id, accepted_keyword, now=accepted_at)
+    repo.complete_query_probe(
+        accepted_probe.probe_id,
+        _accepted_memory_probe(accepted_keyword, goal),
+        source="network_response",
+        parsed_snapshot={"items": [{"item_id": "accepted"}]},
+        fetched_at=accepted_at,
+        now=accepted_at,
+    )
+
+    created = repo.create_or_reuse_purchase_job(
+        ResearchRequest(original_keyword=accepted_keyword),
+        goal,
+        draft_id=draft.draft_id,
+        now=accepted_at,
+    )
+    stored_keywords = tuple(
+        str(row["keyword"])
+        for row in connection.execute(
+            "SELECT keyword FROM query_variant WHERE job_id = ? ORDER BY position",
+            (created.job.job_id,),
+        )
+    )
+
+    assert created.reused is False
+    assert stored_keywords == (accepted_keyword,)
+    assert rejected_keyword not in stored_keywords
+
+
 def test_query_probe_rejects_third_accepted_keyword_before_navigation(
     repository: tuple[ResearchRepository, sqlite3.Connection, Path],
 ) -> None:

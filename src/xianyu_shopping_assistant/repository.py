@@ -547,9 +547,6 @@ class ResearchRepository:
             )
             if not accepted_keywords or accepted_keywords != request.query_keywords:
                 raise RepositoryError("正式任务关键词必须逐项等于通过校准的关键词。")
-            if draft.explicit_keyword is not None and accepted_keywords[0] != draft.explicit_keyword:
-                raise RepositoryError("用户明确关键词必须是通过校准的第一个正式关键词。")
-
             if draft.state == "started" and draft.job_id is not None:
                 job_row = self._connection.execute(
                     "SELECT * FROM research_job WHERE job_id = ?",

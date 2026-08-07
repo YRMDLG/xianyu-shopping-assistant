@@ -12,8 +12,14 @@ from threading import Barrier
 import pytest
 
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
-from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository, ResearchRequest
+from xianyu_shopping_assistant.repository import (
+    JobRecord,
+    QueryProbeRecord,
+    ResearchRepository,
+    ResearchRequest,
+)
 from xianyu_shopping_assistant.safety import (
+    BudgetWaitingError,
     CompletionOutcome,
     GuardedPlatformNavigator,
     NavigationKind,
@@ -133,6 +139,46 @@ class MutableClock:
 
     def __call__(self) -> datetime:
         return self.value
+
+
+class RecordingPreviewRunner:
+    def __init__(self, *, wait_once_until: datetime | None = None) -> None:
+        self.wait_once_until = wait_once_until
+        self.calls: list[tuple[str, str, WorkerFence, datetime]] = []
+
+    async def run_query_probe(
+        self,
+        draft_id: str,
+        keyword: str,
+        *,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> QueryProbeRecord:
+        self.calls.append((draft_id, keyword, worker_fence, now))
+        if self.wait_once_until is not None:
+            resume_at = self.wait_once_until
+            self.wait_once_until = None
+            raise BudgetWaitingError(resume_at)
+        return QueryProbeRecord(
+            probe_id=1,
+            draft_id=draft_id,
+            attempt_number=1,
+            keyword=keyword,
+            status="accepted",
+            content_fingerprint="a" * 64,
+            raw_item_count=3,
+            strong_match_count=3,
+            uncertain_count=0,
+            conflict_count=0,
+            decision_reason="accepted_small_sample",
+            source="network_response",
+            parsed_snapshot={"items": []},
+            started_at=now,
+            fetched_at=now,
+            finished_at=now,
+            promoted_query_id=None,
+            promoted_page_id=None,
+        )
 
 
 class BlockingStepRunner:
@@ -268,6 +314,69 @@ class LoginRaceStepRunner:
         except asyncio.CancelledError:
             self.cancelled.set()
             raise
+
+
+@pytest.mark.asyncio
+async def test_worker_executes_preview_queue_with_its_current_fence(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 8, 8, 1, 0, tzinfo=UTC)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("preview-worker", now=now)
+    preview_runner = RecordingPreviewRunner()
+    worker = ResearchWorker(
+        connection,
+        RecordingResumer(connection),
+        RecordingStepRunner(connection),
+        preview_runner=preview_runner,
+    )
+
+    preview_task = asyncio.create_task(worker.run_query_probe("draft-id", "DDR4 笔记本内存"))
+    await asyncio.sleep(0)
+    result = await worker.run_once(lease.fence, now=now)
+    preview = await asyncio.wait_for(preview_task, timeout=1)
+
+    assert result.action is WorkerRunAction.RAN_QUERY_PROBE
+    assert preview.keyword == "DDR4 笔记本内存"
+    assert preview_runner.calls == [("draft-id", "DDR4 笔记本内存", lease.fence, now)]
+
+
+@pytest.mark.asyncio
+async def test_worker_keeps_preview_queued_until_budget_resume_at(
+    database: tuple[sqlite3.Connection, Path],
+) -> None:
+    connection, _ = database
+    now = datetime(2026, 8, 8, 1, 5, tzinfo=UTC)
+    resume_at = now + timedelta(seconds=15)
+    lease = WorkerLeaseRepository(connection).acquire_or_takeover("preview-worker", now=now)
+    preview_runner = RecordingPreviewRunner(wait_once_until=resume_at)
+    worker = ResearchWorker(
+        connection,
+        RecordingResumer(connection),
+        RecordingStepRunner(connection),
+        preview_runner=preview_runner,
+    )
+
+    preview_task = asyncio.create_task(worker.run_query_probe("draft-id", "DDR4 笔记本内存"))
+    await asyncio.sleep(0)
+    waiting = await worker.run_once(lease.fence, now=now)
+
+    assert waiting.action is WorkerRunAction.IDLE
+    assert waiting.next_wake_at == resume_at
+    assert not preview_task.done()
+
+    early = await worker.run_once(lease.fence, now=now + timedelta(seconds=1))
+    assert early.action is WorkerRunAction.IDLE
+    assert early.next_wake_at == resume_at
+    assert len(preview_runner.calls) == 1
+
+    resumed = await worker.run_once(lease.fence, now=resume_at)
+    preview = await asyncio.wait_for(preview_task, timeout=1)
+
+    assert resumed.action is WorkerRunAction.RAN_QUERY_PROBE
+    assert preview.status == "accepted"
+    assert [call[3] for call in preview_runner.calls] == [now, resume_at]
+    assert all(call[2] == lease.fence for call in preview_runner.calls)
 
 
 def test_lease_is_singleton_and_exact_expiry_takeover_fences_old_owner(

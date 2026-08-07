@@ -345,14 +345,6 @@ def create_runtime(
             clock=clock,
             login_available=login_available,
         )
-        service = AssistantService(
-            service_connection,
-            login_session,
-            exports_dir=runtime_config.paths.exports_dir,
-            images_dir=runtime_config.paths.images_dir,
-            enrichment_submitter=service_enrichment,
-        )
-
         collector = ResearchCollector(
             worker_connection,
             platform,
@@ -443,6 +435,15 @@ def create_runtime(
             pipeline,
             clock=clock,
             startup_maintenance=run_startup_maintenance,
+            preview_runner=collector,
+        )
+        service = AssistantService(
+            service_connection,
+            login_session,
+            exports_dir=runtime_config.paths.exports_dir,
+            images_dir=runtime_config.paths.images_dir,
+            enrichment_submitter=service_enrichment,
+            preview_submitter=worker,
         )
         return AssistantRuntime(
             service,

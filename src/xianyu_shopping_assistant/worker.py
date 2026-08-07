@@ -11,8 +11,8 @@ from typing import Any, Final, Protocol
 from uuid import uuid4
 
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
-from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
-from xianyu_shopping_assistant.safety import PlatformCallBusyError, WorkerLeaseLostError
+from xianyu_shopping_assistant.repository import JobRecord, QueryProbeRecord, ResearchRepository
+from xianyu_shopping_assistant.safety import BudgetWaitingError, PlatformCallBusyError, WorkerLeaseLostError
 
 WORKER_LEASE_TTL: Final = timedelta(seconds=45)
 WORKER_HEARTBEAT_INTERVAL: Final = timedelta(seconds=10)
@@ -117,6 +117,30 @@ class WorkerStepRunner(Protocol):
     ) -> None: ...
 
 
+class QueryPreviewRunner(Protocol):
+    """由唯一 worker fence 驱动关键词第一页预览的窄端口。"""
+
+    async def run_query_probe(
+        self,
+        draft_id: str,
+        keyword: str,
+        *,
+        worker_fence: WorkerFence,
+        now: datetime,
+    ) -> QueryProbeRecord: ...
+
+
+class _CompletableTask(Protocol):
+    def done(self) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingQueryProbe:
+    draft_id: str
+    keyword: str
+    result: asyncio.Future[QueryProbeRecord]
+
+
 class WorkerRunAction(StrEnum):
     """一次 run_once 实际完成的唯一动作。"""
 
@@ -124,6 +148,7 @@ class WorkerRunAction(StrEnum):
     RESUMED_WAITING = "resumed_waiting"
     STARTED_JOB = "started_job"
     RAN_STEP = "ran_step"
+    RAN_QUERY_PROBE = "ran_query_probe"
     SKIPPED_CHANGED_JOB = "skipped_changed_job"
 
 
@@ -1020,6 +1045,7 @@ class ResearchWorker:
         clock: Callable[[], datetime] | None = None,
         heartbeat_interval_seconds: float = WORKER_HEARTBEAT_INTERVAL.total_seconds(),
         startup_maintenance: Callable[[WorkerFence], Coroutine[Any, Any, None]] | None = None,
+        preview_runner: QueryPreviewRunner | None = None,
     ) -> None:
         if not 0 < heartbeat_interval_seconds < WORKER_LEASE_TTL.total_seconds():
             raise WorkerInputError("worker 心跳间隔必须大于零且小于租约 TTL。")
@@ -1031,7 +1057,27 @@ class ResearchWorker:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._startup_maintenance = startup_maintenance
+        self._preview_runner = preview_runner
+        self._pending_previews: asyncio.Queue[_PendingQueryProbe] = asyncio.Queue()
+        self._blocked_preview: _PendingQueryProbe | None = None
+        self._preview_resume_at: datetime | None = None
         self._run_lock = asyncio.Lock()
+
+    async def run_query_probe(self, draft_id: str, keyword: str) -> QueryProbeRecord:
+        """把交互式预览交给当前唯一 worker，调用方不直接持有 fence。"""
+        if self._preview_runner is None:
+            raise WorkerInputError("当前 worker 未配置关键词预览执行器。")
+        if not draft_id or not keyword.strip():
+            raise WorkerInputError("关键词预览缺少研究草稿或关键词。")
+        future = asyncio.get_running_loop().create_future()
+        await self._pending_previews.put(
+            _PendingQueryProbe(
+                draft_id=draft_id,
+                keyword=keyword,
+                result=future,
+            )
+        )
+        return await future
 
     async def run_once(
         self,
@@ -1060,6 +1106,42 @@ class ResearchWorker:
                 job_id=None,
                 state=None,
                 next_wake_at=gate_decision.next_wake_at,
+            )
+
+        preview, preview_wake_at = self._next_pending_preview(current_time)
+        if preview_wake_at is not None:
+            return WorkerRunResult(
+                action=WorkerRunAction.IDLE,
+                job_id=None,
+                state=None,
+                next_wake_at=preview_wake_at,
+            )
+        if preview is not None:
+            try:
+                result = await self._run_preview_with_heartbeat(preview, fence=fence, now=current_time)
+            except BudgetWaitingError as error:
+                self._blocked_preview = preview
+                self._preview_resume_at = error.resume_at
+                return WorkerRunResult(
+                    action=WorkerRunAction.IDLE,
+                    job_id=None,
+                    state=None,
+                    next_wake_at=error.resume_at,
+                )
+            except asyncio.CancelledError:
+                if not preview.result.done():
+                    preview.result.set_exception(WorkerInputError("worker 停止时关键词预览尚未完成。"))
+                raise
+            except Exception as error:
+                if not preview.result.done():
+                    preview.result.set_exception(error)
+            else:
+                if not preview.result.done():
+                    preview.result.set_result(result)
+            return WorkerRunResult(
+                action=WorkerRunAction.RAN_QUERY_PROBE,
+                job_id=None,
+                state=None,
             )
 
         waiting = self._select_due_waiting(current_time)
@@ -1172,8 +1254,79 @@ class ResearchWorker:
                 except TimeoutError:
                     continue
         finally:
+            self._fail_pending_previews()
             with suppress(WorkerActiveOperationError, WorkerLeaseLostError):
                 self._leases.release(fence, now=_ensure_utc(self._clock()))
+
+    def _next_pending_preview(
+        self,
+        now: datetime,
+    ) -> tuple[_PendingQueryProbe | None, datetime | None]:
+        blocked = self._blocked_preview
+        if blocked is not None:
+            if blocked.result.cancelled():
+                self._blocked_preview = None
+                self._preview_resume_at = None
+            elif self._preview_resume_at is not None and now < self._preview_resume_at:
+                return None, self._preview_resume_at
+            else:
+                self._blocked_preview = None
+                self._preview_resume_at = None
+                return blocked, None
+        while True:
+            try:
+                pending = self._pending_previews.get_nowait()
+            except asyncio.QueueEmpty:
+                return None, None
+            if not pending.result.cancelled():
+                return pending, None
+
+    async def _run_preview_with_heartbeat(
+        self,
+        pending: _PendingQueryProbe,
+        *,
+        fence: WorkerFence,
+        now: datetime,
+    ) -> QueryProbeRecord:
+        preview_runner = self._preview_runner
+        if preview_runner is None:
+            raise WorkerInputError("当前 worker 未配置关键词预览执行器。")
+        preview_task = asyncio.create_task(
+            preview_runner.run_query_probe(
+                pending.draft_id,
+                pending.keyword,
+                worker_fence=fence,
+                now=now,
+            )
+        )
+        heartbeat_task = asyncio.create_task(self._heartbeat_until_done(fence, preview_task))
+        try:
+            done, _ = await asyncio.wait(
+                {preview_task, heartbeat_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if heartbeat_task in done:
+                await heartbeat_task
+            return await preview_task
+        finally:
+            for task in (preview_task, heartbeat_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(preview_task, heartbeat_task, return_exceptions=True)
+
+    def _fail_pending_previews(self) -> None:
+        blocked = self._blocked_preview
+        self._blocked_preview = None
+        self._preview_resume_at = None
+        if blocked is not None and not blocked.result.done():
+            blocked.result.set_exception(WorkerInputError("worker 已停止，关键词预览未执行。"))
+        while True:
+            try:
+                pending = self._pending_previews.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            if not pending.result.done():
+                pending.result.set_exception(WorkerInputError("worker 已停止，关键词预览未执行。"))
 
     async def _run_startup_maintenance_or_stop(
         self,
@@ -1282,7 +1435,7 @@ class ResearchWorker:
     async def _heartbeat_until_done(
         self,
         fence: WorkerFence,
-        step_task: asyncio.Task[None],
+        step_task: _CompletableTask,
     ) -> None:
         while not step_task.done():
             await asyncio.sleep(self._heartbeat_interval_seconds)

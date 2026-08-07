@@ -319,24 +319,24 @@
 | 完成时间 | 2026-08-07 00:40:11 |
 | 备注 | 重试 1：固定文档验收发现 README 的组合价格段缺少“页面最低单条价”精确表述，已补充并重试通过。最终文档契约 3 passed；Ruff、格式、严格 Pyright、diff 与敏感赋值扫描通过。README 和 SAFETY 已明确按需 companion、Named Pipe、唯一 heartbeat、睡眠/重启、可见 Chrome、关键词校准、组合总价与兼容证据边界，不承诺零风险、绝对全量、脱离电脑运行或未知价格的确定推荐。 |
 
-## Phase 5: 验收与发布 [⭕]
+## Phase 5: 验收与发布 [进行中]
 
-> 状态: 待办
+> 状态: 进行中
 > 说明: 用离线、安装版和真实内存场景证明完整闭环并发布 v0.2
 
-### Action 5.1: 完成 v0.2 离线端到端场景 [⭕]
+### Action 5.1: 完成 v0.2 离线端到端场景 [✅]
 
 | 字段 | 值 |
 |------|-----|
-| 状态 | 待办 |
+| 状态 | 已验证 |
 | 依赖 | Action 4.3 |
 | 描述 | 覆盖 16X2 校准、第一页复用、组合价格、companion 断连续跑、风险暂停和最终 0–3 方案 |
-| 涉及文件 | `tests/fixtures/research_scenarios.json` `tests/e2e/test_research_workflow.py` `tests/e2e/test_v02_background_purchase.py` |
+| 涉及文件 | `src/xianyu_shopping_assistant/purchase.py` `src/xianyu_shopping_assistant/repository.py` `src/xianyu_shopping_assistant/analysis.py` `src/xianyu_shopping_assistant/worker.py` `src/xianyu_shopping_assistant/runtime.py` `tests/unit/test_purchase.py` `tests/unit/test_repository.py` `tests/integration/test_worker.py` `tests/fixtures/research_scenarios.json` `tests/e2e/test_research_workflow.py` `tests/e2e/test_v02_background_purchase.py` |
 | 验证命令 | `.runtime\python.exe -m pytest -q tests\e2e\test_v02_background_purchase.py` |
 | 验证预期 | 所有 v0.2 离线验收场景通过且平台调用计数满足计划上限 |
-| 重试次数 | 0/10 |
-| 完成时间 | - |
-| 备注 | - |
+| 重试次数 | 9/10 |
+| 完成时间 | 2026-08-08 03:21:02 |
+| 备注 | 预检发现 v0.2 报价归一化与组合算法尚未接入终态分析落库；本 Action 先补齐真实生产链，再执行离线端到端验收。重试 1：生产链首轮 Quick-check 发现新增兼容证据提取器和单元测试需要 Ruff 机械换行。重试 2：Ruff 发现采购模块的 `EvidenceSource` 与报告证据枚举同名，已改为显式别名。重试 3：别名修复后 Ruff 要求机械整理导入顺序。重试 4：功能测试发现 `SO-DIMM` 内部的 `DIMM` 被重复识别成台式机外形，已改为先剔除 SO-DIMM 片段再检测独立 DIMM。重试 5：E2E 首跑发现生产 runtime 未把预览提交器接入唯一 worker，直接 collector 又因缺少 fence 安全失败；改为 worker 内部排队并由现有租约串行执行。重试 6：主流程断言误用了内部 `conflict_count`，已按 MCP 契约改为 `conflict_items`。重试 7：第二轮预览命中正常安全页间隔；生产 worker 改为保留阻塞预览并在 `resume_at` 到期后恢复，截止前不会重复进入执行器，离线 harness 推进受控时钟。重试 8：正式任务仓库仍强迫已失败的显式关键词成为首个正式词，已改为只采用按尝试顺序通过校准的关键词。重试 9：终态断言误把草稿预览导航计入正式 job；正式任务复用第一页的新增搜索导航应为 0，草稿两次导航由校准审计单列。最终固定 E2E 3 passed；worker 预览 2 passed、草稿/正式任务 3 passed、采购单元 25 passed；Ruff、格式、严格 Pyright、diff、敏感赋值和运行态路径扫描全部通过。 |
 
 ### Action 5.2: 运行完整质量与构建 Gate [⭕]
 

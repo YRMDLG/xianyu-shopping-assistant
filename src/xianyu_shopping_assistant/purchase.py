@@ -557,6 +557,109 @@ def attribute_definitions(component_type: ComponentType) -> tuple[AttributeDefin
     return tuple(definition for definition in _ATTRIBUTE_DEFINITIONS if definition.component_type is component_type)
 
 
+def extract_compatibility_evidence(
+    component_type: ComponentType,
+    *,
+    title: str,
+    description: str,
+    source: EvidenceSource = EvidenceSource.DETAIL,
+) -> tuple[CompatibilityEvidence, ...]:
+    """从已缓存公开文本提取保守的结构化硬件证据。
+
+    这里只接受能够由文本直接证明的值；没有匹配时不推断，调用方会将对应
+    方案降级为条件候选。首版对内存提供完整的常见标签字段，其他部件暂不
+    进行自由文本猜测。
+    """
+    if component_type is not ComponentType.MEMORY:
+        return ()
+    text = unicodedata.normalize("NFKC", f"{title}\n{description}")
+    upper = text.upper()
+    evidence: list[CompatibilityEvidence] = []
+
+    def add(
+        key: str,
+        values: tuple[ScalarValue, ...],
+        evidence_text: str,
+        *,
+        conflict: bool = False,
+    ) -> None:
+        if not values:
+            return
+        normalized_values = values[0] if len(values) == 1 else values
+        evidence.append(
+            CompatibilityEvidence(
+                attribute_key=key,
+                value=normalized_values,
+                source=source,
+                confidence=EvidenceConfidence.EXPLICIT,
+                evidence_text=evidence_text,
+                conflict=conflict,
+            )
+        )
+
+    generations = tuple(dict.fromkeys(f"DDR{match}" for match in re.findall(r"DDR\s*([345])", upper)))
+    add(
+        "memory.generation",
+        generations,
+        "商品文本明确标注 DDR 代际",
+        conflict=len(generations) > 1,
+    )
+
+    form_factors: list[str] = []
+    if re.search(r"SO[- ]?DIMM|SODIMM|笔记本内存", upper, re.IGNORECASE):
+        form_factors.append("SO-DIMM")
+    desktop_form_text = re.sub(r"SO[- ]?DIMM|SODIMM", "", upper, flags=re.IGNORECASE)
+    if re.search(r"(?<![A-Z0-9])DIMM(?![A-Z0-9])|台式机内存", desktop_form_text, re.IGNORECASE):
+        form_factors.append("DIMM")
+    form_values = tuple(dict.fromkeys(form_factors))
+    add("memory.form_factor", form_values, "商品文本明确标注内存外形", conflict=len(form_values) > 1)
+
+    capacities = tuple(
+        dict.fromkeys(int(match) for match in re.findall(r"(?<!\d)(4|8|16|32|64)\s*(?:GB|G)(?![A-Z0-9])", upper))
+    )
+    add("memory.capacity_gb", capacities, "商品文本明确标注单条容量", conflict=len(capacities) > 1)
+
+    speeds = tuple(
+        dict.fromkeys(
+            int(match)
+            for match in (
+                re.findall(r"DDR\s*[345]\s*[- ]?([0-9]{4,5})(?!\d)", upper)
+                + re.findall(r"(?<!\d)([0-9]{4,5})\s*(?:MT/S|MHZ)(?![A-Z0-9])", upper)
+            )
+        )
+    )
+    add("memory.jedec_speed_mt_s", speeds, "商品文本明确标注频率", conflict=len(speeds) > 1)
+
+    voltages = tuple(
+        dict.fromkeys(float(match) for match in re.findall(r"(?<!\d)([0-9](?:\.[0-9]{1,2})?)\s*V(?![A-Z])", upper))
+    )
+    add("memory.voltage_v", voltages, "商品文本明确标注工作电压", conflict=len(voltages) > 1)
+
+    ecc_values: list[bool] = []
+    if re.search(r"NON[- ]?ECC|非\s*ECC|无\s*ECC", upper):
+        ecc_values.append(False)
+    if re.search(r"(?<!NON[- ])(?<!非)ECC", upper):
+        ecc_values.append(True)
+    ecc = tuple(dict.fromkeys(ecc_values))
+    add("memory.ecc", ecc, "商品文本明确标注 ECC 属性", conflict=len(ecc) > 1)
+
+    ranks = tuple(dict.fromkeys(f"{rank}R" for rank in re.findall(r"([12])R\s*[X×]\s*(?:8|16)", upper)))
+    add("memory.rank", ranks, "商品文本明确标注 Rank", conflict=len(ranks) > 1)
+    widths = tuple(dict.fromkeys(f"x{width}" for width in re.findall(r"[12]R\s*[X×]\s*(8|16)", upper)))
+    add("memory.device_width", widths, "商品文本明确标注颗粒位宽", conflict=len(widths) > 1)
+
+    part_numbers = tuple(
+        match.strip()
+        for match in re.findall(
+            r"(?:完整?料号|PART\s*NUMBER|PN)\s*[:：]?\s*([A-Z0-9][A-Z0-9._/-]{5,63})",
+            upper,
+            re.IGNORECASE,
+        )
+    )
+    add("memory.part_number", part_numbers, "商品文本明确标注完整料号", conflict=False)
+    return tuple(evidence)
+
+
 def normalize_offer(
     *,
     title: str,

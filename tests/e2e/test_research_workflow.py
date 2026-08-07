@@ -35,7 +35,7 @@ from xianyu_shopping_assistant.enrichment import (
 from xianyu_shopping_assistant.mcp_server import create_mcp_server
 from xianyu_shopping_assistant.models import TaskState
 from xianyu_shopping_assistant.registry import RichToolResult
-from xianyu_shopping_assistant.repository import JobRecord, ResearchRepository
+from xianyu_shopping_assistant.repository import JobRecord, QueryProbeRecord, ResearchRepository
 from xianyu_shopping_assistant.safety import (
     BusinessCode,
     ChallengeMarker,
@@ -278,6 +278,32 @@ class ScenarioImageFetcher:
         )
 
 
+class ImmediatePreviewSubmitter:
+    """在单步 E2E harness 中用已持有的 fence 执行一次预览。"""
+
+    def __init__(
+        self,
+        collector: ResearchCollector,
+        fence_provider: Callable[[], WorkerFence],
+        clock: MutableClock,
+        advance_after_call: Callable[[], None],
+    ) -> None:
+        self._collector = collector
+        self._fence_provider = fence_provider
+        self._clock = clock
+        self._advance_after_call = advance_after_call
+
+    async def run_query_probe(self, draft_id: str, keyword: str) -> QueryProbeRecord:
+        result = await self._collector.run_query_probe(
+            draft_id,
+            keyword,
+            worker_fence=self._fence_provider(),
+            now=self._clock.value,
+        )
+        self._advance_after_call()
+        return result
+
+
 class E2EHarness:
     """用两个真实 SQLite 连接驱动 MCP 风格入口和单步 worker。"""
 
@@ -301,6 +327,12 @@ class E2EHarness:
             return self.login.status() is LoginState.SAVED
 
         self._login_available = login_available
+        service_collector = ResearchCollector(
+            self.service_connection,
+            self.platform,
+            clock=self.clock,
+            login_available=self._login_available,
+        )
         service_enricher = ResearchEnricher(
             self.service_connection,
             self.platform,
@@ -316,6 +348,12 @@ class E2EHarness:
             exports_dir=self.config.paths.exports_dir,
             images_dir=self.config.paths.images_dir,
             enrichment_submitter=service_enricher,
+            preview_submitter=ImmediatePreviewSubmitter(
+                service_collector,
+                lambda: self.fence,
+                self.clock,
+                lambda: self._advance_to(self.clock.value + PLATFORM_STEP),
+            ),
         )
         self.repository: ResearchRepository
         self.analyzer: ResearchAnalyzer

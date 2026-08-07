@@ -13,6 +13,16 @@ from typing import Final, cast
 from xianyu_shopping_assistant.config import DEFAULT_SAFETY_POLICY
 from xianyu_shopping_assistant.effective_values import JOB_SCOPED_EFFECTIVE_ITEM_VALUES_CTE
 from xianyu_shopping_assistant.models import CURRENT_ANALYSIS_VERSION, TaskState
+from xianyu_shopping_assistant.purchase import (
+    EvidenceSource as PurchaseEvidenceSource,
+)
+from xianyu_shopping_assistant.purchase import (
+    PurchaseCandidate,
+    PurchaseGoal,
+    extract_compatibility_evidence,
+    generate_purchase_options,
+    normalize_offer,
+)
 from xianyu_shopping_assistant.repository import (
     JobRecord,
     RepositoryError,
@@ -340,6 +350,13 @@ class ResearchAnalyzer:
 
             candidates = _calculate_ranked_candidates(self._connection, normalized_job_id)
             _persist_ranking(self._connection, normalized_job_id, candidates)
+            _persist_purchase_analysis(
+                self._connection,
+                normalized_job_id,
+                candidates,
+                analysis_revision=revision + 1,
+                now=current_time,
+            )
             counts = _load_counts(self._connection, normalized_job_id)
             queries = _load_queries(self._connection, normalized_job_id)
             coverage_partial = _coverage_is_partial(row, counts, queries)
@@ -444,6 +461,13 @@ class ResearchAnalyzer:
             )
             candidates = _calculate_ranked_candidates(self._connection, normalized_job_id)
             _persist_ranking(self._connection, normalized_job_id, candidates)
+            _persist_purchase_analysis(
+                self._connection,
+                normalized_job_id,
+                candidates,
+                analysis_revision=revision + 1,
+                now=current_time,
+            )
             counts = _load_counts(self._connection, normalized_job_id)
             queries = _load_queries(self._connection, normalized_job_id)
             coverage_partial = _coverage_is_partial(row, counts, queries)
@@ -1206,6 +1230,140 @@ def _persist_ranking(
             raise AnalysisPersistenceError("候选评分集合在提交期间发生变化。")
 
 
+def _persist_purchase_analysis(
+    connection: sqlite3.Connection,
+    job_id: str,
+    candidates: tuple[CandidateAnalysis, ...],
+    *,
+    analysis_revision: int,
+    now: datetime,
+) -> None:
+    """把 v0.2 详情证据归一化并生成当前分析修订的购买方案。"""
+    try:
+        goal_record = ResearchRepository(connection).get_purchase_goal(job_id)
+    except RepositoryError:
+        return
+    if not isinstance(goal_record.goal, PurchaseGoal):
+        return
+    goal = goal_record.goal
+    timestamp = _format_time(now)
+    connection.execute("DELETE FROM purchase_option WHERE job_id = ?", (job_id,))
+    connection.execute("DELETE FROM compatibility_evidence WHERE job_id = ?", (job_id,))
+    connection.execute("DELETE FROM normalized_offer WHERE job_id = ?", (job_id,))
+    purchase_candidates: list[PurchaseCandidate] = []
+    for candidate in candidates:
+        evidence = extract_compatibility_evidence(
+            goal.component_type,
+            title=candidate.title,
+            description=candidate.description[:10_000],
+            source=PurchaseEvidenceSource.DETAIL,
+        )
+        offer = normalize_offer(
+            title=candidate.title[:10_000],
+            description=candidate.description[:10_000],
+            listed_price_cents=candidate.price_cents,
+            target_quantity=goal.target_quantity,
+            seller_id=candidate.seller_id,
+            part_number=None,
+        )
+        connection.execute(
+            """
+            INSERT INTO normalized_offer(
+                job_id, item_id, analysis_version, offer_kind,
+                included_quantity_min, included_quantity_max, available_quantity,
+                unit_price_cents, shipping_cents, add_on_cents,
+                total_price_min_cents, total_price_max_cents, price_confidence,
+                seller_id, part_number, evidence_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                candidate.item_id,
+                CURRENT_ANALYSIS_VERSION,
+                offer.offer_kind.value,
+                offer.included_quantity_min,
+                offer.included_quantity_max,
+                offer.available_quantity,
+                offer.unit_price_cents,
+                offer.shipping_cents,
+                offer.add_on_cents,
+                offer.total_price_min_cents,
+                offer.total_price_max_cents,
+                offer.price_confidence.value,
+                offer.seller_id,
+                offer.part_number,
+                json.dumps({"evidence": list(offer.evidence)}, ensure_ascii=False, sort_keys=True),
+                timestamp,
+            ),
+        )
+        for item in evidence:
+            value = list(item.value) if isinstance(item.value, tuple) else item.value
+            connection.execute(
+                """
+                INSERT INTO compatibility_evidence(
+                    job_id, item_id, attribute_key, value_json, source,
+                    confidence, conflict, evidence_text, collected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    candidate.item_id,
+                    item.attribute_key,
+                    json.dumps(value, ensure_ascii=False, sort_keys=True),
+                    item.source.value,
+                    item.confidence.value,
+                    int(item.conflict),
+                    item.evidence_text,
+                    timestamp,
+                ),
+            )
+        purchase_candidates.append(
+            PurchaseCandidate(
+                item_id=candidate.item_id,
+                offer=offer,
+                compatibility_evidence=evidence,
+                item_score=candidate.score,
+            )
+        )
+    options = generate_purchase_options(goal, tuple(purchase_candidates))
+    for rank_position, option in enumerate(options, start=1):
+        connection.execute(
+            """
+            INSERT INTO purchase_option(
+                option_id, job_id, rank_position, option_kind, status, target_quantity,
+                total_price_min_cents, total_price_max_cents, compatibility_status,
+                pairing_confidence, score, analysis_revision, evidence_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                option.option_id,
+                job_id,
+                rank_position,
+                option.option_kind.value,
+                option.status.value,
+                option.target_quantity,
+                option.total_price_min_cents,
+                option.total_price_max_cents,
+                option.compatibility_status.value,
+                option.pairing_confidence.value,
+                option.score,
+                analysis_revision,
+                json.dumps({"evidence": list(option.evidence)}, ensure_ascii=False, sort_keys=True),
+                timestamp,
+                timestamp,
+            ),
+        )
+        for position, item in enumerate(option.items, start=1):
+            connection.execute(
+                """
+                INSERT INTO purchase_option_item(option_id, job_id, item_id, position, quantity)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (option.option_id, job_id, item.item_id, position, item.quantity),
+            )
+
+
 def _analysis_marker_is_valid(connection: sqlite3.Connection, job_row: sqlite3.Row) -> bool:
     state = TaskState(str(job_row["state"]))
     if (
@@ -1232,7 +1390,24 @@ def _analysis_marker_is_valid(connection: sqlite3.Connection, job_row: sqlite3.R
     ).fetchone()
     if shape is None:
         return False
-    return bool(int(shape["scored"] or 0) == len(candidates) and int(shape["incomplete_scores"] or 0) == 0)
+    if int(shape["scored"] or 0) != len(candidates) or int(shape["incomplete_scores"] or 0) != 0:
+        return False
+    if int(job_row["workflow_version"]) == 2:
+        normalized_count = int(
+            connection.execute(
+                "SELECT count(*) FROM normalized_offer WHERE job_id = ? AND analysis_version = ?",
+                (job_id, CURRENT_ANALYSIS_VERSION),
+            ).fetchone()[0]
+        )
+        stale_options = int(
+            connection.execute(
+                "SELECT count(*) FROM purchase_option WHERE job_id = ? AND analysis_revision != ?",
+                (job_id, int(job_row["revision"])),
+            ).fetchone()[0]
+        )
+        if normalized_count != len(candidates) or stale_options != 0:
+            return False
+    return True
 
 
 def _analysis_snapshot_is_valid(connection: sqlite3.Connection, job_row: sqlite3.Row) -> bool:

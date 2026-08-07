@@ -955,6 +955,148 @@
           }
         ]
       }
+    },
+    "v02_memory": {
+      "search_pages": [
+        {
+          "keyword": "16X2",
+          "page_number": 1,
+          "cursor": null,
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {"itemId": "mixed-0", "title": "金士顿 DDR4 3200 16G 台式机内存条", "price": "160"},
+                {"itemId": "mixed-1", "title": "海盗船 DDR4 3200 16GB×2 台式机套条", "price": "300"},
+                {"itemId": "mixed-2", "title": "三星 DDR4 2666 16G 台式机 DIMM", "price": "120"},
+                {"itemId": "mixed-3", "title": "服务器 REG ECC 16G 内存", "price": "100"},
+                {"itemId": "mixed-4", "title": "DDR4 台式机内存散热马甲", "price": "20"},
+                {"itemId": "mixed-5", "title": "金士顿 16G 台式内存条", "price": "130"},
+                {"itemId": "mixed-6", "title": "三星 DDR4 3200 16G 笔记本内存 SO-DIMM", "price": "160"},
+                {"itemId": "mixed-7", "title": "海力士 DDR4 3200 16GB 笔记本内存 SO-DIMM", "price": "155"},
+                {"itemId": "mixed-8", "title": "DDR4 16G 内存条，规格看图", "price": "140"},
+                {"itemId": "mixed-9", "title": "笔记本内存盒 空盒", "price": "10"}
+              ],
+              "nextCursor": "wrong-keyword-must-not-continue",
+              "hasMore": true,
+              "totalCount": 10
+            }
+          },
+          "dom_payload": null,
+          "evidence": {"http_status": 200}
+        },
+        {
+          "keyword": "DDR4 3200 16G 笔记本内存",
+          "page_number": 1,
+          "cursor": null,
+          "network_payload": {
+            "data": {
+              "resultList": [
+                {
+                  "itemId": "memory-bundle",
+                  "title": "三星 DDR4 3200 16GB×2 SO-DIMM 笔记本内存套条",
+                  "price": "320",
+                  "region": "杭州"
+                },
+                {
+                  "itemId": "memory-single",
+                  "title": "海力士 DDR4 3200 16GB SO-DIMM 笔记本内存 单条",
+                  "price": "155",
+                  "region": "南京"
+                },
+                {
+                  "itemId": "memory-random",
+                  "title": "三星 DDR4 3200 16GB SO-DIMM 笔记本内存 单条",
+                  "price": "120",
+                  "region": "广州"
+                }
+              ],
+              "hasMore": false,
+              "totalCount": 3
+            }
+          },
+          "dom_payload": null,
+          "evidence": {"http_status": 200}
+        }
+      ],
+      "details": [
+        {
+          "item_id": "memory-bundle",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "memory-bundle",
+                "title": "三星 DDR4 3200 16GB×2 SO-DIMM 笔记本内存套条",
+                "desc": "两条打包，320 元整套包邮，1.2V Non-ECC，2Rx8。完整料号: M471A2G43AB2-CWE；完整料号: M471A2G43AB2-CWE。",
+                "soldPrice": "320",
+                "originalPrice": "399",
+                "publishedAt": "2026-08-01T08:30:00+08:00",
+                "itemLabelExtList": [{"propertyText": "成色", "text": "95 新"}]
+              },
+              "sellerDO": {
+                "sellerId": "seller-bundle",
+                "nick": "内存卖家甲",
+                "publishCity": "杭州",
+                "replyRatio24h": "98%",
+                "userRegDay": 2100
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {"http_status": 200}
+        },
+        {
+          "item_id": "memory-single",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "memory-single",
+                "title": "海力士 DDR4 3200 16GB SO-DIMM 笔记本内存 单条",
+                "desc": "单条价 155 元，有 2 条同料号可拍，包邮，1.2V Non-ECC，1Rx8。完整料号: HMA82GS6DJR8N-XN。",
+                "soldPrice": "155",
+                "originalPrice": "220",
+                "publishedAt": "2026-08-02T09:20:00+08:00",
+                "itemLabelExtList": [{"propertyText": "成色", "text": "9 成新"}]
+              },
+              "sellerDO": {
+                "sellerId": "seller-single",
+                "nick": "内存卖家乙",
+                "publishCity": "南京",
+                "replyRatio24h": "95%",
+                "userRegDay": 1600
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {"http_status": 200}
+        },
+        {
+          "item_id": "memory-random",
+          "network_payload": {
+            "data": {
+              "itemDO": {
+                "itemId": "memory-random",
+                "title": "三星 DDR4 3200 16GB SO-DIMM 笔记本内存 单条",
+                "desc": "单条价 120 元，有 2 条可拍，包邮，1.2V Non-ECC，1Rx8，但颗粒和料号随机发货。",
+                "soldPrice": "120",
+                "originalPrice": "180",
+                "publishedAt": "2026-08-03T10:10:00+08:00",
+                "itemLabelExtList": [{"propertyText": "成色", "text": "9 成新"}]
+              },
+              "sellerDO": {
+                "sellerId": "seller-random",
+                "nick": "内存卖家丙",
+                "publishCity": "广州",
+                "replyRatio24h": "90%",
+                "userRegDay": 900
+              }
+            }
+          },
+          "dom_payload": null,
+          "evidence": {"http_status": 200}
+        }
+      ],
+      "seller_profiles": [],
+      "images": {}
     }
   }
 }

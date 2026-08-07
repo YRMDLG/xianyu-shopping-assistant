@@ -25,6 +25,7 @@ from xianyu_shopping_assistant.purchase import (
     PurchaseOptionKind,
     PurchaseOptionStatus,
     attribute_definitions,
+    extract_compatibility_evidence,
     generate_purchase_options,
     normalize_offer,
 )
@@ -274,6 +275,40 @@ def test_offer_known_product_price_with_unknown_shipping_has_open_upper_bound() 
     assert offer.total_price_min_cents == 14_000
     assert offer.total_price_max_cents is None
     assert any("运费未知" in evidence for evidence in offer.evidence)
+
+
+def test_memory_detail_text_extracts_explicit_fa506iv_compatibility_and_two_labels() -> None:
+    evidence = extract_compatibility_evidence(
+        ComponentType.MEMORY,
+        title="三星 DDR4 3200 16GB×2 SO-DIMM 套条",
+        description=("1.2V Non-ECC，2Rx8。完整料号: M471A2G43AB2-CWE；完整料号: M471A2G43AB2-CWE，两根标签均可见。"),
+    )
+    by_key = {item.attribute_key: item for item in evidence}
+
+    assert by_key["memory.generation"].value == "DDR4"
+    assert by_key["memory.form_factor"].value == "SO-DIMM"
+    assert by_key["memory.capacity_gb"].value == 16
+    assert by_key["memory.jedec_speed_mt_s"].value == 3200
+    assert by_key["memory.voltage_v"].value == 1.2
+    assert by_key["memory.ecc"].value is False
+    assert by_key["memory.rank"].value == "2R"
+    assert by_key["memory.device_width"].value == "x8"
+    assert by_key["memory.part_number"].value == (
+        "M471A2G43AB2-CWE",
+        "M471A2G43AB2-CWE",
+    )
+
+
+def test_memory_detail_text_marks_conflicting_form_factor_as_incompatible_evidence() -> None:
+    evidence = extract_compatibility_evidence(
+        ComponentType.MEMORY,
+        title="DDR4 3200 16G SO-DIMM 笔记本内存",
+        description="卖家同时写了台式机 DIMM，请按标签人工确认。",
+    )
+    form_factor = next(item for item in evidence if item.attribute_key == "memory.form_factor")
+
+    assert form_factor.value == ("SO-DIMM", "DIMM")
+    assert form_factor.conflict is True
 
 
 def _memory_compatibility_evidence(
