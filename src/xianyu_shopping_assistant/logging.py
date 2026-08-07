@@ -98,9 +98,13 @@ def configure_logging(
     *,
     logger_name: str = "xianyu_shopping_assistant",
     level: int = logging.INFO,
+    log_file: Path | None = None,
 ) -> logging.Logger:
     """配置只写固定轮转文件和 stderr 的脱敏日志。"""
     paths.ensure_directories()
+    target_log_file = paths.log_file if log_file is None else log_file
+    if target_log_file not in {paths.log_file, paths.companion_log_file}:
+        raise ValueError("日志文件必须使用固定运行路径。")
     logger = logging.getLogger(logger_name)
     logger.setLevel(level)
     logger.propagate = False
@@ -109,7 +113,7 @@ def configure_logging(
         handler.close()
 
     handler = RotatingFileHandler(
-        paths.log_file,
+        target_log_file,
         maxBytes=5 * 1024 * 1024,
         backupCount=3,
         encoding="utf-8",

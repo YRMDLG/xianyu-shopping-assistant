@@ -20,6 +20,9 @@ from playwright.async_api import (
     Request,
     Response,
 )
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 import xianyu_shopping_assistant.mcp_server as mcp_server_module
 import xianyu_shopping_assistant.platform as platform_module
@@ -163,14 +166,20 @@ class _FakeLocator:
         self,
         visible: bool,
         *,
+        enabled: bool = True,
         count: int = 0,
         on_count: Callable[[], None] | None = None,
-        on_click: Callable[[], Awaitable[None]] | None = None,
+        on_click: Callable[[dict[str, object]], Awaitable[None]] | None = None,
+        on_evaluate: Callable[[str], Awaitable[object]] | None = None,
+        click_error: Exception | None = None,
     ) -> None:
         self._visible = visible
+        self._enabled = enabled
         self._count = count
         self._on_count = on_count
         self._on_click = on_click
+        self._on_evaluate = on_evaluate
+        self._click_error = click_error
 
     @property
     def first(self) -> _FakeLocator:
@@ -179,15 +188,25 @@ class _FakeLocator:
     async def is_visible(self) -> bool:
         return self._visible
 
+    async def is_enabled(self) -> bool:
+        return self._enabled
+
     async def count(self) -> int:
         if self._on_count is not None:
             self._on_count()
         return self._count
 
-    async def click(self) -> None:
+    async def click(self, **kwargs: object) -> None:
+        if self._click_error is not None:
+            raise self._click_error
         if self._on_click is None:
             raise AssertionError("当前离线定位器不允许点击。")
-        await self._on_click()
+        await self._on_click(dict(kwargs))
+
+    async def evaluate(self, expression: str) -> object:
+        if self._on_evaluate is None:
+            raise AssertionError("当前离线定位器不允许执行受控激活。")
+        return await self._on_evaluate(expression)
 
 
 class ScriptedPage:
@@ -203,6 +222,7 @@ class ScriptedPage:
         block_navigation: bool = False,
         next_page_responses: tuple[tuple[ResponseScript, ...], ...] = (),
         next_button_count: int = 1,
+        next_click_error: Exception | None = None,
     ) -> None:
         self.url = final_url
         self.main_frame = object()
@@ -214,11 +234,13 @@ class ScriptedPage:
         self.block_navigation = block_navigation
         self.next_page_responses = next_page_responses
         self.next_button_count = next_button_count
+        self.next_click_error = next_click_error
         self.goto_calls: list[tuple[str, dict[str, object]]] = []
         self.evaluate_calls: list[tuple[str, tuple[object, ...]]] = []
         self.locator_calls: list[str] = []
         self.next_button_count_calls = 0
         self.next_click_calls = 0
+        self.next_click_options: list[dict[str, object]] = []
         self.emitted_responses: list[_FakeResponse] = []
         self.listeners: list[Callable[[Response], object]] = []
         self.request_listeners: list[Callable[[Request], object]] = []
@@ -285,11 +307,21 @@ class ScriptedPage:
                 if inspect.isawaitable(result):
                     await cast(Awaitable[object], result)
 
-    async def _click_next_page(self) -> None:
+    async def _click_next_page(self, options: dict[str, object]) -> None:
+        await self._activate_next_page(options)
+        if self.next_click_error is not None:
+            raise self.next_click_error
+
+    async def _evaluate_next_page(self, expression: str) -> object:
+        await self._activate_next_page({"expression": expression})
+        return None
+
+    async def _activate_next_page(self, options: dict[str, object]) -> None:
         script_index = self.next_click_calls
         if script_index >= len(self.next_page_responses):
             raise AssertionError("没有为本次下一页点击准备离线响应。")
         self.next_click_calls += 1
+        self.next_click_options.append(options)
         await self._emit_responses(self.next_page_responses[script_index])
 
     def _record_next_button_count(self) -> None:
@@ -323,10 +355,12 @@ class ScriptedPage:
         normalized = selector.casefold()
         if "search-pagination-arrow-container" in normalized:
             return _FakeLocator(
-                False,
+                self.next_button_count == 1,
                 count=self.next_button_count,
                 on_count=self._record_next_button_count,
                 on_click=self._click_next_page,
+                on_evaluate=self._evaluate_next_page,
+                click_error=self.next_click_error,
             )
         visible = bool(
             self.challenge is ChallengeMarker.BAXIA_DIALOG
@@ -1073,6 +1107,132 @@ async def test_second_page_accepts_only_current_action_request_and_matching_avai
     assert page.emitted_responses[1].body_calls == 0
     assert page.emitted_responses[2].body_calls == 1
     assert page.emitted_responses[3].body_calls == 1
+    assert page.listeners == []
+    assert page.request_listeners == []
+
+
+@pytest.mark.asyncio
+async def test_second_page_uses_native_activation_when_actionability_click_would_time_out() -> None:
+    page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_paginated_network_search_payload(
+                    "page-1-item",
+                    has_more=True,
+                    next_cursor=None,
+                ),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payloads=(
+            _paginated_dom_search_payload(
+                "page-1-item",
+                page_number=1,
+                has_more=True,
+                next_cursor=None,
+            ),
+            _paginated_dom_search_payload(
+                "page-2-item",
+                page_number=2,
+                has_more=False,
+                next_cursor=None,
+            ),
+        ),
+        next_page_responses=(
+            (
+                ResponseScript(
+                    SEARCH_API_URL,
+                    payload=_paginated_network_search_payload(
+                        "page-2-item",
+                        has_more=False,
+                        next_cursor=None,
+                    ),
+                    request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 2},
+                ),
+            ),
+        ),
+        next_click_error=PlaywrightTimeoutError("页面动作已经发出，但点击仍等待页面导航。"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,), reuse_page=True)))
+    await platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+
+    second = await platform.fetch_search_page(
+        keyword=ORIGINAL_KEYWORD,
+        page_number=2,
+        cursor=None,
+    )
+    parsed = parse_search_page(second.value.network_payload, second.value.dom_payload, cursor_in=None)
+
+    assert [item.item_id for item in parsed.items] == ["page-2-item"]
+    assert page.next_click_calls == 1
+    assert page.next_click_options == [{"expression": "(button) => button.click()"}]
+    assert page.goto_calls == [(SEARCH_PAGE_URL, {"wait_until": "domcontentloaded"})]
+    assert page.listeners == []
+    assert page.request_listeners == []
+
+
+@pytest.mark.asyncio
+async def test_second_page_uses_dom_when_click_times_out_after_unbound_target_request() -> None:
+    page = ScriptedPage(
+        final_url=SEARCH_PAGE_URL,
+        responses=(
+            ResponseScript(
+                SEARCH_API_URL,
+                payload=_paginated_network_search_payload(
+                    "page-1-item",
+                    has_more=True,
+                    next_cursor=None,
+                ),
+                request_data={"keyword": ORIGINAL_KEYWORD, "pageNumber": 1},
+            ),
+        ),
+        dom_payloads=(
+            _paginated_dom_search_payload(
+                "page-1-item",
+                page_number=1,
+                has_more=True,
+                next_cursor=None,
+            ),
+            _paginated_dom_search_payload(
+                "page-2-dom-item",
+                page_number=2,
+                has_more=False,
+                next_cursor=None,
+            ),
+        ),
+        next_page_responses=(
+            (
+                ResponseScript(
+                    SEARCH_API_URL,
+                    payload=_paginated_network_search_payload(
+                        "unbound-network-item",
+                        has_more=False,
+                        next_cursor=None,
+                    ),
+                    request_data={"pageNumber": 2},
+                ),
+            ),
+        ),
+        next_click_error=PlaywrightTimeoutError("下一页请求已发出，但点击仍等待页面导航。"),
+    )
+    platform = GoofishPagePlatform(cast(PageSession, ScriptedPageSession((page,), reuse_page=True)))
+    await platform.fetch_search_page(keyword=ORIGINAL_KEYWORD, page_number=1, cursor=None)
+
+    second = await platform.fetch_search_page(
+        keyword=ORIGINAL_KEYWORD,
+        page_number=2,
+        cursor=None,
+    )
+    parsed = parse_search_page(second.value.network_payload, second.value.dom_payload, cursor_in=None)
+
+    assert parsed.source.value == "dom_fallback"
+    assert [item.item_id for item in parsed.items] == ["page-2-dom-item"]
+    assert page.emitted_responses[1].body_calls == 1
+    assert page.next_click_calls == 1
+    assert page.next_click_options == [{"expression": "(button) => button.click()"}]
+    assert page.goto_calls == [(SEARCH_PAGE_URL, {"wait_until": "domcontentloaded"})]
     assert page.listeners == []
     assert page.request_listeners == []
 
@@ -2110,6 +2270,42 @@ async def test_default_runtime_advances_mcp_job_across_independent_connections_w
         await runtime.stop()
         if observer is not None:
             observer.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_activity_preserves_search_continuity_during_budget_wait(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    runtime = create_runtime(
+        config,
+        dependencies=_runtime_dependencies(ScriptedPageSession(()), RecordingConnectionFactory()),
+    )
+    try:
+        job_id = await _start_research(runtime)
+        connection = cast(sqlite3.Connection, runtime.__dict__["_service_connection"])
+        connection.execute(
+            """
+            UPDATE research_job
+            SET state = 'waiting_budget', blocked_from_state = 'collecting_search',
+                resume_at = '2030-01-02T03:04:05.000Z'
+            WHERE job_id = ?
+            """,
+            (job_id,),
+        )
+
+        search_wait = runtime.companion_activity()
+        assert search_wait.waiting_search_jobs == 1
+        assert search_wait.all_jobs_waiting_budget is True
+        assert search_wait.can_release_waiting_platform is False
+
+        connection.execute(
+            "UPDATE research_job SET blocked_from_state = 'collecting_details' WHERE job_id = ?",
+            (job_id,),
+        )
+        detail_wait = runtime.companion_activity()
+        assert detail_wait.waiting_search_jobs == 0
+        assert detail_wait.can_release_waiting_platform is True
+    finally:
+        await runtime.stop()
 
 
 @pytest.mark.asyncio

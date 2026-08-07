@@ -45,6 +45,7 @@ def test_runtime_paths_are_fixed_under_local_app_data(tmp_path: Path) -> None:
     assert config.paths.encrypted_session_path == expected_root / "data" / "storage-state.dpapi"
     assert config.paths.companion_auth_path == expected_root / "data" / "companion-auth.dpapi"
     assert config.paths.log_file == expected_root / "logs" / "assistant.log"
+    assert config.paths.companion_log_file == expected_root / "logs" / "companion.log"
     assert config.paths.lifecycle_lock_path == tmp_path / "XianyuShoppingAssistant.lifecycle.lock"
     for path in (
         config.paths.data_dir,
@@ -55,6 +56,7 @@ def test_runtime_paths_are_fixed_under_local_app_data(tmp_path: Path) -> None:
         config.paths.encrypted_session_path,
         config.paths.companion_auth_path,
         config.paths.log_file,
+        config.paths.companion_log_file,
     ):
         assert path.is_relative_to(expected_root)
 
@@ -258,6 +260,27 @@ def test_file_logger_writes_utf8_chinese_without_secrets_or_exception_text(
 
     with pytest.raises(ValueError, match="中文"):
         log_event(logger, logging.INFO, "english only")
+
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+
+
+def test_companion_logger_uses_a_separate_fixed_file(tmp_path: Path) -> None:
+    config = load_config({"LOCALAPPDATA": str(tmp_path)})
+    logger = configure_logging(
+        config.paths,
+        logger_name=f"xianyu_companion_test_{id(tmp_path)}",
+        log_file=config.paths.companion_log_file,
+    )
+    log_event(logger, logging.INFO, "记录脱敏 companion 阶段。", stage="response_selection")
+    for handler in logger.handlers:
+        handler.flush()
+
+    assert "response_selection" in config.paths.companion_log_file.read_text(encoding="utf-8")
+    assert not config.paths.log_file.exists()
+    with pytest.raises(ValueError, match="固定运行路径"):
+        configure_logging(config.paths, log_file=tmp_path / "outside.log")
 
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)

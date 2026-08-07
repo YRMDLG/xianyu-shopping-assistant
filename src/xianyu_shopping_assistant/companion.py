@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib
+import logging
 import os
 import re
 import secrets
@@ -29,6 +30,7 @@ from xianyu_shopping_assistant.ipc import (
     current_user_namespace_digest,
     current_user_security_attributes,
 )
+from xianyu_shopping_assistant.logging import configure_logging, log_event
 from xianyu_shopping_assistant.models import ErrorEnvelope, ToolError, validate_json_object
 from xianyu_shopping_assistant.registry import CONTRACT_TOOL_NAMES, RegistryResult, RichToolResult
 from xianyu_shopping_assistant.runtime import AssistantRuntime, RuntimeActivitySnapshot, create_runtime
@@ -386,7 +388,7 @@ class CompanionHost:
         while not self._stop_event.is_set():
             activity = runtime.companion_activity()
             if (
-                activity.all_jobs_waiting_budget
+                activity.can_release_waiting_platform
                 and not activity.platform_operation_active
                 and not waiting_release_applied
             ):
@@ -534,11 +536,20 @@ async def run_companion_async(config: AppConfig | None = None) -> CompanionExitR
 
 def main() -> int:
     """提供 `python -m xianyu_shopping_assistant.companion` 进程入口。"""
+    logger: logging.Logger | None = None
     try:
-        asyncio.run(run_companion_async())
+        config = load_config()
+        logger = configure_logging(
+            config.paths,
+            logger_name="xianyu_shopping_assistant.companion",
+            log_file=config.paths.companion_log_file,
+        )
+        asyncio.run(run_companion_async(config))
     except CompanionAlreadyRunningError:
         return 2
-    except CompanionError:
+    except CompanionError as error:
+        if logger is not None:
+            log_event(logger, logging.ERROR, "闲鱼 companion 运行失败。", error_type=type(error).__name__)
         return 1
     return 0
 

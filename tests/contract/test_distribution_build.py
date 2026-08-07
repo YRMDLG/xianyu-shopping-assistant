@@ -14,7 +14,7 @@ SAFETY_PATH = ROOT / "docs" / "SAFETY.md"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 THIRD_PARTY_NOTICES_PATH = ROOT / "THIRD_PARTY_NOTICES.md"
 PLUGIN_MANIFEST_PATH = ROOT / "plugin" / "xianyu-shopping-assistant" / ".codex-plugin" / "plugin.json"
-RELEASE_VERSION = "0.2.0"
+RELEASE_VERSION = "0.2.1"
 SDIST_SOURCE_DIRECTORIES = ("src", "generated")
 SDIST_SOURCE_FILES = (
     "pyproject.toml",

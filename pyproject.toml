@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xianyu-shopping-assistant"
-version = "0.2.0"
+version = "0.2.1"
 description = "面向 Codex 的只读闲鱼选品研究 MCP 与 Skill"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.12,<3.13"

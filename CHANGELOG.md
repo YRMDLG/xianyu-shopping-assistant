@@ -6,6 +6,12 @@
 
 暂无。
 
+## [0.2.1] - 2026-08-08
+
+### 修复
+
+- 搜索翻页会先确认下一页按钮唯一、可见、启用且页面没有已知挑战，再通过页面按钮本身激活一次，避免 Playwright actionability 等待超时导致请求根本未发出；不会重复点击或提高平台访问频率。
+
 ## [0.2.0] - 2026-08-08
 
 ### 新增
@@ -44,6 +50,7 @@
 
 - 首次公开版本：提供只读闲鱼研究 MCP、Codex Skill、两阶段采集、SQLite 缓存、风险闸门及 Windows 安装/诊断/更新/卸载脚本。
 
-[Unreleased]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/YRMDLG/xianyu-shopping-assistant/compare/0ada59a6ee353abf472d66922954421ec51393e4...v0.2.0
 [0.1.0]: https://github.com/YRMDLG/xianyu-shopping-assistant/tree/0ada59a6ee353abf472d66922954421ec51393e4

@@ -114,6 +114,7 @@ class RuntimePaths:
     encrypted_session_path: Path
     companion_auth_path: Path
     log_file: Path
+    companion_log_file: Path
     lifecycle_lock_path: Path
 
     @classmethod
@@ -138,6 +139,7 @@ class RuntimePaths:
             encrypted_session_path=data_dir / "storage-state.dpapi",
             companion_auth_path=data_dir / "companion-auth.dpapi",
             log_file=logs_dir / "assistant.log",
+            companion_log_file=logs_dir / "companion.log",
             lifecycle_lock_path=base / f"{APP_DIRECTORY_NAME}.lifecycle.lock",
         )
 

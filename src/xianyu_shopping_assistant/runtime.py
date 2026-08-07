@@ -95,6 +95,7 @@ class RuntimeActivitySnapshot:
 
     nonterminal_jobs: int
     waiting_budget_jobs: int
+    waiting_search_jobs: int
     next_resume_at: datetime | None
     platform_operation_active: bool
 
@@ -102,6 +103,11 @@ class RuntimeActivitySnapshot:
     def all_jobs_waiting_budget(self) -> bool:
         """仅在至少一个非终态任务且全部等待预算时返回真。"""
         return self.nonterminal_jobs > 0 and self.nonterminal_jobs == self.waiting_budget_jobs
+
+    @property
+    def can_release_waiting_platform(self) -> bool:
+        """仅在预算等待不依赖搜索页连续性时允许释放页面。"""
+        return self.all_jobs_waiting_budget and self.waiting_search_jobs == 0
 
 
 class AssistantRuntime:
@@ -187,6 +193,10 @@ class AssistantRuntime:
             SELECT
                 count(*) AS nonterminal_jobs,
                 coalesce(sum(CASE WHEN state = 'waiting_budget' THEN 1 ELSE 0 END), 0) AS waiting_budget_jobs,
+                coalesce(sum(CASE
+                    WHEN state = 'waiting_budget' AND blocked_from_state = 'collecting_search' THEN 1
+                    ELSE 0
+                END), 0) AS waiting_search_jobs,
                 min(CASE WHEN state = 'waiting_budget' THEN resume_at END) AS next_resume_at
             FROM research_job
             WHERE state NOT IN ('completed', 'partial', 'failed', 'cancelled')
@@ -202,6 +212,7 @@ class AssistantRuntime:
         return RuntimeActivitySnapshot(
             nonterminal_jobs=int(row["nonterminal_jobs"]),
             waiting_budget_jobs=int(row["waiting_budget_jobs"]),
+            waiting_search_jobs=int(row["waiting_search_jobs"]),
             next_resume_at=next_resume_at,
             platform_operation_active=gate is not None and gate["active_operation_id"] is not None,
         )

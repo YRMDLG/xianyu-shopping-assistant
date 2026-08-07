@@ -496,6 +496,7 @@ class TestRuntime:
         return RuntimeActivitySnapshot(
             nonterminal_jobs=2,
             waiting_budget_jobs=1,
+            waiting_search_jobs=0,
             next_resume_at=datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC),
             platform_operation_active=False,
         )

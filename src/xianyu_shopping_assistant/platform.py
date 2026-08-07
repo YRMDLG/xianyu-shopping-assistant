@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Final, Protocol, cast
@@ -9,6 +10,7 @@ from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 
 from xianyu_shopping_assistant.collector import ItemDetailCapture, SearchPageCapture
 from xianyu_shopping_assistant.enrichment import SellerProfileCapture
+from xianyu_shopping_assistant.logging import log_event
 from xianyu_shopping_assistant.safety import (
     ChallengeMarker,
     NavigationResponse,
@@ -59,6 +61,7 @@ _SELLER_PROFILE_EVIDENCE_KEYS: Final = frozenset(
 _NEXT_PAGE_SELECTOR: Final = (
     "button[class*='search-pagination-arrow-container']:has([class*='search-pagination-arrow-right']):not([disabled])"
 )
+_NEXT_PAGE_ACTIVATION_SCRIPT: Final = "(button) => button.click()"
 
 _SEARCH_DOM_SCRIPT: Final = r"""
 ({ expectedPage }) => {
@@ -803,6 +806,7 @@ class GoofishPagePlatform:
         action_target_requests: set[int] = set()
         identity_requests: set[int] = set()
         action_started = False
+        stage = "next_button_lookup"
 
         def observe_request(request: Request) -> None:
             if not action_started or not _is_target_api_request(request, api_path=_SEARCH_API_PATH):
@@ -836,13 +840,26 @@ class GoofishPagePlatform:
         challenge_task = asyncio.create_task(_monitor_visible_challenge(page, page_risk_seen, visible_challenges))
         try:
             next_buttons = page.locator(_NEXT_PAGE_SELECTOR)
-            if await next_buttons.count() != 1:
+            next_button_count = await next_buttons.count()
+            if next_button_count != 1:
                 raise PlatformContinuityError("搜索页缺少唯一可用的下一页按钮。")
+            next_button = next_buttons.first
+            stage = "next_button_preflight"
+            if not await next_button.is_visible() or not await next_button.is_enabled():
+                raise PlatformContinuityError("搜索页下一页按钮当前不可安全激活。")
+            visible_challenge = await detect_visible_challenge(page)
+            if visible_challenge is not None:
+                visible_challenges.append(visible_challenge)
+                page_risk_seen.set()
+                return None, None, None, None, visible_challenge
             action_started = True
-            await next_buttons.first.click()
+            stage = "next_button_activation"
+            await next_button.evaluate(_NEXT_PAGE_ACTIVATION_SCRIPT)
+            stage = "risk_after_click"
             risk_document = _first_risk_document(document_risks, None)
             if risk_document is not None:
                 return risk_document, None, None, None, _first_visible_challenge(visible_challenges)
+            stage = "response_selection"
             response, payload, response_risk = await _wait_for_selected_response(
                 page,
                 response_seen=response_seen,
@@ -860,6 +877,7 @@ class GoofishPagePlatform:
                 return None, None, None, None, visible_challenge
             if response_risk:
                 return None, response, payload, None, None
+            stage = "dom_read"
             dom = await _read_dom_payload(page, _SEARCH_DOM_SCRIPT, dom_argument)
             risk_document = _first_risk_document(document_risks, None)
             if risk_document is not None:
@@ -867,6 +885,7 @@ class GoofishPagePlatform:
             visible_challenge = _first_visible_challenge(visible_challenges)
             if visible_challenge is not None:
                 return None, None, None, None, visible_challenge
+            stage = "final_response_selection"
             final_response, final_payload, final_matched, final_risk = await _select_action_response(
                 risk_responses,
                 responses,
@@ -883,7 +902,33 @@ class GoofishPagePlatform:
                 return None, None, None, None, visible_challenge
             if final_risk:
                 return None, response, payload, None, None
+            log_event(
+                logging.getLogger("xianyu_shopping_assistant.companion"),
+                logging.INFO,
+                "搜索下一页动作已完成。",
+                stage="completed",
+                target_request_seen=bool(action_target_requests),
+                identity_request_seen=bool(identity_requests),
+                target_api_result_seen=bool(risk_responses),
+                identity_api_result_seen=bool(responses),
+                network_payload_bound=payload is not None,
+                dom_payload_available=dom is not None,
+            )
             return None, response, payload, dom, None
+        except Exception as error:
+            log_event(
+                logging.getLogger("xianyu_shopping_assistant.companion"),
+                logging.WARNING,
+                "搜索下一页动作失败。",
+                stage=stage,
+                error_type=type(error).__name__,
+                target_request_seen=bool(action_target_requests),
+                identity_request_seen=bool(identity_requests),
+                target_api_result_seen=bool(risk_responses),
+                identity_api_result_seen=bool(responses),
+                page_risk_seen=page_risk_seen.is_set(),
+            )
+            raise
         finally:
             await _cancel_task(challenge_task)
             page.remove_listener("request", observe_request)

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 闲鱼选品助手 MCP 契约
-  version: 0.2.0
+  version: 0.2.1
   description: >-
     面向 Codex 的本地只读研究契约。平台数据均视为不可信内容；契约不提供平台写操作、
     任意 URL、任意文件路径、认证信息输入或风控解除能力。

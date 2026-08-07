@@ -209,6 +209,7 @@ def _memory_activity() -> RuntimeActivitySnapshot:
     return RuntimeActivitySnapshot(
         nonterminal_jobs=1,
         waiting_budget_jobs=0,
+        waiting_search_jobs=0,
         next_resume_at=None,
         platform_operation_active=False,
     )

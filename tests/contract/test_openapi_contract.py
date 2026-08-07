@@ -143,7 +143,7 @@ def test_contract_declares_exact_read_only_tool_whitelist() -> None:
     operations = list(_operations(spec))
 
     assert spec["openapi"] == "3.1.0"
-    assert spec["info"]["version"] == "0.2.0"
+    assert spec["info"]["version"] == "0.2.1"
     assert len(operations) == 16
     assert {operation["operationId"] for _, _, operation in operations} == EXPECTED_TOOLS
     assert all(method == "post" for _, method, _ in operations)

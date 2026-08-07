@@ -141,10 +141,17 @@ class ResumingFakeRuntime(FakeRuntime):
         self.resumed.set()
 
 
-def _activity(*, nonterminal: int, waiting: int, active: bool = False) -> RuntimeActivitySnapshot:
+def _activity(
+    *,
+    nonterminal: int,
+    waiting: int,
+    search_waiting: int = 0,
+    active: bool = False,
+) -> RuntimeActivitySnapshot:
     return RuntimeActivitySnapshot(
         nonterminal_jobs=nonterminal,
         waiting_budget_jobs=waiting,
+        waiting_search_jobs=search_waiting,
         next_resume_at=None,
         platform_operation_active=active,
     )
@@ -229,6 +236,21 @@ async def test_companion_resume_waiting_budget_after_deadline_and_releases_idle_
     assert run_task.done() is False
     assert runtime.release_calls == 1
     assert runtime.stop_calls == 0
+
+    await host.request_shutdown()
+    assert await asyncio.wait_for(run_task, timeout=1) is CompanionExitReason.STOP_REQUESTED
+    assert runtime.stop_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_companion_preserves_search_page_while_waiting_budget() -> None:
+    runtime = FakeRuntime(_activity(nonterminal=1, waiting=1, search_waiting=1))
+    host = _host(lambda: runtime, FakeSingleton(SharedSingletonState()))
+    run_task = asyncio.create_task(host.run())
+
+    await asyncio.wait_for(runtime.started.wait(), timeout=1)
+    await asyncio.sleep(0.03)
+    assert runtime.release_calls == 0
 
     await host.request_shutdown()
     assert await asyncio.wait_for(run_task, timeout=1) is CompanionExitReason.STOP_REQUESTED

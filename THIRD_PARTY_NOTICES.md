@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-本项目本身以 Apache License 2.0 发布。此文件记录 v0.2.0 发布时的上游参考输入和直接依赖许可证，不替代各第三方项目随其分发提供的完整许可证文本。精确依赖版本、传递依赖和组件关系以同版本 GitHub Release 附带的 CycloneDX SBOM 为准。
+本项目本身以 Apache License 2.0 发布。此文件记录 v0.2.1 发布时的上游参考输入和直接依赖许可证，不替代各第三方项目随其分发提供的完整许可证文本。精确依赖版本、传递依赖和组件关系以同版本 GitHub Release 附带的 CycloneDX SBOM 为准。
 
 ## 上游参考项目
 
